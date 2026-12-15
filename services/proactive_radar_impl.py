@@ -32,7 +32,7 @@ URGENCY_ORDER = {"high": 0, "medium": 1, "low": 2}
 # lunch + evening windows win for hobby content in the CET audience.
 RECOMMENDED_SLOTS = [
     (1, 20),  # Wtorek 20:00 — evening leisure peak
-    (2, 12),  # Środa 12:00 — top lunch-break slot
+    (2, 12),  # Wednesday 12:00 — top lunch-break slot
     (3, 19),  # Czwartek 19:00 — evening, pre-weekend gaming mindset
 ]
 

@@ -733,11 +733,7 @@ async def api_get_forum_threads(
     category: Optional[str] = None,
     refresh: Optional[int] = 0,
 ):
-    """
-    Pobiera wątki z BGG (z pamięci podręcznej po batch curation lub bezpośrednio).
-    Filtruje szumy (microbadges, marketplace, bug reports, play-by-forum).
-    Kategoryzuje na DRAMA, SOLO, DEBATA.
-    """
+    """Fetches BGG threads (from batch-curation cache or live RSS), filters noise, and tags them as DRAMA, SOLO, or DEBATA."""
     if game:
         threads = await bgg_forum_scraper.search_threads_for_game(game, limit=15)
     elif refresh:
@@ -761,10 +757,7 @@ class SynthesizeThreadPayload(BaseModel):
 
 @app.post("/api/forum/synthesize-thread")
 async def api_synthesize_thread(payload: SynthesizeThreadPayload):
-    """
-    Odpala pełną syntezę wątku przez ForumResearcher (OpenRouter Tier 1 bez ZDR) na żądanie użytkownika.
-    Zwraca wygenerowany starter_notes oraz zasugerowany content_angle.
-    """
+    """Runs full thread synthesis via ForumResearcher (OpenRouter Tier 1, non-ZDR) on demand and returns starter_notes + content_angle."""
     notes, angle = await forum_researcher.synthesize_thread(payload.title, payload.snippet, timeout=30.0)
     return {"starter_notes": notes, "content_angle": angle}
 

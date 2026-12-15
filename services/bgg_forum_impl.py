@@ -12,7 +12,7 @@ from core.db import list_board_games, search_board_games
 
 logger = logging.getLogger(__name__)
 
-# Znane ID gildii i adresy RSS (działają w 100% BEZ tokena BGG)
+# Known guild IDs and RSS feeds (all work without a BGG API token)
 GUILD_1_PLAYER = "1303"
 RSS_HOT_THREADS = "https://boardgamegeek.com/recentadditions/rss?infilters%5B0%5D=thread"
 
@@ -166,10 +166,7 @@ class BGGForumScraper(BGGForumScraperContract):
             return date_str
 
     async def fetch_hot_threads(self, limit: int = 20) -> List[ForumThread]:
-        """
-        Pobiera najnowsze aktywne wątki z BGG za pomocą publicznego RSS recentadditions.
-        Działa bez tokena API. Filtruje szumy i przypisuje kategorie.
-        """
+        """Fetches recent active BGG threads from the public recentadditions RSS feed (no API token needed), filters noise, and assigns categories."""
         threads: List[ForumThread] = []
         try:
             await self.bgg.throttler.acquire()
@@ -217,10 +214,7 @@ class BGGForumScraper(BGGForumScraperContract):
         return threads
 
     async def fetch_solo_gaming_discussions(self, limit: int = 15) -> List[ForumThread]:
-        """
-        Pobiera dyskusje z 1 Player Guild przez RSS (gildia 1303).
-        Działa bez tokena API. Filtruje szumy i przypisuje kategorie.
-        """
+        """Fetches 1 Player Guild discussions via RSS (guild 1303, no API token needed), filters noise, and assigns categories."""
         url = f"https://boardgamegeek.com/rss/guild/{GUILD_1_PLAYER}"
         threads: List[ForumThread] = []
         
@@ -268,28 +262,25 @@ class BGGForumScraper(BGGForumScraperContract):
         return threads
 
     async def search_threads_for_game(self, game_name: str, limit: int = 10) -> List[ForumThread]:
-        """
-        Wyszukuje wątki konkretnej gry pobierając dedykowany RSS /rss/thing/{game_id}.
-        Działa w 100% bez tokena API. Filtruje szumy.
-        """
+        """Searches threads for a specific game via /rss/thing/{game_id} (no API token needed) and filters noise."""
         threads: List[ForumThread] = []
         try:
-            # 1. Sprawdź najpierw w lokalnej bazie gier
+            # 1. Check the local board game database first
             game_id: Optional[str] = None
             local_matches = search_board_games(game_name)
             if local_matches:
                 game_id = local_matches[0].id
             else:
-                # 2. Jeśli nie ma lokalnie, użyj search_games z BGGClient (omija Cloudflare, bez tokena)
+                # 2. Fall back to BGGClient.search_games (bypasses Cloudflare, no token needed)
                 bgg_search = await self.bgg.search_games(game_name)
                 if bgg_search:
                     game_id = str(bgg_search[0].get("id"))
 
             if not game_id:
-                logger.warning(f"Nie znaleziono ID gry dla zapytania: {game_name}")
+                logger.warning(f"No game ID found for query: {game_name}")
                 return []
 
-            # 3. Pobierz RSS thing dla znalezionej gry
+            # 3. Fetch the /rss/thing feed for the matched game
             thing_rss_url = f"https://boardgamegeek.com/rss/thing/{game_id}"
             await self.bgg.throttler.acquire()
             session = await self.bgg._get_session()
