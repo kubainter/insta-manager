@@ -1,0 +1,3184 @@
+import { createApp, ref, computed, onMounted, nextTick, watch } from 'vue';
+import Sortable from 'sortablejs';
+
+let _onUnauthorized = null;
+
+const apiFetch = async (input, init = {}) => {
+  const headers = new Headers(init.headers || {});
+  headers.set('X-Insta-Manager-Client', 'local-ui');
+  const res = await fetch(input, { ...init, headers, credentials: 'same-origin' });
+  if (res.status === 401 && typeof input === 'string' && !input.includes('/api/auth/login')) {
+    if (typeof _onUnauthorized === 'function') _onUnauthorized();
+  }
+  return res;
+};
+
+const app = createApp({
+  setup() {
+    // Navigation
+    const activeTab = ref('kanban');
+    const tabs = [
+      { id: 'kanban', label: 'Pipeline' },
+      { id: 'photo', label: 'Studio 4K' },
+      { id: 'copy', label: 'Copywriter' },
+      { id: 'shelf', label: 'Półka BGG' },
+      { id: 'forum', label: 'Forum BGG' },
+      { id: 'export', label: 'Eksport' },
+    ];
+
+    const onTabKeydown = (event) => {
+      const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+      if (!keys.includes(event.key)) return;
+      event.preventDefault();
+      const currentIndex = Math.max(0, tabs.findIndex(t => t.id === activeTab.value));
+      let nextIndex = currentIndex;
+      if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabs.length;
+      if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+      if (event.key === 'Home') nextIndex = 0;
+      if (event.key === 'End') nextIndex = tabs.length - 1;
+      const nextTab = tabs[nextIndex];
+      activeTab.value = nextTab.id;
+      nextTick(() => {
+        const el = document.getElementById('tab-' + nextTab.id);
+        if (el) el.focus();
+      });
+    };
+
+    // Active Kanban Card across the entire dashboard
+    const activeKanbanCard = ref(null);
+
+    // Notification toast
+    const toastMessage = ref('');
+    const showToast = (msg) => {
+      toastMessage.value = msg;
+      setTimeout(() => {
+        toastMessage.value = '';
+      }, 3500);
+    };
+
+    // ----------------------------------------------------
+    // TAB 1: KANBAN
+    // ----------------------------------------------------
+    const kanbanColumns = [
+      { key: 'ideas', title: '1. Pomysły', icon: '💡' },
+      { key: 'preparing', title: '2. W przygotowaniu', icon: '📝' },
+      { key: 'studio', title: '3. Studio 4K', icon: '🎨' },
+      { key: 'approved', title: '4. Zatwierdzone', icon: '🔒' },
+      { key: 'scheduled', title: '5. Zaplanowane', icon: '⏰' },
+      { key: 'published', title: '6. Opublikowane', icon: '🚀' },
+    ];
+
+    const boardColumns = ref({
+      ideas: [],
+      preparing: [],
+      studio: [],
+      approved: [],
+      scheduled: [],
+      published: [],
+    });
+
+    // Plan 005: Per-card details expansion state (local UI only)
+    const expandedCardDetails = ref({});
+    const toggleCardDetails = (cardId) => {
+      expandedCardDetails.value = {
+        ...expandedCardDetails.value,
+        [cardId]: !expandedCardDetails.value[cardId],
+      };
+    };
+
+    const STAGE_LABELS = {
+      ideas: 'Pomysł',
+      preparing: 'W przygotowaniu',
+      studio: 'Studio',
+      approved: 'Zatwierdzone',
+      scheduled: 'Zaplanowane',
+      published: 'Opublikowane',
+    };
+    const studioStagePills = [
+      { key: 'ideas', label: 'Pomysł' },
+      { key: 'preparing', label: 'W przygotowaniu' },
+      { key: 'studio', label: 'Studio' },
+    ];
+    const getStageLabel = (status) => STAGE_LABELS[status] || status || 'Nieznany';
+    const getPrevStage = (status) => {
+      if (status === 'published') return null;
+      const idx = kanbanColumns.findIndex((c) => c.key === status);
+      return idx > 0 ? kanbanColumns[idx - 1].key : null;
+    };
+    const getNextStage = (status) => {
+      if (status === 'published') return null;
+      const idx = kanbanColumns.findIndex((c) => c.key === status);
+      return idx >= 0 && idx < kanbanColumns.length - 1 ? kanbanColumns[idx + 1].key : null;
+    };
+    const stepCardStage = async (card, direction) => {
+      if (!card || card.status === 'published') return;
+      const target = direction < 0 ? getPrevStage(card.status) : getNextStage(card.status);
+      if (!target) return;
+      await moveCard(card.id, target);
+    };
+    const getHandoffBadge = (card) => {
+      const state = card?.handoff_state || card?.post?.handoff_state || null;
+      if (state === 'ready_for_review') {
+        return { label: 'Do przeglądu', cls: 'bg-ig-faint text-ig-bright' };
+      }
+      if (state === 'needs_decision') {
+        return { label: 'Potrzebuję decyzji', cls: 'bg-amber-500/15 text-amber-300' };
+      }
+      if (state === 'reject') {
+        return { label: 'Do odrzucenia', cls: 'bg-rose-500/15 text-rose-400' };
+      }
+      return null;
+    };
+
+    // Plan 017: Inbound Instagram comments (detail view + Kanban unread counts)
+    const postComments = ref([]);
+    const commentsLoading = ref(false);
+    const replyDrafts = ref({});
+    const cardUnread = ref({});
+    const replyingCommentId = ref(null);
+
+    const fetchUnreadCounts = async () => {
+      try {
+        const res = await apiFetch('/api/comments/unread');
+        if (res.ok) {
+          cardUnread.value = await res.json();
+        }
+      } catch (err) {
+        console.debug('fetchUnreadCounts skipped:', err);
+      }
+    };
+
+    const loadPostComments = async (postId) => {
+      if (!postId) {
+        postComments.value = [];
+        return;
+      }
+      commentsLoading.value = true;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/comments`);
+        if (res.ok) {
+          const data = await res.json();
+          postComments.value = data.comments || [];
+        }
+        await apiFetch(`/api/posts/${postId}/comments/mark-read`, { method: 'POST' });
+        if (cardUnread.value[postId]) {
+          const next = { ...cardUnread.value };
+          delete next[postId];
+          cardUnread.value = next;
+        }
+      } catch (err) {
+        console.error('Error loading post comments:', err);
+      } finally {
+        commentsLoading.value = false;
+      }
+    };
+
+    const sendReply = async (commentId) => {
+      const msg = (replyDrafts.value[commentId] || '').trim();
+      if (!msg) return;
+      replyingCommentId.value = commentId;
+      try {
+        const res = await apiFetch(`/api/comments/${commentId}/reply`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: msg }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(`Błąd odpowiedzi (${res.status}): ${data.detail || 'nieznany błąd'}`);
+          return;
+        }
+        postComments.value = postComments.value.map((c) =>
+          c.comment_id === commentId ? { ...c, replied: true, reply_comment_id: data.reply_id } : c
+        );
+        replyDrafts.value = { ...replyDrafts.value, [commentId]: '' };
+        showToast('Odpowiedź została opublikowana na Instagramie');
+      } catch (err) {
+        showToast(`Błąd sieci przy odpowiedzi: ${err}`);
+      } finally {
+        replyingCommentId.value = null;
+      }
+    };
+
+    // Plan 018: Post metrics snapshots history (detail view only)
+    const metricsHistory = ref(null);
+
+    const loadMetricsHistory = async (postId) => {
+      if (!postId) {
+        metricsHistory.value = null;
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/metrics-history`);
+        if (res.ok) {
+          metricsHistory.value = await res.json();
+        }
+      } catch (err) {
+        console.debug('loadMetricsHistory skipped:', err);
+      }
+    };
+
+    const getMetricsPickups = (publishedAt) => {
+      const snaps = metricsHistory.value?.snapshots || [];
+      if (!snaps.length || !publishedAt) return null;
+      const pubMs = new Date(publishedAt).getTime();
+      if (Number.isNaN(pubMs)) return null;
+
+      const pick = (targetHours, minHours, maxHours) => {
+        let best = null;
+        let bestDiff = Infinity;
+        for (const s of snaps) {
+          const ms = new Date(s.captured_at).getTime();
+          if (Number.isNaN(ms)) continue;
+          const ageH = (ms - pubMs) / 3600000;
+          if (ageH < minHours || ageH > maxHours) continue;
+          const diff = Math.abs(ageH - targetHours);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            best = s;
+          }
+        }
+        return best;
+      };
+
+      return [
+        { label: '1h', snap: pick(1, 0.5, 4) },
+        { label: '24h (D1)', snap: pick(24, 12, 36) },
+        { label: 'Dzień 7', snap: pick(168, 156, 180) },
+        { label: 'Dzień 30', snap: pick(720, 708, 732) },
+      ];
+    };
+
+    const showNewCardModal = ref(false);
+    const newCardTitle = ref('');
+    const newCardGameId = ref('');
+    const newCardDraftNotes = ref('');
+
+    const findCardById = (cardId) => {
+      for (const key of Object.keys(boardColumns.value)) {
+        const found = (boardColumns.value[key] || []).find(c => c.id === cardId);
+        if (found) return found;
+      }
+      return null;
+    };
+
+
+    let sortables = [];
+    let lastGateToastAt = 0;
+    const gateToast = (msg) => {
+      const now = Date.now();
+      if (now - lastGateToastAt > 1500) {
+        showToast(msg);
+        lastGateToastAt = now;
+      }
+    };
+
+    // Client-side mirror of the server move-gates (server still validates —
+    // this just cancels the drag early with a helpful toast).
+    const moveGateMessage = (card, targetCol) => {
+      const post = card && card.post;
+      if (card && card.status === 'published' && targetCol !== 'published') {
+        return 'Post jest już opublikowany — cofanie etapu zafałszuje pipeline.';
+      }
+      if (targetCol === 'approved') {
+        const hasCaption = post && ((post.caption || post.generated_caption || '').trim());
+        return hasCaption ? null : 'Kolumna "Zatwierdzone" wymaga treści podpisu — najpierw wygeneruj caption.';
+      }
+      if (targetCol === 'scheduled') {
+        const issues = post ? (post.publish_issues || []) : ['Brak powiązanego posta.'];
+        if (!(post && post.scheduled_for) && !(card && card.scheduled_for)) {
+          issues.push('Brak daty publikacji — użyj pola planowania na karcie.');
+        }
+        return issues.length ? issues[0] : null;
+      }
+      if (targetCol === 'published') {
+        return (post && post.is_approved) ? null : '"Opublikowane" wymaga zatwierdzonego posta.';
+      }
+      return null;
+    };
+
+
+    const initSortable = () => {
+      nextTick(() => {
+        sortables.forEach(s => {
+          try { s.destroy(); } catch (_) {}
+        });
+        sortables = [];
+        kanbanColumns.forEach(col => {
+          const el = document.getElementById('kanban-col-' + col.key);
+          if (!el) return;
+          const s = new Sortable(el, {
+            group: 'kanban-pipeline',
+            filter: 'button, select, input, textarea',
+            preventOnFilter: false,
+            animation: 150,
+            ghostClass: 'opacity-40',
+            chosenClass: 'border-brand-gold',
+            dragClass: 'shadow-2xl',
+            draggable: '.kanban-card',
+            onMove: (evt) => {
+              const targetCol = evt.to.getAttribute('data-col');
+              const cardId = evt.dragged.getAttribute('data-card-id');
+              const msg = moveGateMessage(findCardById(cardId), targetCol);
+              if (msg) {
+                gateToast(`Nie można: ${msg}`);
+                return false;
+              }
+              return true;
+            },
+            onEnd: async (evt) => {
+              const cardId = evt.item.getAttribute('data-card-id');
+              const targetCol = evt.to.getAttribute('data-col');
+              const newIndex = evt.newIndex;
+              if (cardId && targetCol) {
+                await moveCardDirect(cardId, targetCol, newIndex);
+              }
+            }
+          });
+          sortables.push(s);
+        });
+      });
+    };
+
+    const syncActiveCardFromBoard = () => {
+      if (!activeKanbanCard.value) return;
+      for (const colKey of Object.keys(boardColumns.value)) {
+        const found = (boardColumns.value[colKey] || []).find(c => c.id === activeKanbanCard.value.id);
+        if (found) {
+          activeKanbanCard.value = found;
+          selectedGameId.value = found.board_game_id || '';
+          copySelectedGameId.value = found.board_game_id || '';
+          if (found.post) {
+            if (!creatorNotes.value && found.post.draft_notes) {
+              creatorNotes.value = found.post.draft_notes;
+            }
+            if (found.post.thumbnail_url) {
+              renderedSpotlightUrl.value = found.post.thumbnail_url;
+            }
+            if (!activeCaption.value && (found.post.generated_caption || found.post.caption)) {
+              activeCaption.value = found.post.generated_caption || found.post.caption;
+            }
+            if (!threadsCaption.value && found.post.threads_caption) {
+              threadsCaption.value = found.post.threads_caption;
+            }
+            if (!firstComment.value && found.post.first_comment) {
+              firstComment.value = found.post.first_comment;
+            }
+          }
+          break;
+        }
+      }
+    };
+
+    const fetchKanban = async () => {
+      fetchUnreadCounts();
+      try {
+        const res = await apiFetch('/api/kanban');
+        const data = await res.json();
+        boardColumns.value = data.columns || {};
+        syncActiveCardFromBoard();
+        initSortable();
+      } catch (err) {
+        console.error('Error fetching kanban:', err);
+      }
+    };
+
+    const openNewCardModal = () => {
+      newCardTitle.value = '';
+      newCardGameId.value = '';
+      newCardDraftNotes.value = '';
+      showNewCardModal.value = true;
+    };
+
+    const submitNewCard = async () => {
+      if (!newCardTitle.value.trim()) return;
+      try {
+        const res = await apiFetch('/api/kanban', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: newCardTitle.value.trim(),
+            board_game_id: newCardGameId.value || null,
+            status: 'ideas',
+            draft_notes: newCardDraftNotes.value.trim() || null,
+          }),
+        });
+        const createdCard = await res.json();
+        showNewCardModal.value = false;
+        showToast('Dodano nową kartę do pomysłów');
+        await fetchKanban();
+        // Activate the new card and pre-fill Studio & Copywriter
+        setActiveCard(createdCard, null);
+      } catch (err) {
+        console.error('Error creating card:', err);
+      }
+    };
+
+    const showEditCardModal = ref(false);
+    const editCardData = ref({ id: '', post_id: '', title: '', board_game_id: '', draft_notes: '' });
+
+    const openEditCardModal = (card) => {
+      editCardData.value = {
+        id: card.id,
+        post_id: card.post ? card.post.id : '',
+        title: card.title,
+        board_game_id: card.board_game_id || '',
+        draft_notes: card.post ? (card.post.draft_notes || '') : ''
+      };
+      showEditCardModal.value = true;
+    };
+
+    const submitEditCard = async () => {
+      if (!editCardData.value.title.trim()) {
+        showToast('Tytuł nie może być pusty');
+        return;
+      }
+      try {
+        await apiFetch(`/api/kanban/${editCardData.value.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: editCardData.value.title.trim(),
+            board_game_id: editCardData.value.board_game_id || null
+          })
+        });
+        if (editCardData.value.post_id) {
+          await apiFetch(`/api/posts/${editCardData.value.post_id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              draft_notes: editCardData.value.draft_notes.trim()
+            })
+          });
+        }
+        showEditCardModal.value = false;
+        showToast('Zapisano zmiany w pomysle');
+        await fetchKanban();
+
+        // If this is the active card, update form fields too
+        if (activeKanbanCard.value && activeKanbanCard.value.id === editCardData.value.id) {
+          if (editCardData.value.board_game_id) {
+            selectedGameId.value = editCardData.value.board_game_id;
+            copySelectedGameId.value = editCardData.value.board_game_id;
+          }
+          creatorNotes.value = editCardData.value.draft_notes.trim();
+        }
+      } catch (err) {
+        console.error('Error editing card:', err);
+      }
+    };
+
+    const moveCardDirect = async (cardId, newStatus, newOrder = 0) => {
+      try {
+        const res = await apiFetch(`/api/kanban/${cardId}/move`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: newStatus, column_order: newOrder }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'nieznany błąd');
+          showToast(`Nie można przenieść: ${msg}`);
+          await fetchKanban(); // revert the DOM move Sortable already did
+          return;
+        }
+        showToast(`Przeniesiono do: ${newStatus}`);
+        await fetchKanban();
+      } catch (err) {
+        console.error('Error moving card:', err);
+        await fetchKanban();
+      }
+    };
+
+    const moveCard = async (cardId, newStatus) => {
+      await moveCardDirect(cardId, newStatus, 0);
+    };
+
+    const postponeCard = async (cardId) => {
+      try {
+        await apiFetch(`/api/kanban/${cardId}/postpone`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hours: 24 }),
+        });
+        showToast('Przesunięto publikację o +24h');
+        await fetchKanban();
+      } catch (err) {
+        console.error('Error postponing card:', err);
+      }
+    };
+
+    const deleteCard = async (cardId) => {
+      if (!confirm('Czy na pewno chcesz usunąć tę kartę?')) return;
+      try {
+        await apiFetch(`/api/kanban/${cardId}`, { method: 'DELETE' });
+        showToast('Usunięto kartę');
+        if (activeKanbanCard.value && activeKanbanCard.value.id === cardId) {
+          clearActiveCard();
+        }
+        await fetchKanban();
+      } catch (err) {
+        console.error('Error deleting card:', err);
+      }
+    };
+
+    const duplicateCard = async (cardId) => {
+      try {
+        const res = await apiFetch(`/api/kanban/${cardId}/duplicate`, { method: 'POST' });
+        if (!res.ok) throw new Error('duplicate failed');
+        const created = await res.json();
+        await fetchKanban();
+        showToast('Zduplikowano kartę — kopia w kolumnie Pomysły');
+        if (created && created.id) {
+          setActiveCard(created, null);
+        }
+      } catch (err) {
+        console.error('Error duplicating card:', err);
+        showToast('Nie udało się zduplikować karty');
+      }
+    };
+
+    const formatDateTime = (isoStr) => {
+      if (!isoStr) return '';
+      try {
+        const d = new Date(isoStr);
+        return d.toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      } catch {
+        return isoStr;
+      }
+    };
+
+    // ----------------------------------------------------
+    // UNIFIED ACTIVE CARD MANAGEMENT (UX Core)
+    // ----------------------------------------------------
+    const getActivePostId = async () => {
+      if (!activeKanbanCard.value) return null;
+      if (activeKanbanCard.value.post && activeKanbanCard.value.post.id) {
+        return activeKanbanCard.value.post.id;
+      }
+      if (activeKanbanCard.value.id) {
+        try {
+          const pRes = await apiFetch(`/api/posts/by-card/${activeKanbanCard.value.id}`);
+          if (pRes.ok) {
+            const pData = await pRes.json();
+            activeKanbanCard.value.post = pData;
+            return pData.id;
+          }
+        } catch (_) {}
+      }
+      return null;
+    };
+
+
+    const setActiveCard = async (card, targetTab = 'photo') => {
+      postComments.value = [];
+      metricsHistory.value = null;
+      if (card && card.post && card.post.permalink && card.post.id) {
+        loadPostComments(card.post.id);
+        loadMetricsHistory(card.post.id);
+      }
+      if (!card) return;
+      activeKanbanCard.value = card;
+
+      // 1. Sync Game to Studio 4K & Copywriter (always reset if null/empty)
+      selectedGameId.value = card.board_game_id || '';
+      copySelectedGameId.value = card.board_game_id || '';
+      try {
+        copyGameRef.value = card.game_ref ? JSON.parse(card.game_ref) : null;
+      } catch {
+        copyGameRef.value = null;
+      }
+      bggSearchQuery.value = copyGameRef.value ? copyGameRef.value.name : '';
+      bggSearchResults.value = [];
+
+      // Content angle + VERSUS opponent (angle_ref='bgg:<id>' -> resolve snapshot)
+      contentAngle.value = card.content_angle || '';
+      versusGame.value = null;
+      versusQuery.value = '';
+      versusResults.value = [];
+      if (card.content_angle === 'VERSUS' && (card.angle_ref || '').startsWith('bgg:')) {
+        try {
+          const res = await apiFetch(`/api/bgg/resolve?bgg_id=${encodeURIComponent(card.angle_ref.slice(4))}`);
+          if (res.ok) {
+            versusGame.value = await res.json();
+            versusQuery.value = versusGame.value.name;
+          }
+        } catch (err) {
+          console.error('Versus game resolve failed:', err);
+        }
+      }
+
+      // Reset transitory UI states to prevent leakage across cards
+      generatedHooks.value = null;
+      renderedMockupUrl.value = null;
+      validationMessage.value = '';
+
+      // Ensure post object exists on card
+      if (!card.post && card.id) {
+        try {
+          const pRes = await apiFetch(`/api/posts/by-card/${card.id}`);
+          if (pRes.ok) {
+            card.post = await pRes.json();
+            if (activeKanbanCard.value && activeKanbanCard.value.id === card.id) {
+              activeKanbanCard.value.post = card.post;
+            }
+          }
+        } catch (err) {
+          console.error('Error fetching post for card:', err);
+        }
+      }
+
+      // 2. Sync Post content into Studio & Copywriter
+      if (card.post) {
+        creatorNotes.value = card.post.draft_notes || '';
+        activeCaption.value = card.post.generated_caption || card.post.caption || '';
+        threadsCaption.value = card.post.threads_caption || '';
+        firstComment.value = card.post.first_comment || '';
+        selectedHookVariant.value = card.post.hook_type || 'situational';
+
+        // thumbnail_url may be a spotlight render OR a processed feed photo —
+        // only restore the render view for actual spotlight_*.png files.
+        if (card.post.thumbnail_url && card.post.thumbnail_url.includes('spotlight_')) {
+          renderedSpotlightUrl.value = card.post.thumbnail_url;
+        } else {
+          renderedSpotlightUrl.value = '';
+        }
+
+        if (card.post.media_paths && card.post.media_paths.length > 0) {
+          const firstPath = card.post.media_paths[0];
+          uploadedImagePath.value = firstPath;
+          uploadedImageName.value = firstPath.split('/').pop() || firstPath;
+          photoPreviewUrl.value = firstPath.startsWith('/') ? firstPath : '/' + firstPath;
+          // Restore the cropper source for previously uploaded stills
+          if (!/\.(mp4|mov|m4v)$/i.test(firstPath)) {
+            uploadedImageUrl.value = photoPreviewUrl.value;
+            const nat = new Image();
+            nat.onload = () => {
+              cropImgNatural.value = { w: nat.naturalWidth, h: nat.naturalHeight };
+              nextTick(measureCropFrame);
+            };
+            nat.src = uploadedImageUrl.value;
+          } else {
+            uploadedImageUrl.value = '';
+          }
+          cropZoom.value = 1;
+          cropCx.value = 0.5;
+          cropCy.value = 0.5;
+          cropTouched.value = false;
+        } else {
+          uploadedImagePath.value = '';
+          uploadedImageName.value = '';
+          photoPreviewUrl.value = '';
+          uploadedImageUrl.value = '';
+        }
+      } else {
+        creatorNotes.value = '';
+        activeCaption.value = '';
+        threadsCaption.value = '';
+        firstComment.value = '';
+        selectedHookVariant.value = 'situational';
+        renderedSpotlightUrl.value = '';
+        uploadedImagePath.value = '';
+        uploadedImageName.value = '';
+        photoPreviewUrl.value = '';
+        uploadedImageUrl.value = '';
+      }
+
+      // 3. Switch Tab if requested
+      if (targetTab) {
+        activeTab.value = targetTab;
+      }
+
+      showToast(`Pracujesz nad postem: „${card.title}”`);
+    };
+
+    const clearActiveCard = () => {
+      activeKanbanCard.value = null;
+      showToast('Odłączono aktywny post');
+    };
+
+    // ----------------------------------------------------
+    // TAB 2: STUDIO 4K & ZDJĘCIA
+    // ----------------------------------------------------
+    const uploadedImagePath = ref('');
+    const uploadedImageName = ref('');
+    const selectedGameId = ref('');
+    const isProcessingPhoto = ref(false);
+    const isRenderingSpotlight = ref(false);
+    const photoPreviewUrl = ref('');
+    const renderedSpotlightUrl = ref('');
+
+    const photoSettings = ref({
+      claheClip: 1.5,
+      sharpenAmount: 0.6,
+      denoiseStrength: 0,
+      wbShift: 0,
+      aspectRatio: '4:5',
+    });
+    const customGameTitle = ref('');
+    // 'feed' = processed photo straight to the post; 'spotlight' = 4K composition
+    const studioMode = ref('feed');
+    // Hero-box aspect inside each canvas size (from Composer4K geometry:
+    // hero_w = 0.84w, hero_h = 0.52h for 4:5 and 0.48h otherwise)
+    const HERO_ASPECTS = { '4:5': 1.2923, '1:1': 1.75, '9:16': 0.9844 };
+    const cropAspectStr = computed(() =>
+      studioMode.value === 'feed'
+        ? photoSettings.value.aspectRatio
+        : `${HERO_ASPECTS[photoSettings.value.aspectRatio]}:1`
+    );
+    const cropAspectCss = computed(() => cropAspectStr.value.replace(':', ' / '));
+
+    // Interactive cropper state — normalized crop center (0..1) on the source
+    // image plus a zoom factor. Sent to process-preview/render only once the
+    // user actually touches the frame (cropTouched); until then smart-crop wins.
+    const cropZoom = ref(1);
+    const cropCx = ref(0.5);
+    const cropCy = ref(0.5);
+    const cropTouched = ref(false);
+    const cropImgNatural = ref({ w: 0, h: 0 });
+    const cropFrameSize = ref({ w: 0, h: 0 });
+    const cropFrameRef = ref(null);
+    const uploadedImageUrl = ref('');
+    const isCropDragging = ref(false);
+    let cropDragStart = null;
+    let previewTimer = null;
+
+    const isDraggingPhoto = ref(false);
+
+    const measureCropFrame = () => {
+      if (cropFrameRef.value) {
+        const r = cropFrameRef.value.getBoundingClientRect();
+        cropFrameSize.value = { w: r.width, h: r.height };
+      }
+    };
+
+    const cropImgStyle = computed(() => {
+      const { w: iw, h: ih } = cropImgNatural.value;
+      const { w: fw, h: fh } = cropFrameSize.value;
+      if (!iw || !fw) return { visibility: 'hidden' };
+      const scale = Math.max(fw / iw, fh / ih) * cropZoom.value;
+      const dw = iw * scale;
+      const dh = ih * scale;
+      return {
+        position: 'absolute',
+        left: fw / 2 - cropCx.value * dw + 'px',
+        top: fh / 2 - cropCy.value * dh + 'px',
+        width: dw + 'px',
+        height: dh + 'px',
+        maxWidth: 'none',
+        maxHeight: 'none',
+        cursor: isCropDragging.value ? 'grabbing' : 'grab',
+        pointerEvents: 'none',
+        userSelect: 'none',
+      };
+    });
+
+    const clampCrop = () => {
+      const { w: iw, h: ih } = cropImgNatural.value;
+      const { w: fw, h: fh } = cropFrameSize.value;
+      if (!iw || !fw) return;
+      const scale = Math.max(fw / iw, fh / ih) * cropZoom.value;
+      const halfW = fw / (2 * scale) / iw;
+      const halfH = fh / (2 * scale) / ih;
+      cropCx.value = Math.min(Math.max(cropCx.value, halfW), 1 - halfW);
+      cropCy.value = Math.min(Math.max(cropCy.value, halfH), 1 - halfH);
+    };
+
+    const schedulePreview = () => {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => processPhotoPreview(), 400);
+    };
+
+    const cropPointers = new Map();
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
+
+    const onCropDown = (e) => {
+      if (!uploadedImageUrl.value) return;
+      e.preventDefault();
+      measureCropFrame();
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      cropPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (cropPointers.size === 1) {
+        isCropDragging.value = true;
+        cropDragStart = { x: e.clientX, y: e.clientY, cx: cropCx.value, cy: cropCy.value };
+      } else if (cropPointers.size === 2) {
+        const pts = [...cropPointers.values()];
+        pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        pinchStartZoom = cropZoom.value;
+        isCropDragging.value = false;
+        cropDragStart = null;
+      }
+    };
+
+    const onCropMove = (e) => {
+      if (!cropPointers.has(e.pointerId)) return;
+      cropPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (cropPointers.size === 2) {
+        const pts = [...cropPointers.values()];
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (pinchStartDist > 0) {
+          cropZoom.value = Math.min(5, Math.max(1, pinchStartZoom * (dist / pinchStartDist)));
+          clampCrop();
+          cropTouched.value = true;
+        }
+        return;
+      }
+      if (!isCropDragging.value || !cropDragStart) return;
+      const { w: iw, h: ih } = cropImgNatural.value;
+      const { w: fw, h: fh } = cropFrameSize.value;
+      if (!iw || !fw) return;
+      const scale = Math.max(fw / iw, fh / ih) * cropZoom.value;
+      cropCx.value = cropDragStart.cx - (e.clientX - cropDragStart.x) / scale / iw;
+      cropCy.value = cropDragStart.cy - (e.clientY - cropDragStart.y) / scale / ih;
+      clampCrop();
+      cropTouched.value = true;
+    };
+
+    const onCropUp = (e) => {
+      cropPointers.delete(e.pointerId);
+      if (cropPointers.size === 0) {
+        isCropDragging.value = false;
+        cropDragStart = null;
+        pinchStartDist = 0;
+        schedulePreview();
+      } else if (cropPointers.size === 1) {
+        const pt = [...cropPointers.values()][0];
+        cropDragStart = { x: pt.x, y: pt.y, cx: cropCx.value, cy: cropCy.value };
+        isCropDragging.value = true;
+        pinchStartDist = 0;
+      }
+    };
+
+    const onCropWheel = (e) => {
+      if (!uploadedImageUrl.value) return;
+      measureCropFrame();
+      cropZoom.value = Math.min(5, Math.max(1, cropZoom.value * Math.exp(-e.deltaY * 0.0012)));
+      clampCrop();
+      cropTouched.value = true;
+      schedulePreview();
+    };
+
+    const resetCrop = () => {
+      cropZoom.value = 1;
+      cropCx.value = 0.5;
+      cropCy.value = 0.5;
+      cropTouched.value = false;
+      processPhotoPreview();
+    };
+
+    watch(photoSettings, () => {
+      nextTick(measureCropFrame);
+      clampCrop();
+      schedulePreview();
+    }, { deep: true });
+
+    watch(studioMode, () => {
+      nextTick(measureCropFrame);
+      clampCrop();
+      schedulePreview();
+    });
+
+    const onStudioGameChange = async () => {
+      copySelectedGameId.value = selectedGameId.value;
+      if (activeKanbanCard.value) {
+        const matchingGame = games.value.find(g => g.id === selectedGameId.value);
+        activeKanbanCard.value.board_game = matchingGame || null;
+        activeKanbanCard.value.board_game_id = selectedGameId.value || null;
+        try {
+          await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ board_game_id: selectedGameId.value || null }),
+          });
+          await fetchKanban();
+        } catch (err) {
+          console.error('Error updating card game:', err);
+        }
+      }
+    };
+
+    // Downscale large photos in the browser before upload — a 50 MP RAW-ish
+    // JPEG would decode to ~600 MB server-side and can OOM-kill a small host.
+    const downscaleImage = (file, maxDim = 2000, quality = 0.92) => new Promise((resolve) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        if (scale >= 1) { resolve(file); return; }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          if (!blob) { resolve(file); return; }
+          resolve(new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' }));
+        }, 'image/jpeg', quality);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+      img.src = url;
+    });
+
+    const processPhotoFile = async (file) => {
+      if (!file) return;
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|m4v)$/i.test(file.name);
+      const isImage = file.type.startsWith('image/');
+      if (!isImage && !isVideo) {
+        showToast('Proszę wybrać plik graficzny (JPG, PNG, WEBP) lub wideo (MP4, MOV)');
+        return;
+      }
+      if (isImage) {
+        file = await downscaleImage(file);
+      }
+      const formData = new FormData();
+      formData.append('file', file);
+
+      try {
+        const res = await apiFetch('/api/photo/upload', {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd uploadu: ${data.detail || 'nieznany'}`);
+          return;
+        }
+        uploadedImagePath.value = data.file_path;
+        uploadedImageName.value = data.filename;
+        if (data.media_kind === 'video') {
+          uploadedImageUrl.value = '';
+          showToast(`Wgrano klip wideo${data.duration_s ? ` (${data.duration_s}s)` : ''} — publikacja jako Reel`);
+        } else {
+          uploadedImageUrl.value = '/' + data.file_path;
+          const nat = new Image();
+          nat.onload = () => {
+            cropImgNatural.value = { w: nat.naturalWidth, h: nat.naturalHeight };
+            nextTick(measureCropFrame);
+          };
+          nat.src = uploadedImageUrl.value;
+          cropZoom.value = 1;
+          cropCx.value = 0.5;
+          cropCy.value = 0.5;
+          cropTouched.value = false;
+          if (data.width && data.width < 1080) {
+            showToast(`⚠️ Wgrano zdjęcie, ale ma tylko ${data.width}×${data.height}px — feed wyświetla ~1080px, będzie rozmyte`);
+          } else {
+            showToast('Wgrano zdjęcie komponentów');
+          }
+          await applyAutoPlan();
+        }
+
+        // Auto-save uploaded image to active card's post — only as the
+        // default media when the post has none; never clobber a carousel.
+        const postId = await getActivePostId();
+        if (postId) {
+          const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
+          const paths = existing.length ? existing : [data.file_path];
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              media_paths: paths,
+            }),
+          });
+          if (activeKanbanCard.value) {
+            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+            activeKanbanCard.value.post.media_paths = paths;
+            if (activeKanbanCard.value.status === 'ideas') {
+              await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
+            } else {
+              await fetchKanban();
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Upload error:', err);
+        showToast('Błąd podczas wgrywania zdjęcia');
+      }
+    };
+
+    const uploadPhoto = async (e) => {
+      const file = e.target.files ? e.target.files[0] : null;
+      if (file) {
+        await processPhotoFile(file);
+      }
+      if (e.target) e.target.value = '';
+    };
+
+    const handlePhotoDrop = async (e) => {
+      isDraggingPhoto.value = false;
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        await processPhotoFile(file);
+      }
+    };
+
+    const processPhotoPreview = async () => {
+      if (!uploadedImagePath.value) return;
+      isProcessingPhoto.value = true;
+      try {
+        const res = await apiFetch('/api/photo/process-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image_path: uploadedImagePath.value,
+            clahe_clip: photoSettings.value.claheClip,
+            apply_clahe: photoSettings.value.claheClip > 1.0,
+            sharpen_amount: photoSettings.value.sharpenAmount,
+            denoise_strength: photoSettings.value.denoiseStrength,
+            wb_shift: photoSettings.value.wbShift,
+            aspect_ratio: photoSettings.value.aspectRatio,
+            crop_aspect: cropAspectStr.value,
+            ...(cropTouched.value
+              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
+              : {}),
+          }),
+        });
+        const data = await res.json();
+        photoPreviewUrl.value = data.preview_url + '?t=' + Date.now();
+      } catch (err) {
+        console.error('Preview error:', err);
+      } finally {
+        isProcessingPhoto.value = false;
+      }
+    };
+
+    // Deterministic auto-plan: fills sliders + cropper frame after upload.
+    // The plan is the same shape the Vision Director will emit, so the UI
+    // applies both identically.
+    const applyAutoPlan = async () => {
+      if (!uploadedImagePath.value) return;
+      try {
+        const res = await apiFetch('/api/photo/auto-plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image_path: uploadedImagePath.value,
+            aspect_ratio: photoSettings.value.aspectRatio,
+            crop_aspect: cropAspectStr.value,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && data.plan) {
+          const p = data.plan;
+          photoSettings.value.claheClip = p.apply_clahe ? p.clahe_clip_limit : 1.0;
+          photoSettings.value.sharpenAmount = p.unsharp_strength;
+          photoSettings.value.denoiseStrength = p.denoise_strength;
+          photoSettings.value.wbShift = p.color_temperature_shift;
+          if (Array.isArray(p.crop_box_normalized) && p.crop_box_normalized.length === 4) {
+            const [ymin, xmin, ymax, xmax] = p.crop_box_normalized;
+            const { w: iw, h: ih } = cropImgNatural.value;
+            const boxW = (xmax - xmin) * iw;
+            const boxH = (ymax - ymin) * ih;
+            if (iw && ih && boxW > 0 && boxH > 0) {
+              const [aw, ah] = cropAspectStr.value.split(':').map(parseFloat);
+              const baseW = Math.min(iw, ih * (aw / ah));
+              cropZoom.value = Math.min(5, Math.max(1, baseW / boxW));
+              cropCx.value = (xmin + xmax) / 2;
+              cropCy.value = (ymin + ymax) / 2;
+              cropTouched.value = true; // plan's crop must reach process-* payloads
+              clampCrop();
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Auto-plan error:', err);
+      }
+      await processPhotoPreview();
+    };
+
+    // One-shot gray-world white balance — reuses auto-plan but applies only
+    // the temperature shift.
+    const autoWhiteBalance = async () => {
+      if (!uploadedImagePath.value) return;
+      try {
+        const res = await apiFetch('/api/photo/auto-plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image_path: uploadedImagePath.value,
+            crop_aspect: cropAspectStr.value,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && data.plan) {
+          photoSettings.value.wbShift = data.plan.color_temperature_shift;
+          const s = data.plan.color_temperature_shift;
+          showToast(`Auto-WB: ${s > 0 ? '+' : ''}${s}${s === 0 ? ' (obraz neutralny)' : ''}`);
+        }
+      } catch (err) {
+        console.error('Auto-WB error:', err);
+      }
+    };
+
+    // Carousel hint — posts with >1 media publish as a CAROUSEL container.
+    const carouselMediaCount = computed(() =>
+      (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean).length
+    );
+
+    const isSavingPhoto = ref(false);
+    const useProcessedPhoto = async (appendToCarousel = false) => {
+      if (!uploadedImagePath.value) return;
+      isSavingPhoto.value = true;
+      try {
+        const res = await apiFetch('/api/photo/process-final', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image_path: uploadedImagePath.value,
+            clahe_clip: photoSettings.value.claheClip,
+            apply_clahe: photoSettings.value.claheClip > 1.0,
+            sharpen_amount: photoSettings.value.sharpenAmount,
+            denoise_strength: photoSettings.value.denoiseStrength,
+            wb_shift: photoSettings.value.wbShift,
+            aspect_ratio: photoSettings.value.aspectRatio,
+            crop_aspect: cropAspectStr.value,
+            ...(cropTouched.value
+              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
+              : {}),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd przetwarzania: ${data.detail || 'nieznany'}`);
+          return;
+        }
+        const postId = await getActivePostId();
+        if (postId) {
+          let paths = [data.file_path];
+          if (appendToCarousel) {
+            const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
+            paths = [...existing, data.file_path].slice(0, 10); // IG carousel cap
+          }
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              // Cover stays the first slide when appending to a carousel
+              ...(appendToCarousel ? {} : { thumbnail_url: data.file_url }),
+              media_paths: paths,
+            }),
+          });
+          if (activeKanbanCard.value) {
+            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+            if (!appendToCarousel) {
+              activeKanbanCard.value.post.thumbnail_url = data.file_url;
+            }
+            activeKanbanCard.value.post.media_paths = paths;
+            if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+              await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+            } else {
+              await fetchKanban();
+            }
+          }
+        }
+        if (data.width && data.width < 1080) {
+          showToast(`⚠️ Zdjęcie ustawione, ale wynik ma tylko ${data.width}×${data.height}px — za mało jak na feed (~1080px)`);
+        } else if (appendToCarousel) {
+          showToast(`Dodano slajd do karuzeli (${carouselMediaCount.value}/10)`);
+        } else {
+          showToast('Przetworzone zdjęcie ustawione jako media posta');
+        }
+      } catch (err) {
+        console.error('Process-final error:', err);
+        showToast('Błąd przetwarzania zdjęcia');
+      } finally {
+        isSavingPhoto.value = false;
+      }
+    };
+
+    const renderSpotlight4K = async () => {
+      if (!selectedGameId.value && !customGameTitle.value.trim()) return;
+      isRenderingSpotlight.value = true;
+      try {
+        const res = await apiFetch('/api/render/spotlight', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            game_id: selectedGameId.value || null,
+            custom_title: customGameTitle.value.trim() || null,
+            hero_image_path: uploadedImagePath.value || null,
+            aspect_ratio: photoSettings.value.aspectRatio,
+            high_res: false,
+            ...(cropTouched.value
+              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
+              : {}),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd renderu: ${data.detail || 'nieznany'}`);
+          return;
+        }
+        renderedSpotlightUrl.value = data.render_url + '?t=' + Date.now();
+        showToast('Wygenerowano kompozycję 4K Spotlight!');
+
+        // Auto-save render to active card's post!
+        const postId = await getActivePostId();
+        if (postId) {
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              thumbnail_url: data.render_url,
+              media_paths: [data.render_path],
+            }),
+          });
+          if (activeKanbanCard.value) {
+            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+            activeKanbanCard.value.post.thumbnail_url = data.render_url;
+            activeKanbanCard.value.post.media_paths = [data.render_path];
+            // Promote card to 'studio' if currently in 'ideas' or 'preparing'
+            if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+              await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+            } else {
+              await fetchKanban();
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Spotlight render error:', err);
+      } finally {
+        isRenderingSpotlight.value = false;
+      }
+    };
+
+    // ----------------------------------------------------
+    // TAB 3: ANTI-SLOP COPYWRITING
+    // ----------------------------------------------------
+    const copySelectedGameId = ref('');
+    const creatorNotes = ref('');
+    const isGeneratingHooks = ref(false);
+    const generatedHooks = ref(null);
+    const selectedHookVariant = ref('situational');
+    const activeCaption = ref('');
+    const threadsCaption = ref('');
+    const firstComment = ref('');
+    const activeHashtagCount = ref(0);
+    const validationMessage = ref('');
+    const copyEngineStatus = ref(null);
+    const selectedProvider = ref('');  // '' = auto
+
+    const fetchCopyEngineStatus = async () => {
+      try {
+        const res = await apiFetch('/api/copy/engine-status');
+        copyEngineStatus.value = await res.json();
+        // Sync selector to whatever the server has pinned (survives hot-reload)
+        selectedProvider.value = copyEngineStatus.value?.forced_provider || '';
+      } catch (_) {}
+    };
+
+    const setProvider = async (providerKey) => {
+      try {
+        const res = await apiFetch('/api/copy/provider', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: providerKey || null }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          selectedProvider.value = data.forced_provider || '';
+          // Update the status badge directly from the PUT response — it already
+          // contains the freshly resolved engine, no need to re-run health probes.
+          if (copyEngineStatus.value) {
+            copyEngineStatus.value = {
+              ...copyEngineStatus.value,
+              engine: data.engine,
+              forced_provider: data.forced_provider,
+            };
+          }
+        }
+      } catch (err) {
+        console.error('setProvider error:', err);
+      }
+    };
+
+    // Providers available for the selector: only those currently healthy + auto option
+    const availableProviders = computed(() => {
+      const rows = llmRows.value || [];
+      const opts = [{ key: '', label: '⚡ Auto (łańcuch priorytetów)' }];
+      for (const r of rows) {
+        if (r.ok) {
+          opts.push({ key: r.key, label: r.label });
+        }
+      }
+      return opts;
+    });
+
+    const hookLabels = {
+      situational: 'Sytuacyjny (Napięcie Solo)',
+      dilemma: 'Błąd / Dylemat Taktyczny',
+      mechanic: 'Mechanika & Satysfakcja',
+      community: 'Pytanie do Graczy Solo',
+    };
+
+    // Content angle (ToneStyle) — was contract-only, now wired through the API.
+    const selectedTone = ref('authentic_player');
+    const toneLabels = {
+      authentic_player: 'Autentyczny gracz (relacja z partii)',
+      tactical_deep_dive: 'Taktyczny deep-dive (analiza decyzji)',
+      dramatic_story: 'Narracja z napięciem (storytelling)',
+      honest_critique: 'Uczciwa krytyka (co zgrzyta)',
+    };
+
+    const notesWordCount = computed(() => {
+      if (!creatorNotes.value) return 0;
+      const words = creatorNotes.value.trim().split(/\s+/).filter(w => w.length > 1);
+      return words.length;
+    });
+
+    const hashtagCountValid = computed(() => {
+      return activeHashtagCount.value >= 3 && activeHashtagCount.value <= 5;
+    });
+
+    const onCopyGameChange = async () => {
+      selectedGameId.value = copySelectedGameId.value;
+      // Picking a shelf game clears any external BGG reference
+      copyGameRef.value = null;
+      if (activeKanbanCard.value) {
+        const matchingGame = games.value.find(g => g.id === copySelectedGameId.value);
+        activeKanbanCard.value.board_game = matchingGame || null;
+        activeKanbanCard.value.board_game_id = copySelectedGameId.value || null;
+        activeKanbanCard.value.game_ref = null;
+        try {
+          await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ board_game_id: copySelectedGameId.value || null, game_ref: null }),
+          });
+          await fetchKanban();
+        } catch (err) {
+          console.error('Error updating card game:', err);
+        }
+      }
+    };
+
+    // ---- BGG search for games outside the collection (game_ref) ----
+    const copyGameRef = ref(null);
+    const bggSearchQuery = ref('');
+    const bggSearchResults = ref([]);
+    const bggSearching = ref(false);
+    let bggSearchTimer = null;
+
+    const onBggSearchInput = () => {
+      clearTimeout(bggSearchTimer);
+      const q = bggSearchQuery.value.trim();
+      if (q.length < 2) {
+        bggSearchResults.value = [];
+        return;
+      }
+      bggSearchTimer = setTimeout(async () => {
+        bggSearching.value = true;
+        try {
+          const res = await apiFetch(`/api/bgg/search?q=${encodeURIComponent(q)}`);
+          if (res.ok) {
+            const data = await res.json();
+            bggSearchResults.value = data.results || [];
+          }
+        } catch (err) {
+          console.error('BGG search failed:', err);
+        } finally {
+          bggSearching.value = false;
+        }
+      }, 500);
+    };
+
+    const pickBggGame = async (hit) => {
+      bggSearchResults.value = [];
+      bggSearchQuery.value = hit.name;
+      try {
+        const res = await apiFetch(`/api/bgg/resolve?bgg_id=${encodeURIComponent(hit.id)}`);
+        if (!res.ok) {
+          copyGameRef.value = { id: hit.id, name: hit.name };
+        } else {
+          copyGameRef.value = await res.json();
+        }
+      } catch (err) {
+        console.error('BGG resolve failed:', err);
+        copyGameRef.value = { id: hit.id, name: hit.name };
+      }
+      copySelectedGameId.value = '';
+      selectedGameId.value = '';
+      if (activeKanbanCard.value) {
+        activeKanbanCard.value.board_game_id = null;
+        activeKanbanCard.value.board_game = null;
+        activeKanbanCard.value.game_ref = JSON.stringify(copyGameRef.value);
+        try {
+          await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ board_game_id: null, game_ref: activeKanbanCard.value.game_ref }),
+          });
+        } catch (err) {
+          console.error('Error saving game_ref:', err);
+        }
+      }
+    };
+
+    const clearGameRef = async () => {
+      copyGameRef.value = null;
+      bggSearchQuery.value = '';
+      if (activeKanbanCard.value) {
+        activeKanbanCard.value.game_ref = null;
+        try {
+          await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ game_ref: null }),
+          });
+        } catch (err) {
+          console.error('Error clearing game_ref:', err);
+        }
+      }
+    };
+
+    // ---- Content angle (card-level) + VERSUS opponent picker ----
+    const contentAngle = ref('');
+    const angleLabels = {
+      UNBOXING: 'Unboxing / pierwsze wrażenia',
+      MID_CAMPAIGN: 'Relacja z kampanii / partii',
+      CRITICAL_PERSPECTIVE: 'Krytyczna perspektywa',
+      VERSUS: 'Pojedynek (gra vs gra)',
+      NEWS_REACTION: 'Reakcja na news',
+      CROWDFUNDING_PICK: 'Wybór z crowdfundingu',
+    };
+    const versusGame = ref(null); // BoardGame snapshot dict (any BGG game)
+    const versusQuery = ref('');
+    const versusResults = ref([]);
+    const versusSearching = ref(false);
+    let versusSearchTimer = null;
+
+    const saveCardAngle = async (angle, angleRef) => {
+      if (!activeKanbanCard.value) return;
+      activeKanbanCard.value.content_angle = angle || null;
+      activeKanbanCard.value.angle_ref = angleRef || null;
+      try {
+        await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content_angle: angle || null, angle_ref: angleRef || null }),
+        });
+      } catch (err) {
+        console.error('Error saving content_angle:', err);
+      }
+    };
+
+    const onContentAngleChange = async () => {
+      if (contentAngle.value !== 'VERSUS') {
+        versusGame.value = null;
+        versusQuery.value = '';
+        versusResults.value = [];
+        await saveCardAngle(contentAngle.value, null);
+      } else {
+        await saveCardAngle(
+          contentAngle.value,
+          versusGame.value ? `bgg:${versusGame.value.id}` : null,
+        );
+      }
+    };
+
+    const onVersusSearchInput = () => {
+      clearTimeout(versusSearchTimer);
+      const q = versusQuery.value.trim();
+      if (q.length < 2) {
+        versusResults.value = [];
+        return;
+      }
+      versusSearchTimer = setTimeout(async () => {
+        versusSearching.value = true;
+        try {
+          const res = await apiFetch(`/api/bgg/search?q=${encodeURIComponent(q)}`);
+          if (res.ok) {
+            const data = await res.json();
+            versusResults.value = data.results || [];
+          }
+        } catch (err) {
+          console.error('BGG versus search failed:', err);
+        } finally {
+          versusSearching.value = false;
+        }
+      }, 500);
+    };
+
+    const pickVersusGame = async (hit) => {
+      versusResults.value = [];
+      versusQuery.value = hit.name;
+      try {
+        const res = await apiFetch(`/api/bgg/resolve?bgg_id=${encodeURIComponent(hit.id)}`);
+        versusGame.value = res.ok ? await res.json() : { id: hit.id, name: hit.name };
+      } catch (err) {
+        console.error('BGG resolve failed:', err);
+        versusGame.value = { id: hit.id, name: hit.name };
+      }
+      await saveCardAngle('VERSUS', `bgg:${versusGame.value.id}`);
+    };
+
+    const clearVersusGame = async () => {
+      versusGame.value = null;
+      versusQuery.value = '';
+      versusResults.value = [];
+      await saveCardAngle(contentAngle.value, null);
+    };
+
+    let notesSaveTimer = null;
+    const onNotesInput = () => {
+      clearTimeout(notesSaveTimer);
+      notesSaveTimer = setTimeout(() => {
+        saveNotesToActiveCard();
+      }, 400);
+    };
+
+    const saveNotesToActiveCard = async () => {
+      const postId = await getActivePostId();
+      if (postId) {
+        try {
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              draft_notes: creatorNotes.value,
+            }),
+          });
+          if (activeKanbanCard.value && activeKanbanCard.value.post) {
+            activeKanbanCard.value.post.draft_notes = creatorNotes.value;
+          }
+        } catch (err) {
+          console.error('Error auto-saving notes:', err);
+        }
+      }
+    };
+
+    let captionSaveTimer = null;
+    const onCaptionInput = () => {
+      const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
+      activeHashtagCount.value = tags.length;
+      clearTimeout(captionSaveTimer);
+      captionSaveTimer = setTimeout(() => {
+        saveCaptionToActiveCard();
+      }, 500);
+    };
+
+    const saveCaptionToActiveCard = async () => {
+      const postId = await getActivePostId();
+      if (postId) {
+        try {
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              caption: activeCaption.value,
+              generated_caption: activeCaption.value,
+            }),
+          });
+          if (activeKanbanCard.value && activeKanbanCard.value.post) {
+            activeKanbanCard.value.post.caption = activeCaption.value;
+            activeKanbanCard.value.post.generated_caption = activeCaption.value;
+          }
+        } catch (err) {
+          console.error('Error auto-saving caption:', err);
+        }
+      }
+    };
+
+    const saveFirstComment = async () => {
+      const postId = await getActivePostId();
+      if (postId) {
+        try {
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ first_comment: firstComment.value || null }),
+          });
+          if (activeKanbanCard.value && activeKanbanCard.value.post) {
+            activeKanbanCard.value.post.first_comment = firstComment.value || null;
+          }
+        } catch (err) {
+          console.error('Error saving first comment:', err);
+        }
+      }
+    };
+
+    const sanitizeCaption = async () => {
+      const pairs = [
+        [activeCaption, 'caption'],
+        [threadsCaption, 'threads_caption'],
+        [firstComment, 'first_comment'],
+      ];
+      let changedAny = false;
+      try {
+        for (const [target, field] of pairs) {
+          const text = target.value;
+          if (!text) continue;
+          const res = await apiFetch('/api/copy/sanitize', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+          });
+          const data = await res.json();
+          if (data.changed) {
+            target.value = data.cleaned;
+            changedAny = true;
+            const postId = await getActivePostId();
+            if (postId) {
+              await apiFetch(`/api/posts/${postId}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ [field]: data.cleaned, ...(field === 'caption' ? { generated_caption: data.cleaned } : {}) }),
+              });
+            }
+          }
+        }
+        showToast(changedAny
+          ? 'Wyczyszczono artefakty AI (długie myślniki, cudzysłowy, markdown)'
+          : 'Tekst jest już czysty — brak artefaktów AI');
+        if (activeKanbanCard.value && activeKanbanCard.value.post) {
+          activeKanbanCard.value.post.caption = activeCaption.value;
+          activeKanbanCard.value.post.generated_caption = activeCaption.value;
+          activeKanbanCard.value.post.threads_caption = threadsCaption.value;
+          activeKanbanCard.value.post.first_comment = firstComment.value;
+        }
+      } catch (err) {
+        console.error('Sanitize error:', err);
+        showToast('Błąd czyszczenia tekstu');
+      }
+    };
+
+    const generateHooks = async () => {
+      if (notesWordCount.value < 5) return;
+      isGeneratingHooks.value = true;
+      validationMessage.value = '';
+      // Save draft notes
+      await saveNotesToActiveCard();
+      try {
+        const res = await apiFetch('/api/copy/hooks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notes: creatorNotes.value,
+            game_id: copySelectedGameId.value || null,
+            game_ref: copyGameRef.value,
+            content_angle: contentAngle.value || null,
+            versus_game_ref: versusGame.value,
+          }),
+        });
+        if (!res.ok) {
+          const errData = await res.json();
+          validationMessage.value = errData.detail || 'Błąd walidacji notatki';
+          return;
+        }
+        const data = await res.json();
+        generatedHooks.value = data.hooks;
+        if (data.engine) {
+          copyEngineStatus.value = { engine: data.engine };
+        }
+        await composeFullCaption();
+      } catch (err) {
+        console.error('Error generating hooks:', err);
+      } finally {
+        isGeneratingHooks.value = false;
+      }
+    };
+
+    const selectHook = async (variantKey) => {
+      selectedHookVariant.value = variantKey;
+      await composeFullCaption();
+    };
+
+    const onToneChange = async () => {
+      if (generatedHooks.value) {
+        await composeFullCaption();
+      }
+    };
+
+    const composeFullCaption = async () => {
+      try {
+        const res = await apiFetch('/api/copy/compose', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notes: creatorNotes.value,
+            hook_variant: selectedHookVariant.value,
+            game_id: copySelectedGameId.value || null,
+            game_ref: copyGameRef.value,
+            hook_text: generatedHooks.value ? generatedHooks.value[selectedHookVariant.value] : null,
+            tone: selectedTone.value,
+            with_threads: true,
+            content_angle: contentAngle.value || null,
+            versus_game_ref: versusGame.value,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          activeCaption.value = data.caption;
+          threadsCaption.value = data.threads_caption || '';
+          activeHashtagCount.value = parseInt(data.hashtag_count || '0');
+          if (data.engine) {
+            copyEngineStatus.value = { engine: data.engine };
+          }
+
+          // Auto-save generated caption to active card's post!
+          const postId = await getActivePostId();
+          if (postId) {
+            await apiFetch(`/api/posts/${postId}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                draft_notes: creatorNotes.value,
+                generated_caption: data.caption,
+                caption: data.caption,
+                threads_caption: data.threads_caption || null,
+                hook_type: selectedHookVariant.value,
+              }),
+            });
+            if (activeKanbanCard.value) {
+              if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+              activeKanbanCard.value.post.draft_notes = creatorNotes.value;
+              activeKanbanCard.value.post.generated_caption = data.caption;
+              activeKanbanCard.value.post.caption = data.caption;
+              activeKanbanCard.value.post.hook_type = selectedHookVariant.value;
+              if (activeKanbanCard.value.status === 'ideas') {
+                await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
+              } else {
+                await fetchKanban();
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Error composing caption:', err);
+      }
+    };
+
+    const copyCaptionToClipboard = () => {
+      if (!activeCaption.value) return;
+      copyText(activeCaption.value);
+    };
+
+    const copyText = (text) => {
+      navigator.clipboard.writeText(text).then(() => {
+        showToast('Skopiowano treść do schowka!');
+      }).catch(() => {
+        showToast('Nie udało się skopiować automatycznie.');
+      });
+    };
+
+    const renderedMockupUrl = ref(null);
+    const isGeneratingMockup = ref(false);
+
+    const generateMockupPng = async () => {
+      if (!activeCaption.value) return;
+      isGeneratingMockup.value = true;
+      try {
+        const res = await apiFetch('/api/copy/render-mockup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            caption: activeCaption.value,
+            game_id: copySelectedGameId.value || null,
+            image_path: uploadedImagePath.value || null,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          renderedMockupUrl.value = data.mockup_url;
+          showToast('Wygenerowano makietę posta Instagram (PNG)!');
+        } else {
+          showToast('Błąd generowania makiety');
+        }
+      } catch (err) {
+        console.error('Error generating mockup:', err);
+        showToast('Błąd połączenia z serwerem');
+      } finally {
+        isGeneratingMockup.value = false;
+      }
+    };
+
+    // ----------------------------------------------------
+    // POST APPROVAL & EXPORT (Unified Pipeline Actions)
+    // ----------------------------------------------------
+    const approveCard = async (card) => {
+      if (!card) return;
+      let postId = card.post ? card.post.id : null;
+      if (!postId && card.id) {
+        try {
+          const pRes = await apiFetch(`/api/posts/by-card/${card.id}`);
+          if (pRes.ok) {
+            const pData = await pRes.json();
+            card.post = pData;
+            postId = pData.id;
+          }
+        } catch (_) {}
+      }
+      if (!postId) return;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/approve`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_approved: true }),
+        });
+        if (res.ok) {
+          showToast('Post zatwierdzony! Karta w kolumnie "Zatwierdzone".');
+          await fetchKanban();
+        }
+      } catch (err) {
+        console.error('Error approving post:', err);
+        showToast('Błąd podczas zatwierdzania posta');
+      }
+    };
+
+    const approveActiveCard = async () => {
+      if (activeKanbanCard.value) {
+        await approveCard(activeKanbanCard.value);
+      }
+    };
+
+    const exportCard = async (card) => {
+      if (!card) return;
+      let postId = card.post ? card.post.id : null;
+      if (!postId && card.id) {
+        try {
+          const pRes = await apiFetch(`/api/posts/by-card/${card.id}`);
+          if (pRes.ok) {
+            const pData = await pRes.json();
+            card.post = pData;
+            postId = pData.id;
+          }
+        } catch (_) {}
+      }
+      if (!postId) return;
+      try {
+        const res = await apiFetch('/api/export/post', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            post_id: postId,
+          }),
+        });
+        if (res.ok) {
+          showToast('Wygenerowano pakiet publikacyjny w exports/!');
+          activeTab.value = 'export';
+          await fetchExports();
+          await fetchKanban();
+        } else {
+          const err = await res.json();
+          showToast(`Błąd eksportu: ${err.detail || 'Nieznany błąd'}`);
+        }
+      } catch (err) {
+        console.error('Export error:', err);
+        showToast('Błąd podczas eksportu posta');
+      }
+    };
+
+    const exportActiveCard = async () => {
+      if (activeKanbanCard.value) {
+        await exportCard(activeKanbanCard.value);
+      }
+    };
+
+    // ----------------------------------------------------
+    // TAB 4: MOJA PÓŁKA & BGG RADAR
+    // ----------------------------------------------------
+    const games = ref([]);
+    const searchQuery = ref('');
+    const bggUsername = ref('');
+    const isSyncingBgg = ref(false);
+    const hotnessList = ref([]);
+    const hotnessMeta = ref(null);
+    const hotnessSourceLabel = computed(() => {
+      if (!hotnessMeta.value) return '';
+      const source = hotnessMeta.value.source;
+      const original = hotnessMeta.value.original_source;
+      if (source === 'live') return 'LIVE BGG';
+      if (source === 'cache') return original === 'fallback' ? 'CACHE · fallback' : 'CACHE · live';
+      if (source === 'fallback') return 'OFFLINE FALLBACK';
+      return 'ŹRÓDŁO NIEZNANE';
+    });
+    const hotnessIsFallback = computed(() => {
+      if (!hotnessMeta.value) return false;
+      return hotnessMeta.value.source === 'fallback' || hotnessMeta.value.original_source === 'fallback';
+    });
+    const publishers = ref([]);
+
+    const fetchGames = async () => {
+      try {
+        const q = searchQuery.value ? `?query=${encodeURIComponent(searchQuery.value)}` : '';
+        const res = await apiFetch(`/api/collection${q}`);
+        const data = await res.json();
+        games.value = data.games || [];
+      } catch (err) {
+        console.error('Error fetching collection:', err);
+      }
+    };
+
+    let searchTimer = null;
+    const debouncedSearch = () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        fetchGames();
+      }, 300);
+    };
+
+    const fetchHotness = async () => {
+      try {
+        const res = await apiFetch('/api/radar/hotness');
+        const data = await res.json();
+        hotnessList.value = data.hotness || [];
+        hotnessMeta.value = data.meta || null;
+      } catch (err) {
+        console.error('Error fetching hotness:', err);
+      }
+    };
+
+    const forumThreads = ref([]);
+    const isFetchingForum = ref(false);
+    const forumFilterSolo = ref(false);
+    const forumFilterGame = ref('');
+    const forumCategory = ref('');
+
+    const setForumCategory = (cat) => {
+      forumCategory.value = cat;
+      fetchForumThreads(false);
+    };
+    
+    const fetchForumThreads = async (refresh = false) => {
+      isFetchingForum.value = true;
+      try {
+        let url = '/api/forum/threads?';
+        if (forumCategory.value) url += `category=${encodeURIComponent(forumCategory.value)}&`;
+        else if (forumFilterSolo.value) url += 'solo=1&';
+        if (forumFilterGame.value) url += `game=${encodeURIComponent(forumFilterGame.value)}&`;
+        if (refresh) url += 'refresh=1&';
+        const res = await apiFetch(url);
+        forumThreads.value = await res.json();
+      } catch (err) {
+        console.error('Error fetching forum threads:', err);
+      } finally {
+        isFetchingForum.value = false;
+      }
+    };
+
+    const synthesizeThread = async (thread) => {
+      showToast(`Uruchamiam syntezę AI dla wątku: ${thread.title}...`);
+      try {
+        const res = await apiFetch('/api/forum/synthesize-thread', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            thread_id: thread.thread_id,
+            title: thread.title,
+            snippet: thread.summary_snippet || ''
+          })
+        });
+        const data = await res.json();
+        
+        // Zrób kartę na podstawie syntezy
+        const cardRes = await apiFetch('/api/kanban', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: thread.title,
+            status: 'ideas',
+            draft_notes: data.starter_notes,
+            content_angle: data.content_angle || 'CRITICAL_PERSPECTIVE',
+          })
+        });
+        if (cardRes.ok) {
+          showToast('Karta utworzona! Sprawdź Kanban.');
+          await fetchKanban();
+        } else {
+          showToast('Błąd przy tworzeniu karty.');
+        }
+      } catch (err) {
+        console.error('Błąd syntezy AI:', err);
+        showToast('Błąd połączenia z modułem syntezy AI.');
+      }
+    };
+
+    const fetchPublishers = async () => {
+      try {
+        const res = await apiFetch('/api/publishers');
+        const data = await res.json();
+        publishers.value = data.publishers || [];
+      } catch (err) {
+        console.error('Error fetching publishers:', err);
+      }
+    };
+
+    const verifyPub = async (pubId) => {
+      try {
+        await apiFetch(`/api/publishers/${pubId}/verify`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_verified: true }),
+        });
+        showToast('Wydawca zweryfikowany na stałe');
+        await fetchPublishers();
+      } catch (err) {
+        console.error('Error verifying publisher:', err);
+      }
+    };
+
+    const newPubName = ref('');
+    const newPubHandle = ref('');
+    const editingPubId = ref(null);
+    const editPubName = ref('');
+    const editPubHandle = ref('');
+    const editPubVerified = ref(false);
+
+    const normalizeHandle = (h) => {
+      const clean = (h || '').trim().replace(/^@+/, '');
+      return clean ? '@' + clean : '';
+    };
+
+    const addPublisher = async () => {
+      try {
+        const res = await apiFetch('/api/publishers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            bgg_publisher_name: newPubName.value.trim(),
+            ig_handle: normalizeHandle(newPubHandle.value),
+            is_verified: true, // manually entered = human-confirmed
+            notes: 'Dodany ręcznie z zakładki Wydawcy',
+          }),
+        });
+        if (!res.ok) throw new Error('save failed');
+        newPubName.value = '';
+        newPubHandle.value = '';
+        showToast('Dodano wydawcę (ręczny wpis = zweryfikowany)');
+        await fetchPublishers();
+      } catch (err) {
+        showToast('Błąd dodawania wydawcy');
+        console.error('Error adding publisher:', err);
+      }
+    };
+
+    const startEditPub = (pub) => {
+      editingPubId.value = pub.id;
+      editPubName.value = pub.bgg_publisher_name;
+      editPubHandle.value = pub.ig_handle;
+      editPubVerified.value = !!pub.is_verified;
+    };
+
+    const savePubEdit = async (pubId) => {
+      try {
+        const res = await apiFetch(`/api/publishers/${pubId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            bgg_publisher_name: editPubName.value.trim(),
+            ig_handle: normalizeHandle(editPubHandle.value),
+            is_verified: editPubVerified.value,
+          }),
+        });
+        if (!res.ok) throw new Error('save failed');
+        editingPubId.value = null;
+        showToast('Zaktualizowano wydawcę');
+        await fetchPublishers();
+      } catch (err) {
+        showToast('Błąd zapisu wydawcy');
+        console.error('Error updating publisher:', err);
+      }
+    };
+
+    const deletePub = async (pub) => {
+      if (!confirm(`Usunąć mapowanie "${pub.bgg_publisher_name}" (${pub.ig_handle})?`)) return;
+      try {
+        await apiFetch(`/api/publishers/${pub.id}`, { method: 'DELETE' });
+        showToast('Usunięto wydawcę');
+        await fetchPublishers();
+      } catch (err) {
+        console.error('Error deleting publisher:', err);
+      }
+    };
+
+    // ----------------------------------------------------
+    // CONTENT SIGNATURES (reusable caption / first-comment / Threads blocks)
+    // ----------------------------------------------------
+    const signatures = ref([]);
+    const newSigName = ref('');
+    const newSigKind = ref('caption');
+    const newSigContent = ref('');
+    const editingSigId = ref(null);
+    const editSig = ref({ name: '', content: '', kind: 'caption' });
+
+    const fetchSignatures = async () => {
+      try {
+        const res = await apiFetch('/api/signatures');
+        const data = await res.json();
+        signatures.value = data.signatures || [];
+      } catch (err) {
+        console.error('Error fetching signatures:', err);
+      }
+    };
+
+    const addSignature = async () => {
+      try {
+        const res = await apiFetch('/api/signatures', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: newSigName.value.trim(),
+            content: newSigContent.value.trim(),
+            kind: newSigKind.value,
+            is_default: signatures.value.filter((sig) => sig.kind === newSigKind.value).length === 0,
+          }),
+        });
+        if (!res.ok) throw new Error('save failed');
+        newSigName.value = '';
+        newSigContent.value = '';
+        showToast('Dodano sygnaturę');
+        await fetchSignatures();
+      } catch (err) {
+        showToast('Błąd dodawania sygnatury');
+        console.error('Error adding signature:', err);
+      }
+    };
+
+    const startEditSig = (sig) => {
+      editingSigId.value = sig.id;
+      editSig.value = { name: sig.name, content: sig.content, kind: sig.kind };
+    };
+
+    const saveSigEdit = async (sigId) => {
+      try {
+        const res = await apiFetch(`/api/signatures/${sigId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(editSig.value),
+        });
+        if (!res.ok) throw new Error('save failed');
+        editingSigId.value = null;
+        showToast('Zaktualizowano sygnaturę');
+        await fetchSignatures();
+      } catch (err) {
+        showToast('Błąd zapisu sygnatury');
+        console.error('Error updating signature:', err);
+      }
+    };
+
+    const deleteSig = async (sig) => {
+      if (!confirm(`Usunąć sygnaturę "${sig.name}"?`)) return;
+      try {
+        await apiFetch(`/api/signatures/${sig.id}`, { method: 'DELETE' });
+        showToast('Usunięto sygnaturę');
+        await fetchSignatures();
+      } catch (err) {
+        console.error('Error deleting signature:', err);
+      }
+    };
+
+    const setSigDefault = async (sig) => {
+      try {
+        await apiFetch(`/api/signatures/${sig.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_default: true }),
+        });
+        showToast('Ustawiono domyślną sygnaturę');
+        await fetchSignatures();
+      } catch (err) {
+        console.error('Error setting default signature:', err);
+      }
+    };
+
+    const insertSignature = async (sig) => {
+      const content = (sig.content || '').trim();
+      if (!content) return;
+      if (!activeKanbanCard.value) {
+        showToast('Najpierw wybierz aktywny projekt, do którego wstawić sygnaturę.');
+        return;
+      }
+      if (sig.kind === 'first_comment') {
+        firstComment.value = firstComment.value.trim() ? `${firstComment.value.trim()}\n\n${content}` : content;
+        await saveFirstComment();
+        showToast('Wstawiono sygnaturę do pierwszego komentarza');
+        return;
+      }
+      const target = sig.kind === 'threads' ? threadsCaption : activeCaption;
+      target.value = target.value.trim() ? `${target.value.trim()}\n\n${content}` : content;
+      const postId = await getActivePostId();
+      if (postId) {
+        const body = sig.kind === 'threads'
+          ? { threads_caption: threadsCaption.value }
+          : { caption: activeCaption.value, generated_caption: activeCaption.value };
+        await apiFetch(`/api/posts/${postId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (activeKanbanCard.value.post) {
+          if (sig.kind === 'threads') {
+            activeKanbanCard.value.post.threads_caption = threadsCaption.value;
+          } else {
+            activeKanbanCard.value.post.caption = activeCaption.value;
+            activeKanbanCard.value.post.generated_caption = activeCaption.value;
+          }
+        }
+      }
+      showToast('Wstawiono sygnaturę do aktywnej treści');
+    };
+
+    // ----------------------------------------------------
+    // PROACTIVE RADAR (tygodniowe propozycje -> kolumna Pomysły)
+    // ----------------------------------------------------
+    const radarReport = ref(null);
+    const isLoadingRadar = ref(false);
+    const isPopulatingIdeas = ref(false);
+    const populatedIdeaIds = ref([]);
+
+    const fetchRadarProposals = async () => {
+      isLoadingRadar.value = true;
+      try {
+        const res = await apiFetch('/api/radar/proposals');
+        if (res.ok) {
+          radarReport.value = await res.json();
+        } else {
+          showToast('Nie udało się wygenerować propozycji radaru');
+        }
+      } catch (err) {
+        console.error('Radar proposals error:', err);
+        showToast('Błąd połączenia z radarem');
+      } finally {
+        isLoadingRadar.value = false;
+      }
+    };
+
+    const populateIdeas = async (ideaIds = null) => {
+      isPopulatingIdeas.value = true;
+      try {
+        const res = await apiFetch('/api/radar/populate-ideas', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(ideaIds ? { idea_ids: ideaIds } : {}),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          const n = (data.created || []).length;
+          const done = (data.created || []).concat(data.skipped || []);
+          populatedIdeaIds.value = populatedIdeaIds.value.concat(done.map(c => c.idea_id));
+          if (n > 0) {
+            showToast(`Dodano ${n} pomysł(ów) do kolumny Pomysły!`);
+          } else {
+            showToast('Brak nowych pomysłów — duplikaty pominięte.');
+          }
+          await fetchKanban();
+        } else {
+          showToast(`Błąd radaru: ${data.detail || 'nieznany błąd'}`);
+        }
+      } catch (err) {
+        console.error('Populate ideas error:', err);
+        showToast('Błąd podczas dodawania pomysłów');
+      } finally {
+        isPopulatingIdeas.value = false;
+      }
+    };
+
+    // ----------------------------------------------------
+    // META GRAPH API PUBLISHING & INSIGHTS
+    // ----------------------------------------------------
+    const metaStatus = ref(null);
+    const publishingPostId = ref(null);
+    const publishTargetsByPost = ref({});
+
+    const getPublishTargets = (card) => {
+      const postId = card && card.post ? card.post.id : null;
+      if (!postId) return ['instagram'];
+      if (!publishTargetsByPost.value[postId]) {
+        publishTargetsByPost.value[postId] = [...(card.post.publish_targets || ['instagram'])];
+      }
+      return publishTargetsByPost.value[postId];
+    };
+
+    const setPublishTargets = async (card, target, checked) => {
+      const postId = card && card.post ? card.post.id : null;
+      if (!postId) return;
+      const current = new Set(getPublishTargets(card));
+      if (checked) current.add(target); else current.delete(target);
+      if (!current.size) {
+        showToast('Wybierz co najmniej jedną platformę');
+        publishTargetsByPost.value[postId] = [...getPublishTargets(card)];
+        return;
+      }
+      const targets = [...current];
+      publishTargetsByPost.value[postId] = targets;
+      card.post.publish_targets = targets;
+      try {
+        await apiFetch(`/api/posts/${postId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ publish_targets: targets }),
+        });
+      } catch (err) {
+        console.error('Publish targets save failed:', err);
+      }
+    };
+    const refreshingInsightsId = ref(null);
+    // Persistent publish-failure feedback — a toast disappears, a modal stays
+    // until dismissed. publishError = { message, title } | null.
+    const publishError = ref(null);
+    const openPublishError = (message, title) => {
+      publishError.value = { message: message || 'Nieznany błąd publikacji', title: title || '' };
+    };
+
+    const fetchMetaStatus = async () => {
+      try {
+        const res = await apiFetch('/api/meta/status');
+        metaStatus.value = await res.json();
+      } catch (err) {
+        console.error('Meta status error:', err);
+      }
+    };
+
+    const metaBadgeTitle = computed(() => {
+      const s = metaStatus.value;
+      if (!s) return 'Meta Graph API: sprawdzanie…';
+      if (!s.configured) return 'Meta Graph API: brak konfiguracji — uzupełnij META_UNIFIED_ACCESS_TOKEN i INSTAGRAM_BUSINESS_ACCOUNT_ID w .env';
+      if (!s.token_valid) return 'Meta Graph API: unified token nieprawidłowy lub unieważniony';
+      const parts = ['Meta Graph API: Unified Login połączony'];
+      if (s.token_expiry_semantics === 'non_expiring') parts.push('token bez daty wygaśnięcia');
+      if (s.token_expiry_semantics === 'expires' && s.token_expires_in_days != null) parts.push(`token wygasa za ${s.token_expires_in_days} dni`);
+      if ((s.missing_scopes || []).length) parts.push(`brak uprawnień: ${s.missing_scopes.join(', ')}`);
+      return parts.join(' — ');
+    });
+
+    const metaBadgeHasMissingScopes = computed(() => {
+      const s = metaStatus.value;
+      return !!s && (s.missing_scopes || []).length > 0;
+    });
+
+    const metaBadgeExpiresSoon = computed(() => {
+      const s = metaStatus.value;
+      return !!s && s.token_expiry_semantics === 'expires' && s.token_expires_in_days != null && s.token_expires_in_days < 7;
+    });
+
+    // Polls post state while the backend runs the publish in a background
+    // task (container -> poll -> media_publish can take minutes for Reels).
+    const pollPublishStatus = async (postId) => {
+      const deadline = Date.now() + 360000; // 6 min — covers Reels processing
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 3000));
+        try {
+          const res = await apiFetch(`/api/posts/${postId}`);
+          if (!res.ok) continue;
+          const post = await res.json();
+          if (post.publish_status === 'published') {
+            const link = post.permalink;
+            const labels = { instagram: 'Instagram', facebook: 'Facebook', threads: 'Threads' };
+            const targetLabel = (post.publish_targets || ['instagram']).map(t => labels[t] || t).join(', ');
+            showToast(link ? `Opublikowano na: ${targetLabel}. Link skopiowany do schowka.` : `Opublikowano na: ${targetLabel}.`);
+            if (link) copyText(link);
+            await fetchKanban();
+            return;
+          }
+          if (post.publish_status === 'failed') {
+            openPublishError(post.publish_error || 'błąd Meta API');
+            await fetchKanban();
+            return;
+          }
+        } catch (_) { /* keep polling */ }
+      }
+      showToast('Meta wciąż przetwarza publikację — odśwież tablicę za chwilę.');
+      await fetchKanban();
+    };
+
+    const publishCard = async (card) => {
+      if (!card) return;
+      const postId = card.post ? card.post.id : null;
+      const targets = getPublishTargets(card);
+      if (!postId) {
+        showToast('Brak powiązanego posta dla tej karty');
+        return;
+      }
+      if (!confirm(`Opublikować ten post na: ${targets.join(', ')}?\n\nAkcja nieodwracalna — upewnij się, że grafika i podpis są finalne.`)) return;
+      publishingPostId.value = postId;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/publish`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ publish_targets: targets }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 202) {
+          showToast('Publikacja rozpoczęta — Meta przetwarza media w tle…');
+          await pollPublishStatus(postId);
+        } else {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'błąd Meta API');
+          openPublishError(msg, card.title);
+        }
+      } catch (err) {
+        console.error('Publish error:', err);
+        showToast('Błąd połączenia podczas publikacji');
+      } finally {
+        publishingPostId.value = null;
+      }
+    };
+
+    const hasInsights = (card) => {
+      const ins = card && card.post ? card.post.insights : null;
+      return ins && (ins.like_count != null || ins.reach != null || ins.impressions != null);
+    };
+
+    const refreshPostInsights = async (card) => {
+      const postId = card && card.post ? card.post.id : null;
+      if (!postId) return;
+      refreshingInsightsId.value = postId;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/insights`);
+        const data = await res.json();
+        if (res.ok) {
+          card.post.insights = data;
+          showToast('Zaktualizowano metryki posta');
+        } else {
+          showToast(`Metryki: ${data.detail || 'błąd'}`);
+        }
+      } catch (err) {
+        console.error('Insights error:', err);
+        showToast('Błąd pobierania metryk');
+      } finally {
+        refreshingInsightsId.value = null;
+      }
+    };
+
+    // ----------------------------------------------------
+    // AUTO-PUBLISH SCHEDULING (local scheduler)
+    // ----------------------------------------------------
+    const scheduleInputs = ref({});
+
+    const schedulePost = async (card) => {
+      const postId = card && card.post ? card.post.id : null;
+      const when = postId ? scheduleInputs.value[postId] : null;
+      if (!postId || !when) return;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/schedule`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scheduled_for: when }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showToast(`Zaplanowano publikację: ${new Date(data.scheduled_for).toLocaleString('pl-PL')}`);
+          await fetchKanban();
+        } else {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'błąd');
+          showToast(`Planowanie nieudane: ${msg}`);
+        }
+      } catch (err) {
+        console.error('Schedule error:', err);
+        showToast('Błąd podczas planowania publikacji');
+      }
+    };
+
+    const unschedulePost = async (card) => {
+      const postId = card && card.post ? card.post.id : null;
+      if (!postId) return;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/schedule`, { method: 'DELETE' });
+        if (res.ok) {
+          showToast('Anulowano zaplanowaną publikację');
+          await fetchKanban();
+        } else {
+          const data = await res.json();
+          showToast(`Błąd: ${data.detail || 'nieznany'}`);
+        }
+      } catch (err) {
+        console.error('Unschedule error:', err);
+        showToast('Błąd podczas anulowania planu');
+      }
+    };
+
+    // ----------------------------------------------------
+    // CREATOR PERSONA (mined from own IG captions)
+    // ----------------------------------------------------
+    const persona = ref(null);
+    const personaLoading = ref(false);
+
+    const fetchPersona = async () => {
+      try {
+        const res = await apiFetch('/api/persona');
+        persona.value = await res.json();
+      } catch (err) {
+        console.error('Persona fetch error:', err);
+      }
+    };
+
+    const refreshPersona = async () => {
+      personaLoading.value = true;
+      try {
+        const res = await apiFetch('/api/persona/refresh', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok) {
+          persona.value = { exists: true, ...data };
+          showToast(`Persona wypracowana (${data.analysis_engine}) — copywriter pisze Twoim głosem`);
+        } else {
+          showToast(`Persona: ${data.detail || 'błąd'}`);
+        }
+      } catch (err) {
+        console.error('Persona refresh error:', err);
+        showToast('Błąd analizy persony');
+      } finally {
+        personaLoading.value = false;
+      }
+    };
+
+    // ----------------------------------------------------
+    // API HEALTH (IG / FB Page / Threads) — status modal
+    // ----------------------------------------------------
+    const showHealthModal = ref(false);
+    const healthStatus = ref(null);
+    const llmStatus = ref(null);
+    const healthLoading = ref(false);
+
+    const fetchHealthStatus = async () => {
+      healthLoading.value = true;
+      try {
+        const [socialRes, llmRes] = await Promise.all([
+          apiFetch('/api/health/services'),
+          apiFetch('/api/health/llm'),
+        ]);
+        healthStatus.value = await socialRes.json();
+        llmStatus.value = await llmRes.json();
+      } catch (err) {
+        console.error('Health check error:', err);
+      } finally {
+        healthLoading.value = false;
+      }
+    };
+
+    const openHealthModal = async () => {
+      showHealthModal.value = true;
+      await fetchHealthStatus();
+    };
+
+    const healthRows = computed(() => {
+      const labels = {
+        instagram: 'Instagram (Meta Graph)',
+        facebook: 'Facebook Page',
+        threads: 'Threads',
+      };
+      const data = healthStatus.value || {};
+      const lifecycleLabels = {
+        active: 'Aktywny',
+        refresh_needed: 'Wymaga refresh',
+        revoked: 'Unieważniony',
+        expired: 'Wygasł',
+        unconfigured: 'Wył.',
+      };
+      return Object.keys(labels).map((key) => {
+        const s = data[key] || { configured: false, ok: false, detail: 'sprawdzanie…' };
+        const lifecycle = s.status || (s.configured ? (s.ok ? 'active' : 'revoked') : 'unconfigured');
+        const refreshNeeded = lifecycle === 'refresh_needed';
+        return {
+          key,
+          label: labels[key],
+          configured: !!s.configured,
+          ok: !!s.ok,
+          detail: s.detail || '',
+          lifecycle,
+          statusLabel: lifecycleLabels[lifecycle] || lifecycle,
+          dotClass: refreshNeeded ? 'bg-amber-400' : s.ok ? 'bg-emerald-400' : s.configured ? 'bg-red-400' : 'bg-slate-600',
+          statusClass: refreshNeeded ? 'text-amber-400' : s.ok ? 'text-emerald-400' : s.configured ? 'text-red-400' : 'text-neutral-400',
+        };
+      });
+    });
+
+    const llmRows = computed(() => {
+      const labels = {
+        openrouter_research: 'OpenRouter (Tier 1 Research)',
+        openrouter: 'OpenRouter (Tier 2 Copy)',
+        openai: 'OpenAI',
+        anthropic: 'Anthropic',
+        ollama: 'Ollama (local)',
+        devin: 'Devin (local MCP)',
+        agy: 'Agy (Antigravity MCP)',
+        custom_mcp: 'Custom Agent (MCP)',
+      };
+      const data = llmStatus.value || {};
+      return Object.keys(labels).map((key) => {
+        const s = data[key] || { configured: false, ok: false, detail: '…' };
+        return {
+          key,
+          label: labels[key],
+          configured: !!s.configured,
+          ok: !!s.ok,
+          detail: s.detail || '',
+          dotClass: s.ok ? 'bg-emerald-400' : s.configured ? 'bg-red-400' : 'bg-slate-600',
+        };
+      });
+    });
+
+    const healthDotClass = computed(() => {
+      const rows = healthRows.value;
+      if (!healthStatus.value) return 'bg-slate-600';
+      if (rows.some((r) => r.configured && !r.ok)) return 'bg-red-400';
+      if (rows.some((r) => r.ok)) return 'bg-emerald-400';
+      return 'bg-amber-400';
+    });
+
+
+    const isDraggingCsv = ref(false);
+    const isUploadingCsv = ref(false);
+
+    const processCsvFile = async (file) => {
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith('.csv') && file.type !== 'text/csv') {
+        showToast('Proszę wybrać plik w formacie .csv (np. wyeksportowany z BGG)');
+        return;
+      }
+      isUploadingCsv.value = true;
+      const formData = new FormData();
+      formData.append('file', file);
+      try {
+        const res = await apiFetch('/api/collection/upload-csv', {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showToast(`Zaimportowano ${data.imported_count} gier z pliku CSV!`);
+          await fetchGames();
+          await fetchPublishers();
+          await fetchHotness();
+        } else {
+          showToast(`Błąd importu CSV: ${data.detail || 'Błędny format pliku'}`);
+        }
+      } catch (err) {
+        console.error('CSV upload error:', err);
+        showToast('Wystąpił błąd podczas wgrywania pliku CSV');
+      } finally {
+        isUploadingCsv.value = false;
+        isDraggingCsv.value = false;
+      }
+    };
+
+    const handleCsvFileSelect = (event) => {
+      const file = event.target.files ? event.target.files[0] : null;
+      if (file) {
+        processCsvFile(file);
+      }
+      if (event.target) event.target.value = '';
+    };
+
+    const handleCsvDrop = (event) => {
+      isDraggingCsv.value = false;
+      const file = event.dataTransfer?.files?.[0];
+      if (file) {
+        processCsvFile(file);
+      }
+    };
+
+    const syncBGG = async () => {
+      if (!bggUsername.value || !bggUsername.value.trim()) {
+        showToast('Wpisz swój login z BGG lub zaimportuj plik CSV');
+        return;
+      }
+      isSyncingBgg.value = true;
+      try {
+        const res = await apiFetch('/api/collection/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: bggUsername.value.trim() }),
+        });
+        const data = await res.json();
+        if (data.error) {
+          showToast(data.error);
+        } else {
+          showToast(`Zsynchronizowano: ${data.synced_count} gier (${data.source})`);
+          await fetchGames();
+          await fetchPublishers();
+          await fetchHotness();
+        }
+      } catch (err) {
+        console.error('Sync BGG error:', err);
+        showToast('Nie udało się połączyć z serwerem BGG');
+      } finally {
+        isSyncingBgg.value = false;
+      }
+    };
+
+    const createIdeaForGame = async (game) => {
+      try {
+        const res = await apiFetch('/api/kanban', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: `Solo run: ${game.name}`,
+            board_game_id: game.id,
+            status: 'ideas',
+            draft_notes: `Pierwsze wrażenia z partii solo w ${game.name}.`,
+          }),
+        });
+        const createdCard = await res.json();
+        showToast(`Utworzono kartę: Solo run: ${game.name}`);
+        await fetchKanban();
+        // Immediately activate card and jump into Studio 4K!
+        setActiveCard(createdCard, 'photo');
+      } catch (err) {
+        console.error('Error creating card for game:', err);
+      }
+    };
+
+    // ----------------------------------------------------
+    // TAB 5: EKSPORT & PACZKI
+    // ----------------------------------------------------
+    const exportedPackages = ref([]);
+
+    const approvedCards = computed(() => {
+      return boardColumns.value.approved || [];
+    });
+
+    const fetchExports = async () => {
+      try {
+        const res = await apiFetch('/api/export/list');
+        const data = await res.json();
+        exportedPackages.value = data.packages || [];
+      } catch (err) {
+        console.error('Error fetching exports:', err);
+      }
+    };
+
+    // Plan 010 Phase B: Cookie-based auth state (zero localStorage secrets)
+    const authState = ref({
+      checked: false,
+      authenticated: true,
+      role: 'admin',
+      auth_required: false,
+      expires_at: null,
+      agent_access_enabled: false,
+      agent_configured: false,
+    });
+    const loginUsername = ref('');
+    const loginPassword = ref('');
+    const loginError = ref('');
+    const loginSubmitting = ref(false);
+
+    _onUnauthorized = () => {
+      authState.value = {
+        ...authState.value,
+        checked: true,
+        authenticated: false,
+        role: null,
+        auth_required: true,
+      };
+    };
+
+    const checkAuthMe = async () => {
+      try {
+        const res = await apiFetch('/api/auth/me');
+        if (res.ok) {
+          const data = await res.json();
+          authState.value = {
+            checked: true,
+            authenticated: !!data.authenticated,
+            role: data.role || null,
+            auth_required: !!data.auth_required,
+            expires_at: data.expires_at || null,
+            agent_access_enabled: !!data.agent_access_enabled,
+            agent_configured: !!data.agent_configured,
+          };
+          return !!data.authenticated;
+        }
+      } catch (_) {}
+      authState.value = {
+        ...authState.value,
+        checked: true,
+        authenticated: false,
+        role: null,
+        auth_required: true,
+      };
+      return false;
+    };
+
+    const loadInitialData = async () => {
+      await fetchKanban();
+      await fetchGames();
+      await fetchHotness();
+      await fetchForumThreads();
+      await fetchPublishers();
+      await fetchSignatures();
+      await fetchExports();
+      if (authState.value.role !== 'agent') {
+        await fetchMetaStatus();
+        try {
+          const llmRes = await apiFetch('/api/health/llm');
+          if (llmRes.ok) llmStatus.value = await llmRes.json();
+        } catch (_) {}
+      }
+      await fetchCopyEngineStatus();
+      await fetchPersona();
+    };
+
+    const submitLogin = async () => {
+      loginError.value = '';
+      loginSubmitting.value = true;
+      try {
+        const res = await apiFetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: loginUsername.value.trim() || null,
+            password: loginPassword.value,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          loginError.value = data.detail || 'Logowanie nie powiodło się.';
+          return;
+        }
+        loginPassword.value = '';
+        authState.value = {
+          checked: true,
+          authenticated: true,
+          role: data.role || 'admin',
+          auth_required: true,
+          expires_at: data.expires_at || null,
+          agent_access_enabled: !!data.agent_access_enabled,
+          agent_configured: !!data.agent_configured,
+        };
+        await loadInitialData();
+      } catch (err) {
+        loginError.value = 'Błąd połączenia z serwerem.';
+      } finally {
+        loginSubmitting.value = false;
+      }
+    };
+
+    const logout = async () => {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch (_) {}
+      authState.value = {
+        ...authState.value,
+        checked: true,
+        authenticated: false,
+        role: null,
+      };
+      loginPassword.value = '';
+      loginError.value = '';
+    };
+
+    const toggleAgentAccess = async () => {
+      const next = !authState.value.agent_access_enabled;
+      try {
+        const res = await apiFetch('/api/auth/agent-access', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: next }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          authState.value.agent_access_enabled = !!data.agent_access_enabled;
+          showToast(data.agent_access_enabled ? 'Dostęp Asystenta włączony' : 'Dostęp Asystenta wstrzymany (sesje unieważnione)');
+        }
+      } catch (_) {
+        showToast('Nie udało się zmienić dostępu Asystenta');
+      }
+    };
+
+    onMounted(async () => {
+      const ok = await checkAuthMe();
+      if (ok) {
+        await loadInitialData();
+      }
+
+      // Modal a11y: focus moves into the dialog on open, returns on close, Tab is trapped
+      let modalPrevFocus = null;
+      const onModalToggle = async (open) => {
+        if (open) {
+          modalPrevFocus = document.activeElement;
+          await nextTick();
+          const dlg = document.querySelector('[role="dialog"], [role="alertdialog"]');
+          if (!dlg) return;
+          const target = dlg.querySelector('input, select, textarea') || dlg.querySelector('button');
+          if (!dlg.hasAttribute('tabindex')) dlg.setAttribute('tabindex', '-1');
+          (target || dlg).focus();
+        } else if (modalPrevFocus && document.contains(modalPrevFocus)) {
+          modalPrevFocus.focus();
+          modalPrevFocus = null;
+        }
+      };
+      watch(showNewCardModal, onModalToggle);
+      watch(showEditCardModal, onModalToggle);
+      watch(showHealthModal, onModalToggle);
+      watch(publishError, onModalToggle);
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') {
+          const dlg = document.querySelector('[role="dialog"], [role="alertdialog"]');
+          if (!dlg) return;
+          const focusables = dlg.querySelectorAll('button, input, select, textarea, a[href]');
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+          return;
+        }
+        if (e.key !== 'Escape') return;
+        if (publishError.value) { publishError.value = null; return; }
+        if (showHealthModal.value) { showHealthModal.value = false; return; }
+        if (showEditCardModal.value) { showEditCardModal.value = false; return; }
+        if (showNewCardModal.value) { showNewCardModal.value = false; }
+      });
+    });
+
+    return {
+      activeTab,
+      tabs,
+      onTabKeydown,
+      toastMessage,
+      showToast,
+      // Active Project
+      activeKanbanCard,
+      setActiveCard,
+      clearActiveCard,
+      approveActiveCard,
+      exportActiveCard,
+      approveCard,
+      exportCard,
+      approvedCards,
+      // Kanban
+      kanbanColumns,
+      boardColumns,
+      showNewCardModal,
+      newCardTitle,
+      newCardGameId,
+      newCardDraftNotes,
+      openNewCardModal,
+      submitNewCard,
+      showEditCardModal,
+      editCardData,
+      openEditCardModal,
+      submitEditCard,
+      moveCard,
+      postponeCard,
+      deleteCard,
+      formatDateTime,
+      // Photo 4K
+      uploadedImagePath,
+      uploadedImageName,
+      selectedGameId,
+      onStudioGameChange,
+      isProcessingPhoto,
+      isRenderingSpotlight,
+      photoPreviewUrl,
+      renderedSpotlightUrl,
+      photoSettings,
+      isDraggingPhoto,
+      uploadPhoto,
+      handlePhotoDrop,
+      processPhotoFile,
+      processPhotoPreview,
+      renderSpotlight4K,
+      customGameTitle,
+      uploadedImageUrl,
+      studioMode,
+      cropAspectCss,
+      isSavingPhoto,
+      useProcessedPhoto,
+      autoWhiteBalance,
+      carouselMediaCount,
+      cropZoom,
+      cropCx,
+      cropCy,
+      cropTouched,
+      cropFrameRef,
+      cropImgStyle,
+      isCropDragging,
+      onCropDown,
+      onCropMove,
+      onCropUp,
+      onCropWheel,
+      resetCrop,
+      measureCropFrame,
+      // Copywriter
+      copySelectedGameId,
+      onCopyGameChange,
+      creatorNotes,
+      onNotesInput,
+      saveNotesToActiveCard,
+      onCaptionInput,
+      saveCaptionToActiveCard,
+      saveFirstComment,
+      notesWordCount,
+      isGeneratingHooks,
+      generatedHooks,
+      selectedHookVariant,
+      hookLabels,
+      selectedTone,
+      onToneChange,
+      copyGameRef,
+      bggSearchQuery,
+      bggSearchResults,
+      bggSearching,
+      contentAngle,
+      angleLabels,
+      versusGame,
+      versusQuery,
+      versusResults,
+      versusSearching,
+      onContentAngleChange,
+      onVersusSearchInput,
+      pickVersusGame,
+      clearVersusGame,
+      onBggSearchInput,
+      pickBggGame,
+      clearGameRef,
+      toneLabels,
+      activeCaption,
+      threadsCaption,
+      firstComment,
+      activeHashtagCount,
+      hashtagCountValid,
+      validationMessage,
+      generateHooks,
+      selectHook,
+      sanitizeCaption,
+      copyCaptionToClipboard,
+      copyText,
+      renderedMockupUrl,
+      isGeneratingMockup,
+      generateMockupPng,
+      // Shelf
+      games,
+      searchQuery,
+      debouncedSearch,
+      bggUsername,
+      isSyncingBgg,
+      syncBGG,
+      isDraggingCsv,
+      isUploadingCsv,
+      handleCsvFileSelect,
+      handleCsvDrop,
+      processCsvFile,
+      hotnessList,
+      hotnessMeta,
+      hotnessSourceLabel,
+      hotnessIsFallback,
+      forumThreads,
+      isFetchingForum,
+      forumFilterSolo,
+      forumFilterGame,
+      forumCategory,
+      setForumCategory,
+      fetchForumThreads,
+      synthesizeThread,
+      publishers,
+      verifyPub,
+      newPubName,
+      newPubHandle,
+      editingPubId,
+      editPubName,
+      editPubHandle,
+      editPubVerified,
+      addPublisher,
+      startEditPub,
+      savePubEdit,
+      deletePub,
+      signatures,
+      newSigName,
+      newSigKind,
+      newSigContent,
+      editingSigId,
+      editSig,
+      addSignature,
+      startEditSig,
+      saveSigEdit,
+      deleteSig,
+      setSigDefault,
+      insertSignature,
+      createIdeaForGame,
+      // Proactive Radar
+      radarReport,
+      isLoadingRadar,
+      isPopulatingIdeas,
+      populatedIdeaIds,
+      fetchRadarProposals,
+      populateIdeas,
+      // Meta Publishing
+      metaStatus,
+      metaBadgeTitle,
+      metaBadgeHasMissingScopes,
+      metaBadgeExpiresSoon,
+      fetchMetaStatus,
+      publishCard,
+      getPublishTargets,
+      setPublishTargets,
+      publishingPostId,
+      hasInsights,
+      refreshPostInsights,
+      refreshingInsightsId,
+      // Scheduling
+      scheduleInputs,
+      schedulePost,
+      unschedulePost,
+      // Persona
+      persona,
+      personaLoading,
+      fetchPersona,
+      refreshPersona,
+      publishError,
+      openPublishError,
+      // API health
+      showHealthModal,
+      healthStatus,
+      llmStatus,
+      healthLoading,
+      healthRows,
+      llmRows,
+      healthDotClass,
+      fetchHealthStatus,
+      openHealthModal,
+      // Copy engine
+      copyEngineStatus,
+      fetchCopyEngineStatus,
+      selectedProvider,
+      setProvider,
+      availableProviders,
+
+      // Exports
+      exportedPackages,
+      fetchExports,
+
+      // Plan 005: Card details & non-DnD stage controls
+      expandedCardDetails,
+      toggleCardDetails,
+      studioStagePills,
+      getStageLabel,
+      getPrevStage,
+      getNextStage,
+      stepCardStage,
+      getHandoffBadge,
+
+      // Plan 017: Inbound IG comments
+      postComments,
+      commentsLoading,
+      replyDrafts,
+      cardUnread,
+      replyingCommentId,
+      loadPostComments,
+      sendReply,
+
+      // Plan 018: Post metrics snapshots
+      metricsHistory,
+      loadMetricsHistory,
+      getMetricsPickups,
+
+      // Plan 019: Duplicate card
+      duplicateCard,
+
+      // Plan 010 Phase B: Auth & session controls
+      authState,
+      loginUsername,
+      loginPassword,
+      loginError,
+      loginSubmitting,
+      submitLogin,
+      logout,
+      toggleAgentAccess,
+    };
+  },
+});
+
+app.mount('#app');

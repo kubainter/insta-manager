@@ -1,0 +1,12 @@
+[Unit]
+Description=Insta Manager Encrypted Daily Backup
+After=local-fs.target network-online.target
+
+[Service]
+Type=oneshot
+User=insta
+Group=insta
+EnvironmentFile=/etc/insta-manager/insta.env
+ExecStart=/opt/insta-manager/deploy/backup_encrypted.sh
+NoNewPrivileges=true
+PrivateTmp=true

@@ -1,0 +1,198 @@
+"""
+PersonaService — mines the creator's authentic Instagram voice.
+
+Fetches the account's own recent media (captions) via Meta Graph API and
+synthesizes a reusable style profile — first through the LLM provider chain
+(the same one that writes copy: OpenRouter/Ollama/Devin/Agy/BoteX), falling back to
+deterministic caption statistics when no provider is reachable.
+
+The profile is persisted to data/persona.json and injected into the copywriter
+system prompt, so generated hooks/captions imitate the creator, not generic AI.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+PERSONA_PATH = Path(os.getenv("PERSONA_PATH", "data/persona.json"))
+
+PERSONA_SYSTEM_PROMPT = """Jesteś analitykiem stylu pisarskiego profilu Instagram. Analizujesz korpus podpisów autora i destylujesz jego personę — jak pisze, czego unika, co go wyróżnia. Odpowiadasz WYŁĄCZNIE poprawnym JSON-em — bez markdown, bez komentarzy."""
+
+PERSONA_USER_PROMPT = """Przeanalizuj poniższe podpisy z Instagram profilu @botan_gra_sam (planszówki, głównie solo) i wypracuj personę pisarską autora.
+
+PODPISY AUTORA:
+{corpus}
+
+Odpowiedz DOKŁADNIE takim JSON-em:
+{{"style_summary": "2-4 zdania opisu stylu autora po polsku",
+ "tone_traits": ["cecha1", "cecha2", "cecha3"],
+ "emoji_usage": "jak i kiedy używa emoji (rzadko/często, jakie)",
+ "sentence_style": "długość i budowa zdań",
+ "signature_phrases": ["powtarzalne frazy/zwroty autora"],
+ "do": ["co robić żeby brzmieć jak autor"],
+ "dont": ["czego unikać bo autor tak nie pisze"]}}"""
+
+_EMOJI_RE = re.compile(
+    "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F900-\U0001F9FF⭐♟🎲]", re.UNICODE
+)
+_HASHTAG_RE = re.compile(r"#(\w+)", re.UNICODE)
+
+# ~12k chars per LLM chunk — enough for ~10 long captions, well under context.
+_CORPUS_CHUNK_CHARS = 12000
+
+PERSONA_SYNTHESIS_PROMPT = """Oto kilka cząstkowych analiz stylu pisarskiego autora @botan_gra_sam — każda powstała na innym wycinku jego postów (od najnowszych do starszych). Scal je w JEDEN spójny profil: style_summary ma być zwartą syntezą (2-4 zdania), listy cech/fraz/do/dont — zdeduplikowaną unią najsilniejszych sygnałów powtarzających się w analizach. Odpowiadasz WYŁĄCZNIE poprawnym JSON-em — bez markdown, bez komentarzy.
+
+ANALIZY CZĄSTKOWE:
+{partials}
+
+Odpowiedz DOKŁADNIE takim JSON-em:
+{{"style_summary": "2-4 zdania opisu stylu autora po polsku",
+ "tone_traits": ["cecha1", "cecha2", "cecha3"],
+ "emoji_usage": "jak i kiedy używa emoji (rzadko/często, jakie)",
+ "sentence_style": "długość i budowa zdań",
+ "signature_phrases": ["powtarzalne frazy/zwroty autora"],
+ "do": ["co robić żeby brzmieć jak autor"],
+ "dont": ["czego unikać bo autor tak nie pisze"]}}"""
+
+
+def _chunk_captions(captions: List[str], max_chars: int = _CORPUS_CHUNK_CHARS) -> List[List[str]]:
+    """Splits captions into chunks bounded at caption borders, ~max_chars each."""
+    chunks: List[List[str]] = []
+    current: List[str] = []
+    size = 0
+    for cap in captions:
+        if current and size + len(cap) + 4 > max_chars:
+            chunks.append(current)
+            current, size = [], 0
+        current.append(cap)
+        size += len(cap) + 4  # '\n---\n' separator
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def load_persona(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
+    """Loads the persisted persona profile, or None if never generated."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+class PersonaService:
+    def __init__(self, llm=None, path: Path = PERSONA_PATH):
+        # llm: an LLMCopywriter instance (reuses its provider chain via _llm_call)
+        self.llm = llm
+        self.path = path
+
+    async def refresh(
+        self,
+        publisher,
+        limit: int = 25,
+        media: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetches own IG media, analyzes captions, persists persona profile.
+        Raises MetaPublisherError when Meta is unconfigured/unreachable.
+        """
+        if media is None:
+            media = await publisher.fetch_recent_media(limit=limit)
+        captions = [
+            str(m.get("caption") or "").strip()
+            for m in media
+            if str(m.get("caption") or "").strip()
+        ]
+        profile = self._compute_stats(media, captions)
+        profile["generated_at"] = datetime.now(timezone.utc).isoformat()
+
+        if captions and self.llm is not None:
+            try:
+                llm_profile = await self._analyze_corpus(captions)
+                if llm_profile.get("style_summary"):
+                    profile.update(llm_profile)
+                    profile["analysis_engine"] = self.llm.provider_name
+                else:
+                    profile["analysis_engine"] = "stats-only"
+            except Exception as e:
+                logger.warning(f"LLM persona analysis failed ({e}); stats only")
+                profile["analysis_engine"] = "stats-only"
+        else:
+            profile["analysis_engine"] = "stats-only"
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+        return profile
+
+    async def _analyze_corpus(self, captions: List[str]) -> Dict[str, Any]:
+        """
+        Map-reduce persona analysis: captions are chunked to ~12k chars, each
+        chunk gets its own partial profile, and a final LLM call synthesizes
+        them into one persona. A failed chunk is skipped; all-fail raises.
+        """
+        def _parse_profile(raw: str) -> Dict[str, Any]:
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            return json.loads(match.group(0)) if match else {}
+
+        chunks = _chunk_captions(captions)
+        partials: List[Dict[str, Any]] = []
+        for i, chunk in enumerate(chunks, 1):
+            corpus = "\n---\n".join(chunk)
+            try:
+                raw = await self.llm._llm_call(
+                    PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT.format(corpus=corpus)
+                )
+                part = _parse_profile(raw)
+                if part.get("style_summary"):
+                    partials.append(part)
+            except Exception as e:
+                logger.warning(f"Persona chunk {i}/{len(chunks)} failed: {e}")
+
+        if not partials:
+            return {}
+        if len(partials) == 1:
+            return partials[0]
+
+        try:
+            raw = await self.llm._llm_call(
+                PERSONA_SYSTEM_PROMPT,
+                PERSONA_SYNTHESIS_PROMPT.format(
+                    partials="\n---\n".join(json.dumps(p, ensure_ascii=False) for p in partials)
+                ),
+            )
+            merged = _parse_profile(raw)
+            if merged.get("style_summary"):
+                return merged
+        except Exception as e:
+            logger.warning(f"Persona synthesis failed ({e}); using first partial")
+        return partials[0]
+
+    @staticmethod
+    def _compute_stats(media: List[Dict[str, Any]], captions: List[str]) -> Dict[str, Any]:
+        """Deterministic caption statistics — the offline-safe persona floor."""
+        lengths = [len(c) for c in captions]
+        emoji_posts = sum(1 for c in captions if _EMOJI_RE.search(c))
+        questions = sum(1 for c in captions if "?" in c)
+        hashtags: Counter = Counter()
+        for c in captions:
+            hashtags.update(t.lower() for t in _HASHTAG_RE.findall(c))
+
+        total_likes = sum(int(m.get("like_count") or 0) for m in media)
+        total_comments = sum(int(m.get("comments_count") or 0) for m in media)
+
+        return {
+            "posts_analyzed": len(media),
+            "captions_analyzed": len(captions),
+            "avg_caption_length": round(sum(lengths) / len(lengths)) if lengths else 0,
+            "emoji_post_ratio": round(emoji_posts / len(captions), 2) if captions else 0,
+            "question_post_ratio": round(questions / len(captions), 2) if captions else 0,
+            "top_hashtags": [t for t, _ in hashtags.most_common(10)],
+            "engagement": {"total_likes": total_likes, "total_comments": total_comments},
+        }

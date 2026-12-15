@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "scripts": {
+    "build:css": "tailwindcss -c frontend/tailwind.config.js -i frontend/styles/input.css -o frontend/dist/app.css --minify",
+    "watch:css": "tailwindcss -c frontend/tailwind.config.js -i frontend/styles/input.css -o frontend/dist/app.css --watch"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.19"
+  }
+}

@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
+from uuid import uuid4
+from pydantic import BaseModel, Field, field_validator
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+KanbanStatus = Literal["ideas", "preparing", "studio", "approved", "scheduled", "published", "archived"]
+PlatformType = Literal["instagram", "tiktok", "both"]
+PublishTarget = Literal["instagram", "facebook", "threads"]
+HookVariant = Literal["situational", "dilemma", "mechanic", "community"]
+PublishStatus = Literal["processing", "published", "failed", "reconcile_pending"]
+
+# Editorial angle of a card — set manually or suggested by the radar
+# (publisher_news/community_activity -> NEWS_REACTION, crowdfunding_alert ->
+# CROWDFUNDING_PICK). VERSUS uses angle_ref='bgg:<id>' for the opponent game;
+# CROWDFUNDING_PICK uses 'gf:<slug>' for the campaign.
+ContentAngle = Literal[
+    "UNBOXING",
+    "MID_CAMPAIGN",
+    "CRITICAL_PERSPECTIVE",
+    "VERSUS",
+    "NEWS_REACTION",
+    "CROWDFUNDING_PICK",
+]
+
+_ANGLE_REF_RE = re.compile(r"^(bgg:\d+|gf:[A-Za-z0-9_-]+|ks:[A-Za-z0-9_-]+)$")
+
+
+def validate_angle_ref(v: Optional[str]) -> Optional[str]:
+    if v is not None and not _ANGLE_REF_RE.match(v):
+        raise ValueError("angle_ref must be 'bgg:<id>', 'gf:<slug>', or 'ks:<slug>'")
+    return v
+
+# Instagram Graph API hard limit for captions.
+IG_CAPTION_MAX_CHARS = 2200
+# Profile style limit — the copy contract enforces <=5 generated hashtags;
+# user-edited captions are held to the same bar.
+IG_HASHTAG_MAX = 5
+
+_HASHTAG_RE = re.compile(r"(?<!\w)#\w+")
+
+
+def validate_publishable(post: Optional["Post"]) -> List[str]:
+    """
+    Pre-flight checklist for scheduling/publishing. Returns a list of
+    human-readable issues (empty = post is publishable).
+    """
+    if post is None:
+        return ["Brak powiązanego posta."]
+
+    issues: List[str] = []
+    if not post.is_approved:
+        issues.append("Post nie jest zatwierdzony (wymagany approval human-in-the-loop).")
+
+    caption = (post.caption or post.generated_caption or "").strip()
+    if not caption:
+        issues.append("Brak treści podpisu — wygeneruj lub wpisz caption.")
+    elif len(caption) > IG_CAPTION_MAX_CHARS:
+        issues.append(f"Podpis przekracza limit {IG_CAPTION_MAX_CHARS} znaków Instagrama (ma {len(caption)}).")
+
+    tag_count = len(_HASHTAG_RE.findall(caption))
+    if tag_count > IG_HASHTAG_MAX:
+        issues.append(f"Za dużo hashtagów ({tag_count}) — limit stylu profilu to {IG_HASHTAG_MAX}.")
+
+    if not any(p for p in (post.media_paths or []) if p) and not (post.thumbnail_url or "").strip():
+        issues.append("Brak mediów do publikacji (zdjęcie/render/wideo).")
+
+    return issues
+
+
+class KanbanCard(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    title: str
+    status: KanbanStatus = "ideas"
+    column_order: int = 0
+    board_game_id: Optional[str] = None
+    # JSON snapshot of a BGG game NOT on the shelf ({id, name, mechanics, ...}).
+    # Used when the post is about a game outside the collection (in transit,
+    # retail-only, etc.) — keeps board_games clean of non-owned items.
+    game_ref: Optional[str] = None
+    content_angle: Optional[ContentAngle] = None
+    angle_ref: Optional[str] = None
+    scheduled_for: Optional[str] = None
+    postpone_count: int = 0
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("angle_ref")
+    @classmethod
+    def _check_angle_ref(cls, v: Optional[str]) -> Optional[str]:
+        return validate_angle_ref(v)
+
+
+class KanbanCardCreate(BaseModel):
+    title: str
+    status: KanbanStatus = "ideas"
+    board_game_id: Optional[str] = None
+    content_angle: Optional[ContentAngle] = None
+    angle_ref: Optional[str] = None
+    scheduled_for: Optional[str] = None
+    draft_notes: Optional[str] = None
+
+    @field_validator("angle_ref")
+    @classmethod
+    def _check_angle_ref(cls, v: Optional[str]) -> Optional[str]:
+        return validate_angle_ref(v)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Card title cannot be empty or whitespace only")
+        return v.strip()
+
+
+class KanbanCardUpdate(BaseModel):
+    title: Optional[str] = None
+    status: Optional[KanbanStatus] = None
+    column_order: Optional[int] = None
+    board_game_id: Optional[str] = None
+    game_ref: Optional[str] = None
+    content_angle: Optional[ContentAngle] = None
+    angle_ref: Optional[str] = None
+    scheduled_for: Optional[str] = None
+    postpone_count: Optional[int] = None
+    draft_notes: Optional[str] = None
+
+    @field_validator("angle_ref")
+    @classmethod
+    def _check_angle_ref(cls, v: Optional[str]) -> Optional[str]:
+        return validate_angle_ref(v)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not v.strip():
+            raise ValueError("Card title cannot be empty or whitespace only")
+        return v.strip() if v is not None else None
+
+
+class Post(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    kanban_card_id: str
+    platform: PlatformType = "instagram"  # legacy compatibility
+    publish_targets: List[PublishTarget] = Field(default_factory=lambda: ["instagram"])
+    caption: Optional[str] = None
+    draft_notes: Optional[str] = None
+    generated_caption: Optional[str] = None
+    threads_caption: Optional[str] = None
+    first_comment: Optional[str] = None
+    hook_type: Optional[str] = None
+    media_paths: List[str] = Field(default_factory=list)
+    thumbnail_url: Optional[str] = None
+    is_approved: bool = False
+    published_at: Optional[str] = None
+    bgg_hotness_rank: Optional[int] = None
+    external_id: Optional[str] = None
+    permalink: Optional[str] = None
+    insights: Dict[str, Any] = Field(default_factory=dict)
+    scheduled_for: Optional[str] = None
+    publish_error: Optional[str] = None
+    publish_status: Optional[PublishStatus] = None
+    publish_attempts: int = 0
+    last_container_id: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("publish_targets", mode="before")
+    @classmethod
+    def parse_publish_targets(cls, v: Any) -> List[PublishTarget]:
+        if v is None or v == "":
+            return ["instagram"]
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except Exception:
+                parsed = [v]
+        else:
+            parsed = v
+        if isinstance(parsed, str):
+            parsed = [parsed]
+        allowed = {"instagram", "facebook", "threads"}
+        return [item for item in parsed if item in allowed] or ["instagram"]
+
+    @field_validator("media_paths", mode="before")
+    @classmethod
+    def parse_media_paths(cls, v: Any) -> List[str]:
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+                return parsed if isinstance(parsed, list) else [v]
+            except Exception:
+                return [v] if v else []
+        return v or []
+
+    @field_validator("insights", mode="before")
+    @classmethod
+    def parse_insights(cls, v: Any) -> Dict[str, Any]:
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return v or {}
+
+
+class PostCreate(BaseModel):
+    kanban_card_id: str
+    platform: PlatformType = "instagram"
+    publish_targets: List[PublishTarget] = Field(default_factory=lambda: ["instagram"])
+    caption: Optional[str] = None
+    draft_notes: Optional[str] = None
+    generated_caption: Optional[str] = None
+    hook_type: Optional[str] = None
+    media_paths: List[str] = Field(default_factory=list)
+    thumbnail_url: Optional[str] = None
+    is_approved: bool = False
+    bgg_hotness_rank: Optional[int] = None
+
+
+class PostUpdate(BaseModel):
+    platform: Optional[PlatformType] = None
+    publish_targets: Optional[List[PublishTarget]] = None
+    caption: Optional[str] = None
+    draft_notes: Optional[str] = None
+    generated_caption: Optional[str] = None
+    threads_caption: Optional[str] = None
+    first_comment: Optional[str] = None
+    hook_type: Optional[str] = None
+    media_paths: Optional[List[str]] = None
+    thumbnail_url: Optional[str] = None
+    is_approved: Optional[bool] = None
+    published_at: Optional[str] = None
+    bgg_hotness_rank: Optional[int] = None
+    external_id: Optional[str] = None
+    permalink: Optional[str] = None
+    insights: Optional[Dict[str, Any]] = None
+    scheduled_for: Optional[str] = None
+    publish_error: Optional[str] = None
+    publish_status: Optional[PublishStatus] = None
+    publish_attempts: int = 0
+    last_container_id: Optional[str] = None
+
+
+class PostComment(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    post_id: str
+    media_id: str
+    comment_id: str
+    username: Optional[str] = None
+    text: Optional[str] = None
+    timestamp: Optional[str] = None
+    is_read: bool = False
+    replied: bool = False
+    reply_comment_id: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class PostMetricsSnapshot(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    post_id: str
+    captured_at: str = Field(default_factory=utc_now_iso)
+    like_count: int = 0
+    comments_count: int = 0
+    saved_count: Optional[int] = None
+    shares_count: Optional[int] = None
+    reach: Optional[int] = None
+    impressions: Optional[int] = None
+
+
+class BoardGame(BaseModel):
+    id: str
+    name: str
+    year_published: Optional[int] = None
+    image_url: Optional[str] = None
+    image_local_path: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    min_players: Optional[int] = None
+    max_players: Optional[int] = None
+    playing_time: Optional[int] = None
+    rating_avg: Optional[float] = None
+    rating_std: Optional[float] = None
+    weight: Optional[float] = None
+    users_rated: Optional[int] = None
+    categories: List[str] = Field(default_factory=list)
+    mechanics: List[str] = Field(default_factory=list)
+    publishers: List[str] = Field(default_factory=list)
+    description: Optional[str] = None
+    # True for BGG expansions (subtype=boardgameexpansion) — radar skips them,
+    # a "retrospektywa solo" brief makes no sense for a stretch-goals box.
+    is_expansion: bool = False
+    # Authoritative BGG subtype when known ('boardgame', 'boardgameexpansion',
+    # 'boardgameaccessory'). Once set, CSV re-syncs must not overwrite
+    # is_expansion with the name heuristic.
+    bgg_subtype: Optional[str] = None
+    last_posted_at: Optional[str] = None
+    cached_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("categories", "mechanics", "publishers", mode="before")
+    @classmethod
+    def parse_json_lists(cls, v: Any) -> List[str]:
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+                return parsed if isinstance(parsed, list) else [v]
+            except Exception:
+                return [s.strip() for s in v.split(",") if s.strip()] if v else []
+        return v or []
+
+
+class PublisherMap(BaseModel):
+    id: Optional[int] = None
+    bgg_publisher_name: str
+    ig_handle: str
+    is_verified: bool = False
+    notes: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class PublisherMapCreate(BaseModel):
+    bgg_publisher_name: str
+    ig_handle: str
+    is_verified: bool = False
+    notes: Optional[str] = None
+
+
+class PublisherMapUpdate(BaseModel):
+    bgg_publisher_name: Optional[str] = None
+    ig_handle: Optional[str] = None
+    is_verified: Optional[bool] = None
+    notes: Optional[str] = None
+
+
+SignatureKind = Literal["caption", "first_comment", "threads"]
+
+
+class Signature(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    name: str
+    content: str
+    kind: SignatureKind = "caption"
+    is_default: bool = False
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SignatureCreate(BaseModel):
+    name: str
+    content: str
+    kind: SignatureKind = "caption"
+    is_default: bool = False
+
+
+class SignatureUpdate(BaseModel):
+    name: Optional[str] = None
+    content: Optional[str] = None
+    kind: Optional[SignatureKind] = None
+    is_default: Optional[bool] = None

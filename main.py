@@ -1,0 +1,2394 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+from uuid import uuid4
+import sys
+
+# On Windows, force ProactorEventLoop so that subprocess_exec works in MCP stdio.
+# Uvicorn workers spawned by reload=True bypass run.py and import this file directly,
+# so the policy must be set here to affect the actual worker event loop.
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+import cv2
+from PIL import Image
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from dotenv import load_dotenv
+
+# Tests and hardened workers can opt out of implicit .env loading. Production
+# behavior is unchanged: local runtime still loads .env by default.
+if os.getenv("PUBLISHER_DISABLE_DOTENV", "").strip().lower() not in {"1", "true", "yes", "on"}:
+    load_dotenv()
+
+from contracts.llm_copywriter import BoardGameContext, HookGenerationRequest, ToneStyle
+from contracts.proactive_radar import HotnessGame, ShelfGameSummary, IdeaSuggestion
+from core.bgg_csv_parser import parse_bgg_csv
+from core.copy_engine import CopyEngine, sanitize_llm_artifacts
+from core.db import (
+    DEFAULT_DB_PATH,
+    claim_post_for_publish,
+    count_recent_publishes,
+    create_card,
+    create_post,
+    create_signature,
+    delete_card,
+    delete_publisher,
+    delete_signature,
+    get_board_game,
+    get_card,
+    get_game_memory,
+    get_post,
+    get_post_by_card_id,
+    get_signature,
+    init_db,
+    list_board_games,
+    list_cards,
+    list_populated_idea_refs,
+    list_publishers,
+    list_shelf_summaries,
+    list_signatures,
+    move_card,
+    postpone_card,
+    record_idea_suggestion,
+    search_board_games,
+    set_post_publish_error,
+    set_post_schedule,
+    set_signature_default,
+    update_card,
+    update_game_last_posted,
+    update_post,
+    update_post_insights,
+    update_publisher,
+    update_signature,
+    upsert_board_game,
+    upsert_publisher_map,
+    verify_publisher,
+)
+from core.export import ExportPipeline
+from core.models import (
+    BoardGame,
+    ContentAngle,
+    HookVariant,
+    KanbanCard,
+    KanbanCardCreate,
+    KanbanCardUpdate,
+    KanbanStatus,
+    Post,
+    PostCreate,
+    PostUpdate,
+    PublishTarget,
+    PublisherMapCreate,
+    PublisherMapUpdate,
+    SignatureCreate,
+    SignatureUpdate,
+    validate_publishable,
+)
+from core.photo_engine import PhotoConfig, PhotoEngine, safe_cv2_read, safe_cv2_write
+from core.publishers import resolve_publisher_tag, seed_default_publishers, sync_publishers_from_games
+from core.renderer import Composer4K
+from services.alerter import send_alert
+from services.auth import (
+    ActorContext,
+    SESSION_COOKIE_NAME,
+    get_agent_token,
+    get_client_ip,
+    is_agent_access_enabled,
+    is_agent_forbidden_path,
+    is_auth_required,
+    is_public_mode,
+    login_rate_limiter,
+    maybe_alert_agent_login,
+    mint_session_cookie,
+    set_agent_access_enabled,
+    validate_auth_startup_config,
+    verify_bearer_token,
+    verify_credentials,
+    verify_session_cookie,
+)
+from services.bgg import BGGClient
+from services.crosspost import CrosspostService
+from services.game_facts import enrich_game_facts
+from services.game_memory import memory_prompt_payload, normalize_title, refresh_game_memory
+from services.gamefound_impl import GamefoundRadar
+from services.kickstarter_impl import KickstarterRadar
+from services.llm_copywriter_impl import LLMCopywriter
+from services.media_links import media_links
+from services.meta_publisher_impl import MetaPublisher, MetaPublisherError, REQUIRED_UNIFIED_SCOPES
+from services.persona import PersonaService, load_persona
+from services.proactive_radar_impl import URGENCY_ORDER, ProactiveRadar, _normalize_name
+from services.rss_radar import PublisherNewsRadar
+from services.scheduler import PublishScheduler, build_publish_media, execute_publish_pipeline
+from services.shelf_sync import SHELF_CSV_PATH, sync_collection_csv
+from services.token_manager import TokenManager
+
+# Initialize logging
+logging.basicConfig(level=logging.INFO)
+# httpx/httpcore log every request URL at INFO — tokens travel in query
+# params (refresh endpoints), so silence them to keep secrets out of console.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logger = logging.getLogger("insta_manager")
+
+# Export packages dir — tests/E2E override via PUBLISHER_EXPORT_DIR so they
+# never litter the real ./exports with throwaway post_* folders.
+EXPORTS_DIR = os.getenv("PUBLISHER_EXPORT_DIR", "exports")
+
+# Ensure base directories exist
+for p in ["assets/covers", "assets/fonts", "assets/templates", "assets/uploads", EXPORTS_DIR, "frontend"]:
+    Path(p).mkdir(parents=True, exist_ok=True)
+
+# Initialize database
+init_db(DEFAULT_DB_PATH)
+seed_default_publishers(DEFAULT_DB_PATH)
+
+async def _startup_forum_curation():
+    try:
+        logger.info("Starting background BGG forum batch curation...")
+        curated = await bgg_forum_scraper.curate_threads(force_refresh=True)
+        logger.info(f"BGG forum batch curation completed: {len(curated)} threads cached.")
+    except Exception as e:
+        logger.warning(f"Startup forum curation encountered an issue (non-fatal): {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    validate_auth_startup_config()
+    try:
+        await token_manager.startup_catchup()
+    except Exception as e:
+        logger.warning(f"Social credential startup catch-up failed (non-fatal): {e}")
+    await publish_scheduler.start()
+    asyncio.create_task(_startup_forum_curation())
+    yield
+    await publish_scheduler.stop()
+
+
+_PUBLIC_AT_IMPORT = is_public_mode()
+app = FastAPI(
+    title="Insta Manager API (@botan_gra_sam)",
+    version="1.0.0",
+    description="Social media publisher and management engine for tabletop creators",
+    lifespan=lifespan,
+    docs_url=None if _PUBLIC_AT_IMPORT else "/docs",
+    redoc_url=None if _PUBLIC_AT_IMPORT else "/redoc",
+    openapi_url=None if _PUBLIC_AT_IMPORT else "/openapi.json",
+)
+
+APP_PORT = int(os.getenv("APP_PORT", "8000"))
+LOCAL_CORS_ORIGINS = [
+    f"http://localhost:{APP_PORT}",
+    f"http://127.0.0.1:{APP_PORT}",
+    f"http://[::1]:{APP_PORT}",
+]
+_PUBLIC_APP_ORIGIN = os.getenv("PUBLIC_APP_ORIGIN", "").strip().rstrip("/")
+_CORS_ORIGINS = ([_PUBLIC_APP_ORIGIN] if _PUBLIC_APP_ORIGIN else []) if _PUBLIC_AT_IMPORT else LOCAL_CORS_ORIGINS
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=_PUBLIC_AT_IMPORT,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# When the app sits behind a tunnel (ngrok), only the one-shot media endpoint
+# may be public — admin UI and mutating endpoints stay localhost-only.
+# Tunneled requests arrive with a non-local Host header (e.g. abc.ngrok.io).
+# In DEPLOYMENT_MODE=public (VPS behind Caddy), the full auth middleware owns
+# access control instead of the localhost Host-header guard.
+PUBLIC_MEDIA_ONLY = os.getenv("PUBLIC_MEDIA_ONLY", "1").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver"}
+
+
+@app.middleware("http")
+async def public_media_only_guard(request: Request, call_next):
+    if PUBLIC_MEDIA_ONLY and not is_public_mode():
+        host = (request.headers.get("host") or "").split(":")[0].lower()
+        if host not in _LOCAL_HOSTS and not request.url.path.startswith("/media/"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+    return await call_next(request)
+
+
+LOCAL_CLIENT_HEADER = "X-Insta-Manager-Client"
+LOCAL_CLIENT_VALUE = "local-ui"
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_DOCS_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+_MEDIA_SANDBOX_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; sandbox"
+
+
+def _is_public_unauth_path(method: str, path: str) -> bool:
+    if method == "GET" and path == "/":
+        return True
+    if path.startswith("/static/"):
+        return True
+    if method == "POST" and path == "/api/auth/login":
+        return True
+    if method in ("GET", "HEAD") and path.startswith("/media/once/"):
+        return True
+    return False
+
+
+def _attach_media_security_headers(path: str, response) -> None:
+    if path.startswith("/media/once/") or path.startswith("/assets/") or path.startswith("/exports/"):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = _MEDIA_SANDBOX_CSP
+        if path.startswith("/media/once/"):
+            response.headers["Cache-Control"] = "no-store"
+
+
+@app.middleware("http")
+async def local_client_boundary_guard(request: Request, call_next):
+    path = request.url.path
+    method = request.method.upper()
+
+    # 1. Disable OpenAPI/Swagger in public mode (covers dynamic env changes in tests too)
+    if is_public_mode() and path in _DOCS_PATHS:
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+
+    # 2. Resolve ActorContext (Bearer or Cookie)
+    auth_header = request.headers.get("authorization")
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+    actor: Optional[ActorContext] = None
+
+    if auth_header:
+        ip = get_client_ip(request)
+        if login_rate_limiter.is_limited(ip):
+            return JSONResponse(
+                {"detail": "Too many failed authentication attempts"},
+                status_code=429,
+                headers={"Retry-After": "900"},
+            )
+        actor = verify_bearer_token(auth_header)
+        if actor is None and is_auth_required() and not _is_public_unauth_path(method, path):
+            login_rate_limiter.record_failure(ip)
+            return JSONResponse({"detail": "Invalid bearer token"}, status_code=401)
+    elif cookie_val:
+        actor = verify_session_cookie(cookie_val)
+
+    # 3. Enforce authentication when DEPLOYMENT_MODE=public or REQUIRE_AUTH_LOCAL=1
+    if is_auth_required():
+        if not _is_public_unauth_path(method, path):
+            if actor is None:
+                return JSONResponse({"detail": "Authentication required"}, status_code=401)
+            request.state.actor = actor
+            if actor.role == "agent" and is_agent_forbidden_path(method, path):
+                return JSONResponse({"detail": "Forbidden for agent role"}, status_code=403)
+    else:
+        if actor is None:
+            actor = ActorContext(role="admin", auth_method="local_loopback", expires_at=None)
+        request.state.actor = actor
+        if actor.role == "agent" and is_agent_forbidden_path(method, path):
+            return JSONResponse({"detail": "Forbidden for agent role"}, status_code=403)
+
+    # 4. CSRF / local-client boundary for mutating /api/* calls
+    #    Bearer-authenticated REST API clients satisfy CSRF without X-Insta-Manager-Client.
+    #    POST /api/auth/login is allowed from browser forms/tests without prior session.
+    if path.startswith("/api/") and method in _MUTATING_METHODS:
+        is_bearer = actor is not None and actor.auth_method == "bearer"
+        is_login = path == "/api/auth/login"
+        if not is_bearer and not is_login and request.headers.get(LOCAL_CLIENT_HEADER) != LOCAL_CLIENT_VALUE:
+            return JSONResponse({"detail": "Forbidden"}, status_code=403)
+
+    response = await call_next(request)
+    _attach_media_security_headers(path, response)
+    return response
+
+
+# Single-render semaphore to protect low-RAM VPS (e.g. GCP e2-micro 1 GB RAM)
+_RENDER_SEMAPHORE = asyncio.Semaphore(1)
+
+
+# Services
+bgg_client = BGGClient()
+from services.bgg_forum_impl import BGGForumScraper
+from services.forum_researcher import ForumResearcher, BotexResearcher
+bgg_forum_scraper = BGGForumScraper(bgg_client)
+forum_researcher = ForumResearcher()
+botex_researcher = forum_researcher
+photo_engine = PhotoEngine()
+composer = Composer4K()
+copy_engine = CopyEngine()
+export_pipeline = ExportPipeline(EXPORTS_DIR)
+llm_copywriter = LLMCopywriter()
+radar_engine = ProactiveRadar()
+token_manager = TokenManager()
+meta_publisher = MetaPublisher(token_manager=token_manager)
+publish_scheduler = PublishScheduler(meta_publisher, token_manager=token_manager)
+persona_service = PersonaService(llm_copywriter)
+crosspost = CrosspostService(token_manager=token_manager)
+rss_radar = PublisherNewsRadar()
+# BGG per-thing RSS feeds (boardgamegeek.com/rss/thing/<id>) — forum threads,
+# session reports and image uploads around each shelf game.
+community_radar = PublisherNewsRadar(feeds=[], trigger_type="community_activity")
+gamefound_radar = GamefoundRadar()
+kickstarter_radar = KickstarterRadar()
+
+
+def _game_to_context(game: Optional[BoardGame]) -> Optional[BoardGameContext]:
+    if game is None:
+        return None
+    return BoardGameContext(
+        id=game.id,
+        name=game.name,
+        year_published=game.year_published,
+        weight=game.weight,
+        rating_avg=game.rating_avg,
+        publishers=game.publishers,
+        mechanics=game.mechanics,
+    )
+
+
+def _ref_to_context(game_ref: Optional[Dict[str, Any]]) -> Optional[BoardGameContext]:
+    """BoardGameContext from a game_ref snapshot (BGG game outside the shelf)."""
+    if not game_ref or not game_ref.get("name"):
+        return None
+    return BoardGameContext(
+        id=str(game_ref.get("id") or game_ref.get("bgg_id") or ""),
+        name=game_ref["name"],
+        year_published=game_ref.get("year_published"),
+        publishers=game_ref.get("publishers") or [],
+        mechanics=game_ref.get("mechanics") or [],
+        designers=game_ref.get("designers") or [],
+        min_players=game_ref.get("min_players"),
+        max_players=game_ref.get("max_players"),
+        min_playtime=game_ref.get("min_playtime"),
+        max_playtime=game_ref.get("max_playtime"),
+    )
+
+
+async def _enrich_copy_context(game_ctx: Optional[BoardGameContext]) -> Optional[BoardGameContext]:
+    """Best-effort BGG enrichment for copy prompts; never blocks copy generation."""
+    if game_ctx is None:
+        return None
+    return await enrich_game_facts(game_ctx, bgg_client=bgg_client)
+
+
+def _memory_for_game(game_ctx: Optional[BoardGameContext]) -> Optional[Dict[str, Any]]:
+    """Best-effort lookup of the creator's historical memory for a game."""
+    if game_ctx is None:
+        return None
+    candidates = [str(game_ctx.id or "")]
+    normalized = normalize_title(game_ctx.name or "")
+    if normalized:
+        candidates.append(f"ref:{normalized}")
+    for candidate in dict.fromkeys(c for c in candidates if c):
+        record = get_game_memory(candidate)
+        payload = memory_prompt_payload(record)
+        if payload:
+            return payload
+    return None
+
+
+# ============================================================
+# Kanban & Posts Endpoints
+# ============================================================
+
+def card_to_full_dict(card: KanbanCard) -> Dict[str, Any]:
+    c_dict = card.model_dump()
+    if card.board_game_id:
+        game = get_board_game(card.board_game_id)
+        if game:
+            c_dict["board_game"] = game.model_dump()
+    post = get_post_by_card_id(card.id)
+    if not post:
+        post = create_post(PostCreate(kanban_card_id=card.id, platform="instagram"))
+    post_dict = post.model_dump()
+    post_dict["publish_issues"] = validate_publishable(post)
+    c_dict["post"] = post_dict
+    return c_dict
+
+
+@app.get("/api/kanban")
+def get_kanban_board():
+    """Returns cards grouped by status column."""
+    all_cards = list_cards()
+    columns: Dict[str, List[Dict[str, Any]]] = {
+        "ideas": [],
+        "preparing": [],
+        "studio": [],
+        "approved": [],
+        "scheduled": [],
+        "published": [],
+        "archived": [],
+    }
+    for card in all_cards:
+        c_dict = card_to_full_dict(card)
+        col = card.status if card.status in columns else "ideas"
+        columns[col].append(c_dict)
+
+    return {"columns": columns}
+
+
+@app.post("/api/kanban")
+def api_create_card(card_in: KanbanCardCreate):
+    card = create_card(card_in)
+    # Auto-create linked post record with draft notes if provided
+    create_post(PostCreate(kanban_card_id=card.id, platform="instagram", draft_notes=card_in.draft_notes))
+    return card_to_full_dict(card)
+
+
+@app.put("/api/kanban/{card_id}")
+def api_update_card(card_id: str, card_update: KanbanCardUpdate):
+    card = update_card(card_id, card_update)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    if card_update.draft_notes is not None:
+        post = get_post_by_card_id(card_id)
+        if post:
+            update_post(post.id, PostUpdate(draft_notes=card_update.draft_notes))
+        else:
+            create_post(PostCreate(kanban_card_id=card_id, platform="instagram", draft_notes=card_update.draft_notes))
+    return card_to_full_dict(card)
+
+
+@app.post("/api/kanban/{card_id}/duplicate")
+def api_duplicate_card(card_id: str):
+    """Clones a card's working draft into a fresh IDEA card (no media,
+    no approval, no schedule, no publish state)."""
+    source = get_card(card_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Card not found")
+
+    new_card = create_card(
+        KanbanCardCreate(
+            title=f"{source.title} (kopia)",
+            status="ideas",
+            board_game_id=source.board_game_id,
+            content_angle=source.content_angle,
+            angle_ref=source.angle_ref,
+        )
+    )
+
+    source_post = get_post_by_card_id(card_id)
+    new_post = create_post(PostCreate(kanban_card_id=new_card.id, platform="instagram"))
+    if source_post:
+        update_post(
+            new_post.id,
+            PostUpdate(
+                draft_notes=source_post.draft_notes,
+                caption=source_post.caption,
+                generated_caption=source_post.generated_caption,
+                threads_caption=source_post.threads_caption,
+                first_comment=source_post.first_comment,
+                hook_type=source_post.hook_type,
+                publish_targets=source_post.publish_targets,
+            ),
+        )
+    return card_to_full_dict(new_card)
+
+
+class MoveCardPayload(BaseModel):
+    status: KanbanStatus
+    column_order: int
+
+
+def _move_gate_issues(card: KanbanCard, post: Optional[Post], target: KanbanStatus) -> List[str]:
+    """
+    State-machine gates for manual Kanban transitions. Internal moves
+    (approve/schedule/export endpoints, scheduler) call move_card() directly
+    and bypass this — the gate guards the drag&drop API only.
+    """
+    if card.status == "published" and target != "published":
+        return ["Post jest już opublikowany — cofanie etapu zafałszuje pipeline. Dodatkową publikację planuj jako nowy cel, nie przez przesuwanie karty."]
+    if target == "approved":
+        has_caption = bool(post and (post.caption or post.generated_caption or "").strip())
+        if not has_caption:
+            return ["Przejście do 'Zatwierdzone' wymaga posta z treścią podpisu."]
+        return []
+    if target == "scheduled":
+        issues = validate_publishable(post)
+        if not (post and post.scheduled_for) and not card.scheduled_for:
+            issues.append("Brak daty publikacji — ustaw ją polem planowania na karcie.")
+        return issues
+    if target == "published":
+        if not post or not post.is_approved:
+            return ["Przejście do 'Opublikowane' wymaga zatwierdzonego posta."]
+        return []
+    return []
+
+
+@app.post("/api/kanban/{card_id}/move")
+def api_move_card(card_id: str, payload: MoveCardPayload):
+    existing = get_card(card_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Card not found")
+    issues = _move_gate_issues(existing, get_post_by_card_id(card_id), payload.status)
+    if issues:
+        raise HTTPException(status_code=422, detail=issues)
+    card = move_card(card_id, payload.status, payload.column_order)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    # If moved to published, update published_at on post
+    if payload.status == "published":
+        post = get_post_by_card_id(card_id)
+        if post:
+            update_post(post.id, PostUpdate(published_at=datetime.now(timezone.utc).isoformat()))
+        if card.board_game_id:
+            update_game_last_posted(card.board_game_id)
+    return card_to_full_dict(card)
+
+
+class PostponePayload(BaseModel):
+    hours: int = 24
+
+
+@app.post("/api/kanban/{card_id}/postpone")
+def api_postpone_card(card_id: str, payload: PostponePayload):
+    card = postpone_card(card_id, hours=payload.hours)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    return card_to_full_dict(card)
+
+
+@app.delete("/api/kanban/{card_id}")
+def api_delete_card(card_id: str):
+    success = delete_card(card_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Card not found")
+    return {"deleted": True}
+
+
+# ============================================================
+# Post CRUD
+# ============================================================
+
+@app.get("/api/posts/by-card/{card_id}")
+def api_get_post_by_card(card_id: str):
+    post = get_post_by_card_id(card_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found for card")
+    return post
+
+
+@app.put("/api/posts/{post_id}")
+def api_update_post(post_id: str, update_in: PostUpdate):
+    post = update_post(post_id, update_in)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return post
+
+
+@app.get("/api/posts/{post_id}")
+def api_get_post(post_id: str):
+    """Single post state — the UI polls this while a background publish runs."""
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    post_dict = post.model_dump()
+    post_dict["publish_issues"] = validate_publishable(post)
+    return post_dict
+
+
+class ApprovePayload(BaseModel):
+    is_approved: bool = True
+
+
+@app.put("/api/posts/{post_id}/approve")
+def api_approve_post(post_id: str, payload: ApprovePayload):
+    post = update_post(post_id, PostUpdate(is_approved=payload.is_approved))
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    # If approved, move card to 'approved' if it was in ideas, preparing, or studio
+    card = get_card(post.kanban_card_id)
+    if card and payload.is_approved and card.status in ("ideas", "preparing", "studio"):
+        move_card(card.id, "approved", 0)
+    elif card and not payload.is_approved and card.status == "approved":
+        move_card(card.id, "studio", 0)
+    return post
+
+
+# ============================================================
+# Collection & BGG Endpoints
+# ============================================================
+
+@app.get("/api/collection")
+def api_list_games(query: Optional[str] = None, limit: int = 200):
+    if query and query.strip():
+        games = search_board_games(query.strip())
+    else:
+        games = list_board_games(limit=limit)
+
+    # If database is completely empty on fresh install, auto-seed with sample collection!
+    if not games and not query:
+        sample_games = bgg_client.load_offline_sample()
+        for g in sample_games:
+            upsert_board_game(g)
+        sync_publishers_from_games(sample_games)
+        games = list_board_games(limit=limit)
+
+    return {"games": [g.model_dump() for g in games], "count": len(games)}
+
+
+@app.get("/api/collection/{game_id}")
+def api_get_game(game_id: str):
+    game = get_board_game(game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Game not found")
+    return game
+
+
+@app.get("/api/games/{game_id}/memory")
+def api_get_game_memory(game_id: str):
+    record = get_game_memory(game_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Game memory not found")
+    return record
+
+
+@app.get("/api/bgg/search")
+async def api_bgg_search(q: str = ""):
+    """
+    BGG name search for games OUTSIDE the shelf (geeksearch.php, no token
+    needed — Cloudflare bypass via curl_cffi). Results are candidates for the
+    card's game_ref, never upserted into board_games.
+    """
+    results = await bgg_client.search_games(q)
+    return {"results": results}
+
+
+@app.get("/api/bgg/resolve")
+async def api_bgg_resolve(bgg_id: str):
+    """Resolves a BGG thing id to a game context snapshot (geekdo JSON API)."""
+    data = await bgg_client.resolve_game_geekdo(bgg_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Nie znaleziono gry na BGG")
+    return data
+
+
+class BggSyncPayload(BaseModel):
+    username: Optional[str] = None
+
+
+@app.post("/api/collection/sync")
+async def api_sync_bgg(payload: BggSyncPayload):
+    """Syncs BGG collection for username, or falls back to offline sample collection."""
+    if not payload.username or not payload.username.strip():
+        games = bgg_client.load_offline_sample()
+        for g in games:
+            upsert_board_game(g)
+        sync_publishers_from_games(games)
+        return {"synced_count": len(games), "source": "offline_sample"}
+
+    try:
+        games = await bgg_client.get_collection(username=payload.username.strip(), fallback_to_sample=False)
+        if not games:
+            return {
+                "synced_count": 0,
+                "source": "bgg_api",
+                "error": "BGG nie zwróciło żadnych posiadanych gier dla tego loginu. Skorzystaj z bezpośredniego importu pliku CSV!"
+            }
+        for g in games:
+            upsert_board_game(g)
+        sync_publishers_from_games(games)
+        return {"synced_count": len(games), "source": "bgg_api"}
+    except Exception as e:
+        logger.warning(f"BGG sync failed for {payload.username}: {e}")
+        return {
+            "synced_count": 0,
+            "source": "error",
+            "error": str(e)
+        }
+
+
+@app.post("/api/collection/upload-csv")
+async def api_upload_csv(file: UploadFile = File(...)):
+    content = await file.read()
+    if not parse_bgg_csv(content):
+        raise HTTPException(status_code=400, detail="Could not parse any board games from CSV")
+    # Persist the upload as the canonical shelf file — the CSV is the source
+    # of truth, the scheduler's watcher re-syncs the DB whenever it changes.
+    SHELF_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SHELF_CSV_PATH.write_bytes(content)
+    imported = sync_collection_csv(SHELF_CSV_PATH)
+    publish_scheduler._shelf_watcher.mark_seen()  # already synced — skip re-sync
+    # Verify expansion flags against the authoritative geekdo subtype — the
+    # watcher path won't fire (mark_seen), so trigger it directly.
+    asyncio.create_task(publish_scheduler._verify_subtypes())
+    return {"imported_count": imported}
+
+
+# ============================================================
+# Forum Endpoints
+# ============================================================
+
+@app.get("/api/forum/threads")
+async def api_get_forum_threads(
+    solo: Optional[int] = 0,
+    game: Optional[str] = None,
+    category: Optional[str] = None,
+    refresh: Optional[int] = 0,
+):
+    """Fetches BGG threads (from batch-curation cache or live RSS), filters noise, and tags them as DRAMA, SOLO, or DEBATA."""
+    if game:
+        threads = await bgg_forum_scraper.search_threads_for_game(game, limit=15)
+    elif refresh:
+        threads = await bgg_forum_scraper.curate_threads(force_refresh=True)
+    else:
+        threads = await bgg_forum_scraper.curate_threads(force_refresh=False)
+
+    cat_filter = category.upper() if category and category.upper() in ("DRAMA", "SOLO", "DEBATA") else None
+    if solo:
+        cat_filter = "SOLO"
+
+    if cat_filter:
+        threads = [t for t in threads if t.category == cat_filter]
+
+    return [t.model_dump() for t in threads]
+
+class SynthesizeThreadPayload(BaseModel):
+    thread_id: str
+    title: str
+    snippet: str
+
+@app.post("/api/forum/synthesize-thread")
+async def api_synthesize_thread(payload: SynthesizeThreadPayload):
+    """Runs full thread synthesis via ForumResearcher (OpenRouter Tier 1, non-ZDR) on demand and returns starter_notes + content_angle."""
+    notes, angle = await forum_researcher.synthesize_thread(payload.title, payload.snippet, timeout=30.0)
+    return {"starter_notes": notes, "content_angle": angle}
+
+# Intelligence & Radar Endpoints
+# ============================================================
+
+@app.get("/api/radar/hotness")
+async def api_get_hotness_radar():
+    """Fetches BGG The Hotness and correlates with games owned in collection."""
+    hot_items = await bgg_client.get_hotness()
+    owned_games = {g.id: g for g in list_board_games(limit=1000)}
+
+    correlated = []
+    for item in hot_items:
+        is_owned = item["id"] in owned_games
+        owned_details = owned_games.get(item["id"])
+        correlated.append({
+            **item,
+            "is_owned": is_owned,
+            "owned_data": owned_details.model_dump() if owned_details else None,
+        })
+    return {"hotness": correlated, "meta": bgg_client.get_hotness_metadata()}
+
+
+def _shelf_to_summaries() -> List[ShelfGameSummary]:
+    return [ShelfGameSummary(**row) for row in list_shelf_summaries(DEFAULT_DB_PATH)]
+
+
+def _hotness_to_games(items: List[Dict[str, Any]]) -> List[HotnessGame]:
+    return [
+        HotnessGame(
+            id=str(i["id"]),
+            rank=int(i.get("rank", 0)),
+            name=i.get("name", "Unknown"),
+            year_published=i.get("year_published"),
+            thumbnail_url=i.get("thumbnail_url"),
+        )
+        for i in items
+    ]
+
+
+# Radar trigger -> suggested content angle on the materialized card.
+# Hotness surges and neglected gems carry no suggestion — the user picks.
+TRIGGER_TO_ANGLE: Dict[str, str] = {
+    "publisher_news": "NEWS_REACTION",
+    "community_activity": "NEWS_REACTION",
+    "crowdfunding_alert": "CROWDFUNDING_PICK",
+    "forum_hot": "CRITICAL_PERSPECTIVE",
+    "solo_community": "CRITICAL_PERSPECTIVE",
+}
+
+
+async def _gather_radar_ideas(count: int):
+    """
+    Builds the radar report and merges in external sources (publisher RSS,
+    Gamefound). Each source fails independently. Ideas that already produced
+    a Kanban card (source_ref in idea_suggestions) are filtered out, and shown
+    ideas are remembered so the same campaign isn't suggested twice.
+    """
+    shelf = _shelf_to_summaries()
+    hot_items = await bgg_client.get_hotness()
+    report = await radar_engine.generate_weekly_pipeline_proposals(
+        shelf, _hotness_to_games(hot_items), proposals_count=count
+    )
+
+    known_games = [(g.id, g.name) for g in shelf]
+    try:
+        rss_ideas = await rss_radar.fetch_news(known_games=known_games)
+    except Exception as e:
+        logger.warning(f"RSS radar failed (non-fatal): {e}")
+        rss_ideas = []
+    try:
+        gf_ideas = await gamefound_radar.suggest_ideas(known_games=known_games)
+    except Exception as e:
+        logger.warning(f"Gamefound radar failed (non-fatal): {e}")
+        gf_ideas = []
+    try:
+        ks_ideas = await kickstarter_radar.suggest_ideas(known_games=known_games)
+    except Exception as e:
+        logger.warning(f"Kickstarter radar failed (non-fatal): {e}")
+        ks_ideas = []
+    try:
+        # BGG thing feeds for the top-rated shelf games — each feed is already
+        # game-scoped, so feed_games gives direct attribution. Expansions are
+        # skipped: their forum traffic rarely justifies a standalone post.
+        top_shelf = sorted(
+            (g for g in shelf if not g.is_expansion), key=lambda g: -(g.rating_avg or 0)
+        )[: int(os.getenv("BGG_RSS_SHELF_TOP", "5"))]
+        feed_games = {
+            f"https://boardgamegeek.com/rss/thing/{g.id}": (g.id, g.name)
+            for g in top_shelf
+        }
+        community_ideas = await community_radar.fetch_news(
+            known_games=known_games,
+            feeds=list(feed_games),
+            feed_games=feed_games,
+            limit=5,
+        )
+    except Exception as e:
+        logger.warning(f"BGG RSS radar failed (non-fatal): {e}")
+        community_ideas = []
+
+    try:
+        hot_threads = await bgg_forum_scraper.curate_threads(force_refresh=False)
+        shelf_by_norm = {_normalize_name(g.name): g for g in shelf}
+        forum_ideas = []
+        for t in hot_threads[:2]:
+            notes, angle = await forum_researcher.synthesize_thread(t.title, t.summary_snippet or "", timeout=20.0)
+            game_id, game_name = "", (t.game_names_mentioned[0] if t.game_names_mentioned else t.forum_name)
+            if t.game_names_mentioned:
+                hit = shelf_by_norm.get(_normalize_name(t.game_names_mentioned[0]))
+                if hit:
+                    game_id, game_name = hit.id, hit.name
+            forum_ideas.append(
+                IdeaSuggestion(
+                    id=f"forum_{t.thread_id}",
+                    game_id=game_id,
+                    game_name=game_name,
+                    suggested_title=t.title,
+                    starter_notes=notes,
+                    trigger_type="forum_hot",
+                    reasoning=(
+                        f"Wątek {t.category} na forum ({t.forum_name})"
+                        + (f" — dotyczy gry z półki: {game_name}." if game_id else ".")
+                    ),
+                    urgency="high" if t.category == "DRAMA" or t.is_drama else ("medium" if game_id else "low"),
+                    confidence_score=0.9 if game_id else 0.7,
+                    source_ref=f"thread:{t.thread_id}",
+                )
+            )
+    except Exception as e:
+        logger.warning(f"BGG Forum scraper failed (non-fatal): {e}")
+        forum_ideas = []
+
+    merged = list(report.suggested_ideas) + rss_ideas + gf_ideas + ks_ideas + community_ideas + forum_ideas
+    populated = list_populated_idea_refs()
+    merged = [i for i in merged if (i.source_ref or i.id) not in populated]
+    merged.sort(key=lambda i: (URGENCY_ORDER.get(i.urgency, 3), -(i.confidence_score or 0)))
+
+    # Source diversity: no single trigger may occupy more than half the slots,
+    # otherwise neglected-gem spam drowns out RSS/Gamefound signals entirely.
+    cap = max(2, -(-count // 2))
+    per_trigger: dict = {}
+    top: list = []
+    for i in merged:
+        n = per_trigger.get(i.trigger_type, 0)
+        if n >= cap:
+            continue
+        per_trigger[i.trigger_type] = n + 1
+        top.append(i)
+        if len(top) >= max(count, 1):
+            break
+
+    for i in top:
+        i.suggested_title, _ = sanitize_llm_artifacts(i.suggested_title)
+        i.starter_notes, _ = sanitize_llm_artifacts(i.starter_notes)
+
+    report.suggested_ideas = top
+
+    for i in report.suggested_ideas:
+        record_idea_suggestion(
+            i.source_ref or i.id, i.game_id or None, i.game_name,
+            i.suggested_title, i.trigger_type,
+        )
+    return report
+
+
+@app.get("/api/radar/proposals")
+async def api_radar_proposals(count: int = 3):
+    """Weekly proactive radar report: BGG hotness + neglected gems + RSS + Gamefound."""
+    return await _gather_radar_ideas(count)
+
+
+class PopulateIdeasPayload(BaseModel):
+    idea_ids: Optional[List[str]] = None
+    count: int = 10
+
+
+async def _populate_ideas_core(count: int, idea_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """
+    Gathers radar proposals and injects them as KanbanCard records into the
+    'ideas' column. Skips duplicates (same title or same game already in an
+    active column, or a source_ref that already produced a live card).
+    Shared by the manual endpoint and the scheduler's auto-populate tick.
+    """
+    report = await _gather_radar_ideas(max(count, 1))
+
+    ideas = report.suggested_ideas
+    if idea_ids:
+        wanted = set(idea_ids)
+        ideas = [i for i in ideas if i.id in wanted]
+
+    existing = list_cards()
+    active_statuses = {"ideas", "preparing", "studio", "approved", "scheduled"}
+    existing_titles = {c.title.strip().lower() for c in existing}
+    existing_games = {
+        c.board_game_id for c in existing
+        if c.status in active_statuses and c.board_game_id
+    }
+    populated_refs = list_populated_idea_refs()
+
+    created, skipped = [], []
+    for idea in ideas:
+        ref = idea.source_ref or idea.id
+        if ref in populated_refs or idea.suggested_title.strip().lower() in existing_titles or (
+            idea.game_id and idea.game_id in existing_games
+        ):
+            skipped.append({"idea_id": idea.id, "game_name": idea.game_name, "reason": "duplicate"})
+            continue
+
+        angle = TRIGGER_TO_ANGLE.get(idea.trigger_type)
+        # angle_ref carries the referenced entity: 'gf:<slug>' for campaigns,
+        # 'bgg:<id>' for games. Other source_refs (rss:/hot:/thread:) are
+        # dedup keys only, not content references.
+        angle_ref = (
+            idea.source_ref
+            if idea.source_ref and idea.source_ref.split(":", 1)[0] in ("gf", "bgg", "ks")
+            else None
+        )
+        clean_title, _ = sanitize_llm_artifacts(idea.suggested_title)
+        clean_notes, _ = sanitize_llm_artifacts(idea.starter_notes)
+        card = create_card(KanbanCardCreate(
+            title=clean_title,
+            status="ideas",
+            board_game_id=idea.game_id or None,
+            content_angle=angle,
+            angle_ref=angle_ref if angle == "CROWDFUNDING_PICK" else None,
+        ))
+        create_post(PostCreate(
+            kanban_card_id=card.id,
+            platform="instagram",
+            draft_notes=clean_notes,
+            bgg_hotness_rank=idea.bgg_hotness_rank,
+        ))
+        record_idea_suggestion(
+            ref, idea.game_id or None, idea.game_name,
+            idea.suggested_title, idea.trigger_type, kanban_card_id=card.id,
+        )
+        created.append({"idea_id": idea.id, "card_id": card.id, "title": card.title})
+        existing_titles.add(idea.suggested_title.strip().lower())
+        if idea.game_id:
+            existing_games.add(idea.game_id)
+
+    return {
+        "created": created,
+        "skipped": skipped,
+        "proposals_total": len(report.suggested_ideas),
+    }
+
+
+@app.post("/api/radar/populate-ideas")
+async def api_radar_populate_ideas(payload: PopulateIdeasPayload):
+    """
+    Injects radar proposals directly as KanbanCard records into the 'ideas' column.
+    Skips duplicates (same title or same game already in an active column).
+    """
+    return await _populate_ideas_core(payload.count, payload.idea_ids)
+
+
+# ============================================================
+# Autonomous idea radar — scheduler-driven populate (background)
+# ============================================================
+
+RADAR_AUTOPOPULATE_COUNT = int(os.getenv("RADAR_AUTOPOPULATE_COUNT", "4"))
+RADAR_AUTOPOPULATE_MAX_PENDING = int(os.getenv("RADAR_AUTOPOPULATE_MAX_PENDING", "15"))
+
+
+async def _autopopulate_radar_ideas():
+    """
+    Scheduler callback: periodically feeds the 'ideas' column without user
+    action. Backs off when the column already has RADAR_AUTOPOPULATE_MAX_PENDING
+    unprocessed cards so ideas never pile up unboundedly.
+    """
+    pending = sum(1 for c in list_cards() if c.status == "ideas")
+    if pending >= RADAR_AUTOPOPULATE_MAX_PENDING:
+        logger.info(
+            f"Radar auto-populate skipped: {pending} pending ideas "
+            f">= {RADAR_AUTOPOPULATE_MAX_PENDING}."
+        )
+        return None
+    res = await _populate_ideas_core(RADAR_AUTOPOPULATE_COUNT)
+    created = res.get("created") or []
+    if created:
+        titles = "; ".join(c["title"] for c in created[:3])
+        logger.info(f"Radar auto-populate added {len(created)} idea card(s).")
+        await send_alert(
+            f"📡 Insta Manager: radar dodał {len(created)} pomysł(ów) "
+            f"do kolumny Pomysły: {titles}"
+        )
+    return res
+
+
+publish_scheduler.idea_provider = _autopopulate_radar_ideas
+
+
+# ============================================================
+# Meta Graph API Publishing & Insights
+# ============================================================
+
+@app.get("/api/meta/status")
+async def api_meta_status():
+    """Meta Graph API configuration/token status (for the UI badge)."""
+    configured = meta_publisher.is_configured
+    valid = await meta_publisher.verify_token() if configured else False
+    debug = await meta_publisher.get_token_debug() if configured else {}
+    if configured and debug:
+        token_manager.record_verification("instagram", valid, debug=debug)
+    vault_status = token_manager.get_account_status("instagram")
+
+    def days_until(iso_value):
+        if not iso_value:
+            return None
+        try:
+            exp_dt = datetime.fromisoformat(iso_value)
+            return max(0, (exp_dt - datetime.now(timezone.utc)).days)
+        except Exception:
+            return None
+
+    expires_at = debug.get("expires_at")
+    expires_in_days = days_until(expires_at)
+    data_access_expires_at = debug.get("data_access_expires_at")
+    data_access_expires_in_days = days_until(data_access_expires_at)
+
+    token_scopes = debug.get("scopes") if debug else None
+    if token_scopes is None:
+        scope_status = "unknown"
+        missing_scopes = None
+    else:
+        missing_scopes = sorted(REQUIRED_UNIFIED_SCOPES - set(token_scopes))
+        scope_status = "missing" if missing_scopes else "complete"
+
+    if not configured:
+        expiry_semantics = "unconfigured"
+    elif expires_at:
+        expiry_semantics = "expires"
+    elif debug and valid and getattr(meta_publisher, "credential_source", "unified") == "unified":
+        expiry_semantics = "non_expiring"
+    else:
+        expiry_semantics = "unknown"
+
+    return {
+        "configured": configured,
+        "token_valid": valid,
+        "credential_source": getattr(meta_publisher, "credential_source", "unified"),
+        "public_base_url_set": bool(meta_publisher.public_base_url),
+        "public_base_url": meta_publisher.public_base_url or None,
+        "api_version": meta_publisher.api_version,
+        "recent_publishes_24h": count_recent_publishes(),
+        "token_expires_at": expires_at,
+        "token_expires_in_days": expires_in_days,
+        "token_type": debug.get("type") or debug.get("token_type"),
+        "token_scopes": token_scopes,
+        "missing_scopes": missing_scopes,
+        "scope_status": scope_status,
+        "data_access_expires_at": data_access_expires_at,
+        "data_access_expires_in_days": data_access_expires_in_days,
+        "token_expiry_semantics": expiry_semantics,
+        "provider_status": vault_status.get("status"),
+        "expires_at": vault_status.get("expires_at"),
+        "refresh_after": vault_status.get("refresh_after"),
+        "last_refresh_at": vault_status.get("last_refresh_at"),
+        "vault_configured": vault_status.get("configured"),
+    }
+
+
+@app.get("/api/health/services")
+async def api_health_services():
+    """GREEN/RED health probe for the three publish platforms (IG / FB / Threads)."""
+    ig_ok = await meta_publisher.verify_token() if meta_publisher.is_configured else False
+    if ig_ok:
+        ig_detail = f"unified token OK · {meta_publisher.base_url.split('//')[1]}"
+    elif meta_publisher.is_configured:
+        ig_detail = "unified token nieprawidłowy lub unieważniony"
+    else:
+        ig_detail = "brak unified credential w vault (bootstrap: META_UNIFIED_ACCESS_TOKEN / INSTAGRAM_BUSINESS_ACCOUNT_ID)"
+    cross = await crosspost.health()
+    vault_provider = {"facebook": "facebook_page", "threads": "threads"}
+    for key, result in cross.items():
+        if result.get("configured") and result.get("ok"):
+            token_manager.record_verification(vault_provider.get(key, key), True)
+
+    vaults = token_manager.list_account_statuses()
+
+    def with_vault(provider: str, result: Dict[str, Any]) -> Dict[str, Any]:
+        vault = vaults.get(provider) or {}
+        return {
+            **result,
+            "status": vault.get("status"),
+            "expires_at": vault.get("expires_at"),
+            "refresh_after": vault.get("refresh_after"),
+            "last_refresh_at": vault.get("last_refresh_at"),
+            "credential_source": vault.get("credential_source"),
+        }
+
+    return {
+        "instagram": with_vault(
+            "instagram",
+            {"configured": meta_publisher.is_configured, "ok": ig_ok, "detail": ig_detail},
+        ),
+        "facebook": with_vault("facebook_page", cross.get("facebook_page") or cross.get("facebook") or {}),
+        "threads": with_vault("threads", cross.get("threads") or {}),
+    }
+
+
+@app.get("/api/health/llm")
+async def api_health_llm():
+    """GREEN/RED/OFF health probe for every LLM provider in the copywriter chain."""
+    import aiohttp as _aio
+
+    results: dict = {}
+
+    # --- Cloud providers (key presence only — no network call to keep it fast) ---
+    for key, label, model_env, model_default in [
+        ("OPENROUTER_RESEARCH_API_KEY", "openrouter_research", "OPENROUTER_RESEARCH_MODEL", "google/gemini-2.0-flash-exp:free"),
+        ("OPENROUTER_API_KEY",          "openrouter",          "OPENROUTER_MODEL",          "openai/gpt-4o-mini"),
+        ("OPENAI_API_KEY",              "openai",              "OPENAI_MODEL",              "gpt-4o-mini"),
+        ("ANTHROPIC_API_KEY",           "anthropic",           "ANTHROPIC_MODEL",           "claude-3-5-haiku-20241022"),
+    ]:
+        configured = bool(os.getenv(key, "").strip())
+        model = os.getenv(model_env, model_default)
+        results[label] = {
+            "configured": configured,
+            "ok": configured,
+            "detail": f"model: {model}" if configured else f"brak {key}",
+        }
+
+    # --- Ollama (live TCP probe) ---
+    ollama_base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    ollama_model = os.getenv("OLLAMA_MODEL", "llama3.2")
+    ollama_ok = False
+    ollama_detail = "niedostępny"
+    try:
+        timeout = _aio.ClientTimeout(total=1.5)
+        async with _aio.ClientSession(timeout=timeout) as probe:
+            async with probe.get(f"{ollama_base}/api/tags") as resp:
+                if resp.status == 200:
+                    ollama_ok = True
+                    ollama_detail = f"OK · model: {ollama_model}"
+                else:
+                    ollama_detail = f"HTTP {resp.status}"
+    except Exception as e:
+        ollama_detail = str(e)[:80]
+    results["ollama"] = {"configured": True, "ok": ollama_ok, "detail": ollama_detail}
+
+    # --- Local agent providers (Devin / Agy / Custom MCP) ---
+    for kind, env_var in (
+        ("devin", "DEVIN_LOCAL_ENABLED"),
+        ("agy", "AGY_ENABLED"),
+        ("custom_mcp", "CUSTOM_MCP_ENABLED"),
+    ):
+        enabled = llm_copywriter._agent_enabled(kind)
+        if not enabled:
+            results[kind] = {
+                "configured": False, "ok": False,
+                "detail": f"{env_var}=0 — wyłączony",
+            }
+            continue
+        cfg = llm_copywriter._agent_config(kind)
+        if not os.path.exists(cfg["script"]):
+            results[kind] = {
+                "configured": True, "ok": False,
+                "detail": f"skrypt MCP nie znaleziony: {cfg['script']}",
+            }
+            continue
+        ok = await llm_copywriter._agent_health_ok(kind)
+        detail = llm_copywriter._agent_health_detail.get(kind, "OK" if ok else "probe nieudany")
+        results[kind] = {"configured": True, "ok": ok, "detail": detail}
+
+    # Backward compatibility alias
+    results["botex"] = results["custom_mcp"]
+
+    return results
+
+
+@app.get("/api/meta/metrics")
+async def api_meta_metrics():
+    """Account-level metrics from Meta Graph API."""
+    try:
+        return await meta_publisher.get_metrics()
+    except MetaPublisherError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+class PublishPostPayload(BaseModel):
+    caption: Optional[str] = None
+    image_url: Optional[str] = None
+    scheduled_publish_time: Optional[str] = None
+    publish_targets: Optional[List[PublishTarget]] = None
+    first_comment: Optional[str] = None
+
+
+async def _run_publish_background(
+    post_id: str,
+    caption: str,
+    media: str,
+    is_carousel: bool,
+    is_video: bool,
+) -> None:
+    """
+    Background publish task: container -> poll -> media_publish can take
+    minutes for Reels, so the endpoint returns 202 and the UI polls
+    GET /api/posts/{id} for publish_status -> 'published' | 'failed'.
+    """
+    post = get_post(post_id)
+    if not post:
+        return
+    try:
+        await execute_publish_pipeline(
+            post, meta_publisher, caption, media, is_carousel, is_video
+        )
+    except Exception as e:
+        logger.warning(f"Background publish of {post_id} failed: {e}")
+        set_post_publish_error(post_id, str(e))
+        await send_alert(f"❌ Insta Manager: publikacja {post_id} nie powiodła — {e}")
+
+
+@app.post("/api/posts/{post_id}/publish", status_code=202)
+async def api_publish_post(post_id: str, payload: Optional[PublishPostPayload] = None):
+    """
+    Starts publishing an approved post to Instagram via Meta Graph API.
+    Returns 202 immediately — media processing (container polling, up to a few
+    minutes for Reels) runs in a background task; poll GET /api/posts/{id}.
+    Human-in-the-loop gate: rejects unapproved posts (403) before any API call.
+    """
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if not post.is_approved:
+        raise HTTPException(
+            status_code=403,
+            detail="CRITICAL: Human approval required before publishing.",
+        )
+
+    if payload and payload.publish_targets is not None:
+        if not payload.publish_targets:
+            raise HTTPException(status_code=422, detail="Wybierz co najmniej jedną platformę publikacji.")
+        post = update_post(post_id, PostUpdate(publish_targets=payload.publish_targets)) or post
+
+    if payload and payload.first_comment is not None:
+        text = payload.first_comment.strip()
+        if len(text) > 2200:
+            raise HTTPException(status_code=422, detail="Pierwszy komentarz jest za długi (max 2200 znaków).")
+        post = update_post(post_id, PostUpdate(first_comment=text or None)) or post
+
+    caption = (payload.caption if payload and payload.caption else None) \
+        or post.caption or post.generated_caption or ""
+    if payload and payload.image_url:
+        media = payload.image_url
+        is_carousel = False
+        is_video = MetaPublisher.media_kind(media) == "video"
+    else:
+        media, is_carousel, is_video = build_publish_media(post)
+
+    # Validate the effective publish state — payload overrides count.
+    check_post = post.model_copy(update={
+        "caption": caption,
+        "media_paths": [media] if media else [],
+    })
+    issues = validate_publishable(check_post)
+    if issues:
+        raise HTTPException(status_code=422, detail=issues)
+
+    targets = set(post.publish_targets or ["instagram"])
+    if not targets:
+        raise HTTPException(status_code=422, detail="Wybierz co najmniej jedną platformę publikacji.")
+
+    # Fail fast on missing provider configuration instead of surfacing it via polling.
+    if "instagram" in targets:
+        try:
+            meta_publisher._require_config()
+        except MetaPublisherError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+    missing_targets = []
+    if "facebook" in targets and not crosspost.facebook.is_configured:
+        missing_targets.append("Facebook")
+    if "threads" in targets and not crosspost.threads.is_configured:
+        missing_targets.append("Threads")
+    if missing_targets:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Wybrane platformy nie są skonfigurowane: {', '.join(missing_targets)}.",
+        )
+
+    if not claim_post_for_publish(post.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Publikacja tego posta już trwa albo post jest już opublikowany.",
+        )
+
+    asyncio.create_task(
+        _run_publish_background(post.id, caption, media, is_carousel, is_video)
+    )
+    return {"post_id": post.id, "publish_status": "processing"}
+
+
+@app.get("/api/persona")
+def api_persona():
+    """Returns the mined creator persona (writing-style profile), if generated."""
+    profile = load_persona()
+    if not profile:
+        return {"exists": False}
+    return {"exists": True, **profile}
+
+
+@app.post("/api/persona/refresh")
+async def api_persona_refresh(limit: int = 25):
+    """
+    Fetches own IG media captions and re-mines the creator persona.
+    The same media fetch also refreshes per-game memory when enabled.
+    """
+    try:
+        memory_limit = int(os.getenv("GAME_MEMORY_MAX_POSTS", "100"))
+    except ValueError:
+        memory_limit = 100
+    fetch_limit = max(limit, memory_limit)
+    try:
+        media = await meta_publisher.fetch_recent_media(limit=fetch_limit)
+        profile = await persona_service.refresh(meta_publisher, limit=limit, media=media)
+    except MetaPublisherError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    if os.getenv("GAME_MEMORY_ENABLED", "1") != "0":
+        try:
+            profile["game_memory"] = await refresh_game_memory(
+                meta_publisher,
+                llm_copywriter,
+                limit=memory_limit,
+                media=media[:memory_limit],
+            )
+        except Exception as e:
+            logger.warning("Game memory refresh failed during persona refresh: %s", e)
+            profile["game_memory"] = {"enabled": True, "errors": 1}
+    return profile
+
+
+class SchedulePostPayload(BaseModel):
+    scheduled_for: str  # ISO datetime; naive values are read as server-local time
+
+
+@app.post("/api/posts/{post_id}/schedule")
+def api_schedule_post(post_id: str, payload: SchedulePostPayload):
+    """
+    Arms a post for auto-publishing at `scheduled_for` (local scheduler —
+    Graph API has no native scheduling). Pre-flight gate: the post must be
+    publishable (approved, caption <= 2200 chars, <=5 hashtags, media present).
+    """
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    try:
+        dt = datetime.fromisoformat(payload.scheduled_for.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Nieprawidłowy format daty (wymagane ISO 8601).")
+
+    issues = validate_publishable(post)
+    if issues:
+        raise HTTPException(status_code=422, detail=issues)
+    if dt.tzinfo is None:
+        dt = dt.astimezone()  # naive -> server-local -> aware
+    scheduled_utc = dt.astimezone(timezone.utc).isoformat()
+
+    updated = set_post_schedule(post_id, scheduled_utc)
+    card = get_card(post.kanban_card_id)
+    if card and card.status not in ("scheduled", "published"):
+        move_card(card.id, "scheduled", 0)
+    return {"post": updated.model_dump(), "scheduled_for": scheduled_utc}
+
+
+@app.delete("/api/posts/{post_id}/schedule")
+def api_unschedule_post(post_id: str):
+    """Disarms a post's auto-publish schedule."""
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    updated = set_post_schedule(post_id, None)
+    card = get_card(post.kanban_card_id)
+    if card and card.status == "scheduled":
+        move_card(card.id, "approved", 0)
+    return {"post": updated.model_dump()}
+
+
+@app.get("/api/posts/{post_id}/insights")
+async def api_post_insights(post_id: str):
+    """Fetches Meta Graph API engagement metrics for a published post and stores them."""
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if not post.external_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Post nie ma external_id — nie został jeszcze opublikowany przez Meta Graph API.",
+        )
+    try:
+        insights = await meta_publisher.get_post_insights(post.external_id)
+    except MetaPublisherError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    update_post_insights(post.id, insights.model_dump())
+    return insights
+
+
+@app.post("/api/admin/reconcile-links")
+async def api_reconcile_links():
+    """Runs the published-post link reconcile sweep on demand (debug/ops)."""
+    from services.reconcile import reconcile_published_links
+    return await reconcile_published_links(meta_publisher)
+
+
+@app.get("/api/posts/{post_id}/comments")
+async def api_list_post_comments(post_id: str):
+    """Lists synced inbound Instagram comments and unread count for a post."""
+    from core.db import count_unread_comments, list_post_comments
+    comments = list_post_comments(post_id)
+    return {
+        "comments": [c.model_dump() for c in comments],
+        "unread": count_unread_comments(post_id),
+    }
+
+
+@app.get("/api/comments/unread")
+async def api_unread_comments():
+    """Returns {post_id: unread_count} map for Kanban unread chips."""
+    from core.db import count_unread_comments_by_post
+    return count_unread_comments_by_post()
+
+
+@app.post("/api/posts/{post_id}/comments/mark-read")
+async def api_mark_post_comments_read(post_id: str):
+    """Marks all synced comments on a post as read."""
+    from core.db import mark_post_comments_read
+    updated = mark_post_comments_read(post_id)
+    return {"marked_read": updated}
+
+
+@app.post("/api/comments/{comment_id}/reply")
+async def api_reply_to_comment(comment_id: str, payload: Dict[str, Any]):
+    """Sends a public reply to an Instagram comment via Meta Graph API."""
+    from core.db import mark_comment_replied
+    message = str(payload.get("message") or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Treść odpowiedzi nie może być pusta.")
+    if len(message) > 2200:
+        raise HTTPException(status_code=400, detail="Odpowiedź przekracza limit 2200 znaków.")
+    try:
+        reply_id = await meta_publisher.reply_to_comment(comment_id, message)
+    except MetaPublisherError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    mark_comment_replied(comment_id, reply_id)
+    return {"reply_id": reply_id}
+
+
+@app.post("/api/admin/sync-comments")
+async def api_admin_sync_comments():
+    """Runs inbound Instagram comments sync on demand."""
+    from services.comments_sync import sync_recent_comments
+    return await sync_recent_comments(meta_publisher)
+
+
+@app.get("/api/posts/{post_id}/metrics-history")
+def api_metrics_history(post_id: str, limit: int = 90):
+    """Snapshot history (newest first) for +1h / 24h / 7d / 30d pickups."""
+    from core.db import list_metrics_snapshots
+    rows = list_metrics_snapshots(post_id, limit=limit)
+    return {
+        "snapshots": [r.model_dump() for r in rows],
+        "latest": rows[0].model_dump() if rows else None,
+        "count": len(rows),
+    }
+
+
+# ============================================================
+# One-shot media hosting (social-mcp pattern)
+# ============================================================
+
+# ============================================================
+# Auth & Session Endpoints (Plan 010 Phase B)
+# ============================================================
+
+class LoginPayload(BaseModel):
+    username: Optional[str] = None
+    password: Optional[str] = None
+    token: Optional[str] = None
+
+
+class AgentAccessPayload(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/auth/login")
+def api_auth_login(payload: LoginPayload, request: Request):
+    ip = get_client_ip(request)
+    if login_rate_limiter.is_limited(ip):
+        return JSONResponse(
+            {"detail": "Zbyt wiele nieudanych prób logowania. Spróbuj ponownie później."},
+            status_code=429,
+            headers={"Retry-After": "900"},
+        )
+
+    secret = (payload.password if payload.password is not None else payload.token) or ""
+    role = verify_credentials(secret, username=payload.username)
+    if role is None:
+        login_rate_limiter.record_failure(ip)
+        return JSONResponse(
+            {"detail": "Nieprawidłowy klucz dostępu lub konto jest zablokowane."},
+            status_code=401,
+        )
+
+    login_rate_limiter.record_success(ip)
+    cookie_val, expires_at, ttl_s = mint_session_cookie(role)
+    if role == "agent":
+        maybe_alert_agent_login(ip)
+
+    resp = JSONResponse(
+        {
+            "authenticated": True,
+            "role": role,
+            "expires_at": expires_at,
+            "agent_access_enabled": is_agent_access_enabled(),
+            "agent_configured": bool(get_agent_token()),
+        }
+    )
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=cookie_val,
+        max_age=ttl_s,
+        httponly=True,
+        secure=is_public_mode(),
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    resp = JSONResponse({"authenticated": False})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+def api_auth_me(request: Request):
+    actor: Optional[ActorContext] = getattr(request.state, "actor", None)
+    if actor is None:
+        return JSONResponse({"authenticated": False, "role": None}, status_code=401)
+    return {
+        "authenticated": True,
+        "role": actor.role,
+        "auth_method": actor.auth_method,
+        "expires_at": actor.expires_at,
+        "auth_required": is_auth_required(),
+        "agent_access_enabled": is_agent_access_enabled(),
+        "agent_configured": bool(get_agent_token()),
+    }
+
+
+@app.post("/api/auth/agent-access")
+def api_auth_agent_access(payload: AgentAccessPayload, request: Request):
+    actor: Optional[ActorContext] = getattr(request.state, "actor", None)
+    if actor is None or actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin role required")
+    return set_agent_access_enabled(payload.enabled)
+
+
+@app.api_route("/media/once/{token}", methods=["GET", "HEAD"])
+def serve_one_shot_media(token: str):
+    """
+    Serves a local media file behind a random one-shot token URL.
+    Tokens are minted by MetaPublisher for each publish, are TTL- and
+    use-count-bound, and are revoked after a successful publish.
+    """
+    path = media_links.resolve(token)
+    if path is None or not path.exists():
+        status = 404 if is_public_mode() else 410
+        raise HTTPException(status_code=status, detail="Media link expired, used up, or revoked.")
+    return FileResponse(path)
+
+
+# ============================================================
+# Publishers Map Endpoints
+# ============================================================
+
+@app.get("/api/publishers")
+def api_list_publishers(verified_only: bool = False):
+    pubs = list_publishers(verified_only=verified_only)
+    return {"publishers": [p.model_dump() for p in pubs]}
+
+
+@app.post("/api/publishers")
+def api_create_publisher(pub_in: PublisherMapCreate):
+    pub = upsert_publisher_map(pub_in)
+    return pub
+
+
+class VerifyPublisherPayload(BaseModel):
+    is_verified: bool = True
+
+
+@app.put("/api/publishers/{pub_id}/verify")
+def api_verify_publisher(pub_id: int, payload: VerifyPublisherPayload):
+    pub = verify_publisher(pub_id, is_verified=payload.is_verified)
+    if not pub:
+        raise HTTPException(status_code=404, detail="Publisher not found")
+    return pub
+
+
+@app.put("/api/publishers/{pub_id}")
+def api_update_publisher(pub_id: int, payload: PublisherMapUpdate):
+    """Edits name/handle/notes/verification of an existing publisher mapping."""
+    pub = update_publisher(pub_id, payload)
+    if not pub:
+        raise HTTPException(status_code=404, detail="Publisher not found")
+    return pub
+
+
+@app.delete("/api/publishers/{pub_id}")
+def api_delete_publisher(pub_id: int):
+    success = delete_publisher(pub_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Publisher not found")
+    return {"deleted": True}
+
+
+@app.get("/api/signatures")
+def api_list_signatures(kind: Optional[str] = None):
+    return {"signatures": [s.model_dump() for s in list_signatures(kind=kind)]}
+
+
+@app.post("/api/signatures")
+def api_create_signature(sig_in: SignatureCreate):
+    return create_signature(sig_in)
+
+
+@app.put("/api/signatures/{sig_id}")
+def api_update_signature(sig_id: str, payload: SignatureUpdate):
+    sig = update_signature(sig_id, payload)
+    if not sig:
+        raise HTTPException(status_code=404, detail="Signature not found")
+    if payload.is_default is True:
+        sig = set_signature_default(sig_id)
+    return sig
+
+
+@app.delete("/api/signatures/{sig_id}")
+def api_delete_signature(sig_id: str):
+    if not delete_signature(sig_id):
+        raise HTTPException(status_code=404, detail="Signature not found")
+    return {"deleted": True}
+
+
+def validate_safe_path(target: Union[str, Path]) -> Path:
+    """Ensures target path resides strictly within the workspace directory."""
+    resolved = Path(target).resolve()
+    workspace = Path.cwd().resolve()
+    try:
+        resolved.relative_to(workspace)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Access denied: path outside workspace")
+    return resolved
+
+
+def validate_upload_path(target: Union[str, Path]) -> Path:
+    """Stricter check for photo/Vision endpoints: workspace AND inside assets/uploads."""
+    resolved = validate_safe_path(target)
+    uploads_root = (Path.cwd() / "assets/uploads").resolve()
+    try:
+        resolved.relative_to(uploads_root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="image_path must point inside assets/uploads")
+    return resolved
+
+
+# ============================================================
+# Photo Engine Endpoints
+# ============================================================
+
+def _downscale_on_ingest(path: Path, max_dim: int = 3000) -> None:
+    """
+    Bounds stored uploads so later cv2/PIL decodes can't OOM a small host.
+    PIL's draft() asks the JPEG decoder to reduce during decode — the full-res
+    bitmap is never materialized. No-op for small images and non-decodables.
+    """
+    try:
+        with Image.open(path) as img:
+            fmt = (img.format or "").upper()
+            w, h = img.size  # header-only read
+            if max(w, h) <= max_dim:
+                return
+            img.draft("RGB", (max_dim, max_dim))
+            img.thumbnail((max_dim, max_dim), Image.LANCZOS)
+            if fmt == "PNG":
+                img.save(path, format="PNG", optimize=True)
+            elif fmt == "WEBP":
+                img.save(path, format="WEBP", quality=90)
+            else:
+                img.convert("RGB").save(path, format="JPEG", quality=90)
+            logger.info(f"Ingest downscale: {path.name} {w}x{h} -> {img.size[0]}x{img.size[1]}")
+    except Exception as e:
+        logger.warning(f"Ingest downscale skipped for {path}: {e}")
+
+
+@app.post("/api/photo/upload")
+async def api_photo_upload(file: UploadFile = File(...)):
+    uploads_dir = Path("assets/uploads")
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    # Sanitize filename (prevent directory traversal)
+    clean_name = Path(file.filename or "photo.jpg").name
+    clean_name = re.sub(r"[^\w.\-_]", "_", clean_name)
+    if not clean_name:
+        clean_name = "photo.jpg"
+
+    is_video = Path(clean_name).suffix.lower() in MetaPublisher.VIDEO_EXTS
+
+    content = await file.read()
+    if not content or len(content) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes)")
+    limit = 250 * 1024 * 1024 if is_video else 50 * 1024 * 1024
+    if len(content) > limit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Uploaded file exceeds {'250' if is_video else '50'}MB limit",
+        )
+
+    filename = f"{'reel' if is_video else 'photo'}_{int(datetime.now(timezone.utc).timestamp())}_{clean_name}"
+    target_path = uploads_dir / filename
+    target_path.write_bytes(content)
+
+    if is_video:
+        # Validate readable video via cv2 (container/codec sanity before Meta sees it)
+        cap = cv2.VideoCapture(str(target_path))
+        try:
+            if not cap.isOpened():
+                target_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail="Invalid video format. Supported: MP4, MOV (H.264/AAC)")
+            fps = cap.get(cv2.CAP_PROP_FPS) or 0
+            frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+            duration_s = frames / fps if fps > 0 else 0
+        finally:
+            cap.release()
+        return {
+            "file_path": str(target_path).replace("\\", "/"),
+            "filename": filename,
+            "media_kind": "video",
+            "duration_s": round(duration_s, 1),
+        }
+
+    # Downscale before validation: PIL draft() reduces during decode, so the
+    # full-res bitmap never hits RAM; cv2.imdecode then sees a bounded image.
+    _downscale_on_ingest(target_path)
+
+    # Validate decodable image
+    try:
+        img = safe_cv2_read(target_path)
+    except Exception:
+        img = None
+    if img is None:
+        target_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Invalid image format. Supported formats: JPEG, PNG, WebP")
+
+    return {
+        "file_path": str(target_path).replace("\\", "/"),
+        "filename": filename,
+        "media_kind": "image",
+        "width": int(img.shape[1]),
+        "height": int(img.shape[0]),
+    }
+
+
+# Feed-legal aspect ratios: 4:5 (portrait) and 1:1 (square) publish cleanly
+# to the IG feed; 9:16 is for Stories/Reels only (invalid for feed images).
+_ASPECT_RATIOS = {"4:5": (4, 5), "1:1": (1, 1), "9:16": (9, 16)}
+
+
+def _parse_aspect(value: str) -> tuple:
+    return _ASPECT_RATIOS.get(value, (4, 5))
+
+
+def _parse_crop_aspect(value: Optional[str]) -> Optional[tuple]:
+    """Parses 'w:h' crop-aspect strings incl. fractional hero-box ratios like '1.292:1'."""
+    if not value:
+        return None
+    try:
+        w, h = value.split(":")
+        return (float(w), float(h))
+    except (ValueError, AttributeError):
+        return None
+
+
+class PhotoProcessPayload(BaseModel):
+    image_path: str
+    clahe_clip: float = Field(1.5, ge=1.0, le=4.5)
+    apply_clahe: bool = True
+    sharpen_amount: float = Field(0.6, ge=0.0, le=2.5)
+    denoise_strength: int = Field(0, ge=0, le=10)  # 0 = off; 1-10 -> fastNlMeans h
+    wb_shift: int = Field(0, ge=-30, le=30)  # Lab a/b shift (negative = cooler)
+    aspect_ratio: str = "4:5"  # "4:5" | "1:1" | "9:16" — canvas size for spotlight
+    # Actual aspect the cropper frames at (feed ratio in feed mode, hero-box
+    # ratio in spotlight mode). Falls back to aspect_ratio when absent.
+    crop_aspect: Optional[str] = None
+    # Manual crop (sent once the user drags/zooms the cropper); None = smart-crop
+    crop_zoom: Optional[float] = None
+    crop_cx: Optional[float] = None
+    crop_cy: Optional[float] = None
+
+
+def _apply_photo_pipeline(
+    img: np.ndarray, payload: PhotoProcessPayload, ratio: tuple
+) -> np.ndarray:
+    """
+    Shared pipeline for preview and final: crop -> denoise -> WB+CLAHE (one
+    Lab pass) -> sharpen. Denoise runs on whatever resolution the caller
+    passes in — the preview feeds a proxy, the final the cropped full-res.
+    """
+    if payload.crop_zoom is not None:
+        cropped = photo_engine.manual_crop(
+            img, ratio,
+            zoom=payload.crop_zoom,
+            center_x=payload.crop_cx if payload.crop_cx is not None else 0.5,
+            center_y=payload.crop_cy if payload.crop_cy is not None else 0.5,
+        )
+    else:
+        cropped = photo_engine.smart_crop(img, ratio)
+    cleaned = photo_engine.denoise(cropped, payload.denoise_strength)
+    colored = photo_engine.adjust_color(
+        cleaned, wb_shift=payload.wb_shift,
+        clahe_clip=payload.clahe_clip, apply_clahe=payload.apply_clahe,
+    )
+    return photo_engine.sharpen(colored, amount=payload.sharpen_amount)
+
+
+def _feed_target_dims(ratio: tuple) -> tuple:
+    """IG feed width is 1080 px; height follows the crop aspect."""
+    return (1080, int(round(1080 * ratio[1] / ratio[0])))
+
+
+@app.post("/api/photo/process-preview")
+def api_photo_process_preview(payload: PhotoProcessPayload):
+    """Fast preview processing (<40ms) with proxy generation and safe path checking."""
+    img_path = validate_upload_path(payload.image_path)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Input image not found")
+
+    try:
+        raw_img = safe_cv2_read(img_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+
+    # Generate proxy — denoise on the proxy approximates the final look and
+    # stays interactive; the real fastNlMeans runs in process-final.
+    proxy = photo_engine.generate_proxy(raw_img, max_dim=800)
+    ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
+    sharpened = _apply_photo_pipeline(proxy, payload, ratio)
+
+    preview_name = f"preview_{int(datetime.now(timezone.utc).timestamp())}.jpg"
+    preview_path = Path("assets/uploads") / preview_name
+    safe_cv2_write(preview_path, sharpened, quality=90)
+
+    return {
+        "preview_url": f"/assets/uploads/{preview_name}",
+        "preview_path": str(preview_path).replace("\\", "/"),
+    }
+
+
+def _run_photo_process_final(payload: PhotoProcessPayload) -> Dict[str, Any]:
+    img_path = validate_upload_path(payload.image_path)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Input image not found")
+
+    try:
+        raw_img = safe_cv2_read(img_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+
+    ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
+    sharpened = _apply_photo_pipeline(raw_img, payload, ratio)
+
+    target_w, target_h = _feed_target_dims(ratio)
+    if sharpened.shape[1] > target_w:
+        sharpened = cv2.resize(sharpened, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+    out_name = f"processed_{int(datetime.now(timezone.utc).timestamp())}.jpg"
+    out_path = Path("assets/uploads") / out_name
+    safe_cv2_write(out_path, sharpened, quality=95)
+
+    return {
+        "file_path": str(out_path).replace("\\", "/"),
+        "file_url": f"/assets/uploads/{out_name}",
+        "width": int(sharpened.shape[1]),
+        "height": int(sharpened.shape[0]),
+    }
+
+
+@app.post("/api/photo/process-final")
+async def api_photo_process_final(payload: PhotoProcessPayload):
+    """
+    Full-resolution processed photo (crop -> denoise -> WB+CLAHE -> sharpen)
+    written to assets/uploads — this is what 'use photo directly as post
+    media' publishes, unlike process-preview which only renders a small
+    proxy. Output is downscaled to the 1080px feed width (never upscaled).
+    """
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(_run_photo_process_final, payload)
+
+
+class AutoPlanPayload(BaseModel):
+    image_path: str
+    aspect_ratio: str = "4:5"
+    crop_aspect: Optional[str] = None
+
+
+@app.post("/api/photo/auto-plan")
+def api_photo_auto_plan(payload: AutoPlanPayload):
+    """
+    Deterministic enhancement plan for an uploaded image (noise, WB, CLAHE,
+    sharpen, smart-crop box) — the Vision Director's offline baseline.
+
+    Writes a sidecar '<name>.plan.json' next to the upload so the plan
+    survives leaving the form; attaching the photo to a post snapshots it
+    into posts.insights.photo_plan.
+    """
+    img_path = validate_upload_path(payload.image_path)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Input image not found")
+
+    try:
+        img = safe_cv2_read(img_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+
+    ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
+    plan = photo_engine.auto_plan(img, ratio)
+    plan["source"] = "auto"
+    try:
+        sidecar = img_path.parent / f"{img_path.stem}.plan.json"
+        sidecar.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"Could not write photo plan sidecar for {img_path.name}: {e}")
+
+    return {"plan": plan}
+
+
+# ============================================================
+# 4K Rendering Endpoints
+# ============================================================
+
+class RenderSpotlightPayload(BaseModel):
+    game_id: Optional[str] = None
+    custom_title: Optional[str] = None  # free-text title for games not on the shelf
+    hero_image_path: Optional[str] = None
+    aspect_ratio: str = "4:5"
+    high_res: bool = False
+    hook_text: Optional[str] = None
+    # Manual hero framing from the cropper (None = center-crop)
+    crop_zoom: Optional[float] = None
+    crop_cx: Optional[float] = None
+    crop_cy: Optional[float] = None
+
+
+def _run_render_spotlight(payload: RenderSpotlightPayload) -> Dict[str, Any]:
+    game = get_board_game(payload.game_id) if payload.game_id else None
+    if not game:
+        # Games still in transit / outside the collection render with a
+        # free-text title and no BGG badge.
+        custom = (payload.custom_title or "").strip()
+        if not custom:
+            raise HTTPException(status_code=400, detail="Podaj game_id albo custom_title.")
+        game = BoardGame(id="custom", name=custom)
+
+    hero_path = None
+    if payload.hero_image_path:
+        hero_path = str(validate_safe_path(payload.hero_image_path))
+
+    ratio = _parse_aspect(payload.aspect_ratio)
+    rendered_pil = composer.render_spotlight(
+        game=game,
+        hero_image_path=hero_path,
+        aspect_ratio=ratio,
+        high_res=payload.high_res,
+        hook_text=payload.hook_text,
+        crop_zoom=payload.crop_zoom,
+        crop_cx=payload.crop_cx,
+        crop_cy=payload.crop_cy,
+    )
+
+    out_name = f"spotlight_{game.id}_{int(datetime.now(timezone.utc).timestamp())}.png"
+    out_path = Path("assets/uploads") / out_name
+    rendered_pil.save(out_path, format="PNG")
+
+    return {
+        "render_url": f"/assets/uploads/{out_name}",
+        "render_path": str(out_path).replace("\\", "/"),
+    }
+
+
+@app.post("/api/render/spotlight")
+async def api_render_spotlight(payload: RenderSpotlightPayload):
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(_run_render_spotlight, payload)
+
+
+# ============================================================
+# Anti-Slop Copywriting Endpoints
+# ============================================================
+
+class ValidateNotesPayload(BaseModel):
+    notes: str
+
+
+@app.post("/api/copy/validate")
+def api_copy_validate(payload: ValidateNotesPayload):
+    valid, message = copy_engine.validate_notes(payload.notes)
+    return {"is_valid": valid, "message": message}
+
+
+class GenerateHooksPayload(BaseModel):
+    notes: str
+    game_id: Optional[str] = None
+    game_ref: Optional[Dict[str, Any]] = None
+    content_angle: Optional[ContentAngle] = None
+    versus_game_ref: Optional[Dict[str, Any]] = None
+
+
+@app.post("/api/copy/hooks")
+async def api_copy_hooks(payload: GenerateHooksPayload):
+    game = get_board_game(payload.game_id) if payload.game_id else None
+    game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
+    versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
+    game_memory = _memory_for_game(game_ctx)
+    try:
+        result = await llm_copywriter.generate_hooks(
+            HookGenerationRequest(
+                raw_notes=payload.notes,
+                game=game_ctx,
+                content_angle=payload.content_angle,
+                versus_game=versus_ctx,
+                game_memory=game_memory,
+            )
+        )
+        return {
+            "hooks": result.hooks,
+            "engine": llm_copywriter.provider_name,
+            "slop_score": result.slop_score,
+            "flagged_phrases": result.flagged_phrases,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class ComposePostPayload(BaseModel):
+    notes: str
+    hook_variant: HookVariant
+    game_id: Optional[str] = None
+    game_ref: Optional[Dict[str, Any]] = None
+    hook_text: Optional[str] = None
+    tone: ToneStyle = "authentic_player"
+    with_threads: bool = True
+    content_angle: Optional[ContentAngle] = None
+    versus_game_ref: Optional[Dict[str, Any]] = None
+
+
+@app.post("/api/copy/compose")
+async def api_copy_compose(payload: ComposePostPayload):
+    game = get_board_game(payload.game_id) if payload.game_id else None
+    game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
+    versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
+    game_memory = _memory_for_game(game_ctx)
+    pub_tag = None
+    pub_name = None
+    pub_names = (game.publishers if game else None) or (payload.game_ref or {}).get("publishers") or []
+    for p in pub_names:
+        tag = resolve_publisher_tag(p, DEFAULT_DB_PATH)
+        if tag:
+            pub_tag = tag
+            pub_name = p
+            break
+
+    try:
+        hook_text = (payload.hook_text or "").strip()
+        if not hook_text:
+            hooks_res = await llm_copywriter.generate_hooks(
+                HookGenerationRequest(raw_notes=payload.notes, game=game_ctx, game_memory=game_memory)
+            )
+            hook_text = hooks_res.hooks.get(payload.hook_variant) or next(
+                iter(hooks_res.hooks.values()), ""
+            )
+
+        result = await llm_copywriter.compose_caption(
+            notes=payload.notes,
+            chosen_hook=hook_text,
+            game=game_ctx,
+            publisher_ig_handle=pub_tag,
+            tone=payload.tone,
+            publisher_name=pub_name,
+            content_angle=payload.content_angle,
+            versus_game=versus_ctx,
+            game_memory=game_memory,
+        )
+        # Threads variant rides along in the same LLM call (or deterministic
+        # trim of the composed caption) — no second provider round-trip.
+        threads_caption = result.threads_text if payload.with_threads else None
+
+        return {
+            "hook_type": payload.hook_variant,
+            "hook": result.hook,
+            "caption": result.full_caption,
+            "threads_caption": threads_caption,
+            "hashtags": " ".join(result.hashtags),
+            "hashtag_count": str(len(result.hashtags)),
+            "engine": llm_copywriter.provider_name,
+            "publisher_tag": result.publisher_tag,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class SanitizePayload(BaseModel):
+    text: str
+
+
+@app.post("/api/copy/sanitize")
+def api_copy_sanitize(payload: SanitizePayload):
+    """Re-parses caption text: strips LLM artifacts (em/en dashes, --, smart quotes, markdown)."""
+    cleaned, applied = sanitize_llm_artifacts(payload.text)
+    return {"cleaned": cleaned, "applied_rules": applied, "changed": cleaned != (payload.text or "")}
+
+
+@app.get("/api/copy/engine-status")
+async def api_copy_engine_status():
+    """Reports the active copy engine provider (probes agent health if needed)."""
+    # Forced provider always wins — user explicitly pinned it.
+    # Fall back to _last_provider (last actual generation), then auto-resolve.
+    if llm_copywriter._forced_provider:
+        engine = await llm_copywriter._resolve_provider() or "template-fallback"
+    elif llm_copywriter._last_provider:
+        engine = llm_copywriter._last_provider
+    else:
+        engine = await llm_copywriter._resolve_provider() or "template-fallback"
+    return {
+        "engine": engine,
+        "forced_provider": llm_copywriter._forced_provider,
+        "cloud_provider_configured": llm_copywriter._detect_cloud_provider() is not None,
+    }
+
+
+class SetProviderPayload(BaseModel):
+    provider: Optional[str] = None  # None / "" → clear override (auto-detect)
+
+
+VALID_PROVIDERS = {"openrouter", "openai", "anthropic", "ollama", "devin", "agy", "botex", "custom_mcp"}
+
+
+@app.put("/api/copy/provider")
+async def api_copy_set_provider(payload: SetProviderPayload):
+    """Pins the copywriter to a specific LLM provider for the current server session.
+    Pass provider=null / "" to revert to automatic chain resolution."""
+    p = (payload.provider or "").strip().lower() or None
+    if p and p not in VALID_PROVIDERS:
+        raise HTTPException(status_code=422, detail=f"Unknown provider '{p}'. Valid: {sorted(VALID_PROVIDERS)}")
+    llm_copywriter._forced_provider = p
+    # When pinning: return the chosen provider directly — no re-validation that
+    # could silently fall back to a different one. At generation time _resolve_provider
+    # will validate liveness and fall through if truly unavailable.
+    # When clearing (auto): resolve to show which provider would be selected now.
+    if p:
+        engine = p
+    else:
+        engine = await llm_copywriter._resolve_provider() or "template-fallback"
+    return {"forced_provider": p, "engine": engine}
+
+
+class MockupPreviewPayload(BaseModel):
+    caption: str
+    game_id: Optional[str] = None
+    image_path: Optional[str] = None
+
+
+@app.post("/api/copy/render-mockup")
+def api_render_copy_mockup(payload: MockupPreviewPayload):
+    game = get_board_game(payload.game_id) if payload.game_id else None
+    feed_pil = None
+    if payload.image_path and Path(payload.image_path).exists():
+        try:
+            feed_pil = Image.open(payload.image_path)
+        except Exception:
+            pass
+    elif game and game.image_local_path and Path(game.image_local_path).exists():
+        try:
+            feed_pil = Image.open(game.image_local_path)
+        except Exception:
+            pass
+
+    mockup_img = composer.render_instagram_mockup(
+        feed_image=feed_pil,
+        caption=payload.caption,
+        username="botan_gra_sam",
+        game_title=game.name if game else None,
+    )
+
+    out_dir = Path("assets/uploads")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_filename = f"ig_mockup_{uuid4().hex[:8]}.png"
+    out_path = out_dir / out_filename
+    mockup_img.save(out_path, format="PNG")
+
+    return {
+        "mockup_url": f"/assets/uploads/{out_filename}",
+        "mockup_path": str(out_path).replace("\\", "/"),
+    }
+
+
+# ============================================================
+# Export Endpoints
+# ============================================================
+
+class ExportPostPayload(BaseModel):
+    post_id: str
+    feed_image_path: Optional[str] = None
+    story_image_path: Optional[str] = None
+
+
+@app.post("/api/export/post")
+def api_export_post(payload: ExportPostPayload):
+    post = get_post(payload.post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    card = get_card(post.kanban_card_id)
+    game = get_board_game(card.board_game_id) if (card and card.board_game_id) else None
+
+    # Load images if provided
+    feed_pil = None
+    if payload.feed_image_path and Path(payload.feed_image_path).exists():
+        try:
+            feed_pil = Image.open(payload.feed_image_path)
+        except Exception:
+            pass
+    elif post.thumbnail_url:
+        local_p = Path(post.thumbnail_url.lstrip("/"))
+        if local_p.exists():
+            try:
+                feed_pil = Image.open(local_p)
+            except Exception:
+                pass
+    if not feed_pil and post.media_paths:
+        for mp in post.media_paths:
+            p = Path(mp.lstrip("/")) if mp.startswith("/") else Path(mp)
+            if p.exists():
+                try:
+                    feed_pil = Image.open(p)
+                    break
+                except Exception:
+                    pass
+
+    story_pil = None
+    if payload.story_image_path and Path(payload.story_image_path).exists():
+        try:
+            story_pil = Image.open(payload.story_image_path)
+        except Exception:
+            pass
+
+    export_res = export_pipeline.export_post_package(
+        post=post,
+        game=game,
+        feed_image=feed_pil,
+        story_image=story_pil,
+    )
+
+    # Mark card as scheduled if desired
+    if card:
+        move_card(card.id, "scheduled", 0)
+
+    return export_res
+
+
+@app.get("/api/export/list")
+def api_export_list():
+    exports_dir = export_pipeline.exports_base_dir
+    if not exports_dir.exists():
+        return {"packages": []}
+
+    packages = []
+    for d in sorted(exports_dir.iterdir(), reverse=True):
+        if d.is_dir():
+            caption_file = d / "caption.txt"
+            meta_file = d / "metadata.json"
+            feed_file = d / "render_4k_feed_4x5.png"
+            story_file = d / "render_story_9x16.png"
+            mockup_file = d / "instagram_mockup_preview.png"
+
+            meta = {}
+            if meta_file.exists():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+
+            caption = caption_file.read_text(encoding="utf-8") if caption_file.exists() else ""
+
+            packages.append({
+                "folder_name": d.name,
+                "folder_path": str(d).replace("\\", "/"),
+                "caption": caption,
+                "metadata": meta,
+                "feed_url": f"/exports/{d.name}/render_4k_feed_4x5.png" if feed_file.exists() else None,
+                "story_url": f"/exports/{d.name}/render_story_9x16.png" if story_file.exists() else None,
+                "mockup_url": f"/exports/{d.name}/instagram_mockup_preview.png" if mockup_file.exists() else None,
+            })
+
+    return {"packages": packages}
+
+
+# ============================================================
+# Static Files & Frontend Routing
+# ============================================================
+
+app.mount("/assets", StaticFiles(directory="assets"), name="assets")
+app.mount("/exports", StaticFiles(directory=EXPORTS_DIR), name="exports")
+app.mount("/static", StaticFiles(directory="frontend"), name="static")
+
+
+@app.get("/")
+def serve_index():
+    index_path = Path("frontend/index.html")
+    if index_path.exists():
+        return FileResponse(
+            index_path,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+    return {"message": "Frontend index.html under construction"}
