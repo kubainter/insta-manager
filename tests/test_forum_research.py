@@ -239,6 +239,7 @@ async def test_llm_copywriter_custom_mcp_provider_mocked(monkeypatch, tmp_path):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("AGY_ENABLED", raising=False)
     monkeypatch.setenv("CUSTOM_MCP_ENABLED", "1")
+    monkeypatch.setenv("CUSTOM_MCP_SCRIPT", __file__)
     monkeypatch.setenv("CUSTOM_MCP_OUT_DIR", str(tmp_path))
 
     async def no_ollama(self):
