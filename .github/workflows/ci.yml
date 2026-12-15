@@ -35,7 +35,9 @@ jobs:
         run: python -m py_compile main.py core/*.py services/*.py
 
       - name: Run pytest
-        run: pytest tests -q
+        run: |
+          mkdir -p data assets/uploads assets/covers exports
+          pytest tests -q --tb=short
 
   frontend:
     name: Frontend build & syntax (Vue ESM + Tailwind CSS)
