@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.deploy.example
+*.db
+*.db-wal
+*.db-shm
+*.key
+
+# Runtime data & user media
+data/
+exports/
+assets/uploads/
+assets/covers/
