@@ -1,0 +1,63 @@
+# Caddy v2 reverse proxy for Insta Manager (GCP e2-micro)
+# Replace insta.example.com with your DNS A-record pointing to the VPS IP.
+#
+# NOTE: No HTTP Basic Auth popup and no Cloudflare Email OTP on the UI path,
+# so both the operator and external browser-agent Secure Vaults can reach the
+# standard HTML login form directly.
+
+insta.example.com {
+    encode gzip zstd
+
+    # Allow large video/4K photo uploads (Reels + raw phone photos)
+    request_body {
+        max_size 260MB
+    }
+
+    # Global security headers
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Frame-Options "DENY"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        -Server
+    }
+
+    # One-shot Meta media pull endpoint: allow GET and HEAD only
+    @media_once_bad {
+        path /media/once/*
+        not method GET HEAD
+    }
+    respond @media_once_bad 405
+
+    # Reverse proxy everything to loopback-only Uvicorn
+    reverse_proxy 127.0.0.1:8010 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+
+    log {
+        output file /var/log/caddy/insta-manager.log {
+            roll_size 10mb
+            roll_keep 5
+        }
+        format json
+    }
+}
+
+# ------------------------------------------------------------------
+# Optional fail2ban filter snippet (/etc/fail2ban/filter.d/insta-manager.conf)
+# ------------------------------------------------------------------
+# [Definition]
+# failregex = ^.*"remote_ip":"<HOST>".*"uri":"/api/auth/login".*"status":(401|429).*$
+# ignoreregex =
+#
+# Jail (/etc/fail2ban/jail.d/insta-manager.local):
+# [insta-manager]
+# enabled  = true
+# port     = http,https
+# filter   = insta-manager
+# logpath  = /var/log/caddy/insta-manager.log
+# maxretry = 10
+# findtime = 900
+# bantime  = 3600

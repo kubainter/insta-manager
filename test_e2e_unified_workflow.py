@@ -1,0 +1,225 @@
+import asyncio
+import os
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import httpx
+from playwright.async_api import async_playwright
+
+
+def free_port() -> int:
+    """Allocate a free localhost port using a temporary socket bind."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+# Headers required by the API trust boundary for mutating calls
+LOCAL_CLIENT_HEADER = "X-Insta-Manager-Client"
+LOCAL_CLIENT_VALUE = "local-ui"
+
+MUTATING_HEADERS = {LOCAL_CLIENT_HEADER: LOCAL_CLIENT_VALUE}
+
+
+async def run_e2e() -> None:
+    # Isolated throwaway DB — E2E must never write into production publisher.db
+    test_db = Path(tempfile.mkdtemp(prefix="insta_e2e_")) / "e2e_publisher.db"
+    test_exports = tempfile.mkdtemp(prefix="insta_e2e_exports_")
+
+    # Force deterministic/offline behavior for copy generation
+    env = {
+        **os.environ,
+        "PUBLISHER_DB": str(test_db),
+        "PUBLISHER_EXPORT_DIR": test_exports,
+        "LLM_PROVIDER_CHAIN": "devin",
+        "RADAR_AUTOPOPULATE_ENABLED": "0",
+        "AGY_ENABLED": "0",
+        "BOTEX_ENABLED": "0",
+        "DEVIN_LOCAL_ENABLED": "0",
+        "PUBLISHER_DISABLE_DOTENV": "1",
+    }
+
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    server = subprocess.Popen([
+        r".\.venv\Scripts\python.exe",
+        "-m", "uvicorn",
+        "main:app",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+    ], env=env)
+
+    # Wait for server readiness via HTTP polling
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            if httpx.get(f"{base_url}/api/kanban", timeout=1).status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("E2E server did not become ready")
+
+    card_id = None
+    browser = None
+    try:
+        # Create a card with draft notes and game.
+        # board_game_id FKs into board_games — the shelf CSV sync runs during
+        # server startup, so retry until the seed data is in place.
+        res = None
+        for _ in range(30):
+            res = httpx.post(
+                f"{base_url}/api/kanban",
+                json={
+                    "title": "E2E Nemesis Solo Play",
+                    "status": "ideas",
+                    "draft_notes": "Królowa intruzów pokonana w ostatniej turze dzięki granatowi!",
+                    "board_game_id": "167791",  # Terraforming Mars or similar in DB
+                },
+                headers=MUTATING_HEADERS,
+            )
+            if res.status_code == 200:
+                break
+            time.sleep(1)
+        assert res is not None and res.status_code == 200
+        card_data = res.json()
+        card_id = card_data["id"]
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            # 1. Open Dashboard
+            await page.goto(f"{base_url}/")
+            await page.wait_for_selector(f"[data-card-id='{card_id}']", timeout=5000)
+            card_el = page.locator(f"[data-card-id='{card_id}']")
+
+            # Check closed card summary + explicit details expansion (Plan 005)
+            card_text = await card_el.inner_text()
+            assert "Rozwijaj post w Studio" in card_text
+            details_toggle = card_el.get_by_role("button", name="Pokaż szczegóły karty")
+            await details_toggle.click()
+            await page.wait_for_timeout(150)
+            expanded_text = await card_el.inner_text()
+            assert "Królowa intruzów pokonana" in expanded_text
+            print("[OK] Card renders summary, expands details with notes preview, and has 'Rozwijaj post w Studio'")
+
+            # 2. Click 'Rozwijaj post w Studio'
+            studio_btn = card_el.locator("button:has-text('Rozwijaj post w Studio')")
+            await studio_btn.click()
+            await page.wait_for_timeout(500)
+
+            # Check Global Active Banner appeared
+            banner = page.locator("text=Aktywny Projekt")
+            assert await banner.is_visible()
+            assert await page.locator("text=E2E Nemesis Solo Play").first.is_visible()
+            print("[OK] Global Active Project Banner appeared with card title")
+
+            # Check we transitioned to Studio 4K tab
+            assert await page.locator("text=Tabletop Studio 4K").is_visible()
+            print("[OK] Transitioned automatically to Studio 4K")
+
+            # 3. Check quick jump to Copywriter from the banner (role-based selector)
+            copy_btn = page.get_by_role("button", name="Copywriter").first
+            await copy_btn.click()
+            await page.wait_for_timeout(500)
+
+            # Check we transitioned to Copywriter
+            assert await page.locator("text=Anti-Slop Copywriting Studio").is_visible()
+            # Check creatorNotes textarea is pre-filled with the draft notes
+            notes_val = await page.locator("textarea[placeholder*='W 5. rund']").input_value()
+            assert "Królowa intruzów pokonana" in notes_val
+            print(f"[OK] Copywriter textarea pre-filled with notes: '{notes_val}'")
+
+            # 4. Check that clicking Generate Hooks works and auto-saves
+            gen_btn = page.locator("button:has-text('Generuj 4 autentyczne warianty otwarcia')")
+            await gen_btn.click()
+            await page.wait_for_timeout(1500)
+
+            # Check hooks were generated
+            hooks_visible = await page.locator("text=Wybierz Styl Otwarcia").is_visible()
+            assert hooks_visible
+            print("[OK] Hooks generated successfully")
+
+            # Select a hook (Sytuacyjny is one of the hook labels)
+            first_hook = page.locator(".grid button:has-text('Sytuacyjny')").first
+            await first_hook.click()
+            await page.wait_for_timeout(500)
+
+            # Check caption preview in phone chassis has content
+            phone_caption = await page.locator(".whitespace-pre-line").first.inner_text()
+            assert len(phone_caption) > 20
+            print("[OK] Caption composed and displayed in Instagram preview phone chassis")
+
+            # Check that backend post record was automatically updated!
+            post_res = httpx.get(f"{base_url}/api/posts/by-card/{card_id}")
+            assert post_res.status_code == 200
+            post_data = post_res.json()
+            assert post_data["generated_caption"] is not None
+            assert len(post_data["generated_caption"]) > 0
+            print("[OK] Card post record in database was auto-saved with generated caption!")
+
+            # 5. Approve the card from the top banner
+            approve_btn = page.locator("button:has-text('Zatwierdź')").first
+            await approve_btn.click()
+            await page.wait_for_timeout(500)
+
+            # Check Kanban board reflects approved status - use role-based tab selector
+            pipeline_tab = page.get_by_role("tab", name="Pipeline")
+            await pipeline_tab.click()
+            await page.wait_for_timeout(500)
+            approved_col = page.locator("#kanban-col-approved")
+            assert await approved_col.locator(f"[data-card-id='{card_id}']").is_visible()
+            print("[OK] Card moved to 'approved' column in Kanban!")
+
+            # 6. Expand card details and click 'Eksportuj pakiet'
+            approved_card = approved_col.locator(f"[data-card-id='{card_id}']")
+            approved_toggle = approved_card.get_by_role("button", name="Pokaż szczegóły karty")
+            if await approved_toggle.count() > 0:
+                await approved_toggle.click()
+                await page.wait_for_timeout(150)
+            export_btn = approved_card.locator("button:has-text('Eksportuj pakiet')")
+            await export_btn.click()
+            await page.wait_for_timeout(1000)
+
+            # Check we transitioned to Export tab
+            assert await page.locator("text=Pakiety Publikacyjne").is_visible()
+            print("[OK] Transitioned to Export tab, export package generated!")
+
+            await browser.close()
+            browser = None
+            print("\nALL E2E WORKFLOW TESTS PASSED PERFECTLY!")
+
+    finally:
+        # Cleanup: delete the created card if creation succeeded
+        if card_id is not None:
+            try:
+                httpx.delete(f"{base_url}/api/kanban/{card_id}", headers=MUTATING_HEADERS)
+            except Exception:
+                pass  # Best effort
+
+        # Close browser if still open
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+        # Terminate the server process tree on Windows
+        try:
+            subprocess.run(
+                f"taskkill /F /T /PID {server.pid}",
+                shell=True,
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception:
+            pass  # Best effort - process may already be gone
+
+
+if __name__ == "__main__":
+    asyncio.run(run_e2e())

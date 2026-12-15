@@ -1,0 +1,36 @@
+[Unit]
+Description=Insta Manager FastAPI Backend (@botan_gra_sam)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=insta
+Group=insta
+WorkingDirectory=/opt/insta-manager
+EnvironmentFile=/etc/insta-manager/insta.env
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/opt/insta-manager/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8010 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Systemd sandboxing & hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/insta-manager /opt/insta-manager/assets /opt/insta-manager/exports /opt/insta-manager/data
+
+# Resource limits for GCP e2-micro (1 GB RAM + 2 GB swap)
+MemoryHigh=700M
+MemoryMax=950M
+
+[Install]
+WantedBy=multi-user.target
