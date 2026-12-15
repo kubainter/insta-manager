@@ -269,7 +269,7 @@
                 : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
             ]"
           >
-            {{ authState.role === 'agent' ? 'TRYB ASYSTENTA' : 'ADMIN' }}
+            {{ authState.role === 'agent' ? 'TRYB ASYSTENTA — edycja szkiców do etapu Studio' : 'ADMIN' }}
           </span>
           <button
             v-if="authState.role === 'admin' && authState.agent_configured"
@@ -1038,7 +1038,7 @@
 
             <!-- Upload Dropzone -->
             <div>
-              <label class="block text-[13px] font-semibold text-neutral-300 mb-2">1. Zdjęcie ze stołu</label>
+              <label for="studio-photo-upload" class="block text-[13px] font-semibold text-neutral-300 mb-2">1. Wgraj zdjęcie lub wideo</label>
               <div 
                 @dragover.prevent="isDraggingPhoto = true"
                 @dragleave.prevent="isDraggingPhoto = false"
@@ -1051,17 +1051,22 @@
                          isDraggingPhoto ? 'border-ig-bright bg-ig-faint' : 'border-neutral-700 hover:border-ig-bright bg-elevated/40']"
                 @click="$refs.photoFileInput.click()"
               >
-                <input ref="photoFileInput" type="file" accept="image/*,video/mp4,video/quicktime,.m4v" @change="uploadPhoto" class="hidden">
+                <input id="studio-photo-upload" ref="photoFileInput" type="file" accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.m4v" @change="uploadPhoto" class="sr-only">
                 <div class="w-10 h-10 mx-auto mb-2 rounded-full bg-subtle flex items-center justify-center text-neutral-300 group-hover:text-ig-bright transition">
                   <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                 </div>
-                <div class="text-xs font-semibold text-neutral-200">{{ isDraggingPhoto ? 'Upuść zdjęcie tutaj' : 'Przeciągnij lub kliknij, aby wgrać' }}</div>
-                <div class="text-xs text-neutral-400 mt-1">PNG, JPG z aparatu lub telefonu · MP4/MOV → Reel</div>
+                <div class="text-xs font-semibold text-neutral-200">{{ isDraggingPhoto ? 'Upuść zdjęcie tutaj' : 'Wgraj zdjęcie lub wideo (kliknij lub upuść)' }}</div>
+                <div class="text-xs text-neutral-400 mt-1">JPEG/PNG/WebP do 8 MB · MP4/MOV do 250 MB</div>
               </div>
-              <div v-if="uploadedImagePath" class="mt-2 text-xs text-emerald-400 flex items-center gap-1.5">
-                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+              <div v-if="uploadStatusText" role="status" class="mt-2 text-xs text-emerald-400 flex items-center gap-1.5">
+                <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                <span class="truncate">{{ uploadStatusText }}</span>
+              </div>
+              <div v-else-if="uploadedImagePath" role="status" class="mt-2 text-xs text-emerald-400 flex items-center gap-1.5">
+                <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
                 <span class="truncate">{{ uploadedImageName }}</span>
               </div>
+              <div v-if="uploadErrorText" role="alert" class="mt-2 text-xs text-red-400">{{ uploadErrorText }}</div>
             </div>
 
             <!-- Game Selection -->
@@ -1121,7 +1126,7 @@
               <label class="block text-[13px] font-semibold text-neutral-300 mb-2">
                 {{ studioMode === 'feed' ? '7. Format posta' : '5. Rozmiar kompozycji' }}
               </label>
-              <div class="grid grid-cols-3 gap-1 bg-canvas p-1 rounded-full border border-subtle">
+              <div class="grid grid-cols-4 gap-1 bg-canvas p-1 rounded-full border border-subtle">
                 <button 
                   @click="photoSettings.aspectRatio = '4:5'"
                   :class="['py-2 text-xs font-semibold rounded-full transition', photoSettings.aspectRatio === '4:5' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
@@ -1133,6 +1138,12 @@
                   :class="['py-2 text-xs font-semibold rounded-full transition', photoSettings.aspectRatio === '1:1' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
                 >
                   1:1
+                </button>
+                <button 
+                  @click="photoSettings.aspectRatio = '1.91:1'"
+                  :class="['py-2 text-xs font-semibold rounded-full transition', photoSettings.aspectRatio === '1.91:1' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
+                >
+                  1.91:1
                 </button>
                 <button 
                   @click="photoSettings.aspectRatio = '9:16'"
@@ -1226,8 +1237,40 @@
                     <div class="absolute inset-0 rounded-lg ring-1 ring-inset ring-ig/60"></div>
                   </div>
                 </div>
-                <div class="mt-1.5 font-mono text-xs text-neutral-400">
-                  zoom {{ cropZoom.toFixed(2) }}x {{ cropTouched ? '· kadr ręczny' : '· smart-crop auto' }}
+                <div class="mt-1.5 font-mono text-xs text-neutral-400" role="status">
+                  {{ cropReadoutText }} {{ cropTouched ? '· kadr ręczny' : '· smart-crop auto' }}
+                </div>
+                <!-- Plan 021: Deterministic cropper controls for keyboard/agent precision -->
+                <div class="mt-3 w-full max-w-[440px] space-y-2 bg-surface/80 border border-subtle rounded-xl p-3">
+                  <div class="flex flex-wrap gap-1.5">
+                    <button type="button" @click="setAutoCropPreset('4:5')" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Auto-kadr 4:5</button>
+                    <button type="button" @click="setAutoCropPreset('1:1')" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Auto-kadr 1:1</button>
+                    <button type="button" @click="setAutoCropPreset('1.91:1')" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Auto-kadr 1.91:1</button>
+                    <button type="button" @click="centerCrop" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Wyśrodkuj</button>
+                    <button type="button" @click="resetCrop" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Resetuj kadr</button>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button type="button" @click="nudgeCrop(0, -0.02)" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Przesuń kadr ↑</button>
+                    <button type="button" @click="nudgeCrop(0, 0.02)" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Przesuń kadr ↓</button>
+                    <button type="button" @click="nudgeCrop(-0.02, 0)" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Przesuń kadr ←</button>
+                    <button type="button" @click="nudgeCrop(0.02, 0)" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Przesuń kadr →</button>
+                    <button type="button" @click="stepCropZoom(0.05)" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Zoom +</button>
+                    <button type="button" @click="stepCropZoom(-0.05)" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Zoom −</button>
+                  </div>
+                  <div class="grid grid-cols-3 gap-2 pt-1">
+                    <label class="text-[11px] text-neutral-400 flex flex-col gap-0.5">
+                      Pozycja X
+                      <input type="number" min="0" max="1" step="0.02" v-model.number="cropCx" @change="onNumericCropInput" class="bg-elevated border border-subtle rounded px-2 py-1 text-xs text-neutral-200">
+                    </label>
+                    <label class="text-[11px] text-neutral-400 flex flex-col gap-0.5">
+                      Pozycja Y
+                      <input type="number" min="0" max="1" step="0.02" v-model.number="cropCy" @change="onNumericCropInput" class="bg-elevated border border-subtle rounded px-2 py-1 text-xs text-neutral-200">
+                    </label>
+                    <label class="text-[11px] text-neutral-400 flex flex-col gap-0.5">
+                      Zoom
+                      <input type="number" min="1" max="4" step="0.05" v-model.number="cropZoom" @change="onNumericCropInput" class="bg-elevated border border-subtle rounded px-2 py-1 text-xs text-neutral-200">
+                    </label>
+                  </div>
                 </div>
               </div>
 
@@ -1251,6 +1294,160 @@
             </div>
           </div>
         </fieldset>
+
+        <!-- Plan 021: Collaboration Handoff, 1:1 IG/Threads Preview, Preflight/Dry-run & Audit Log -->
+        <div v-if="activeKanbanCard && activeKanbanCard.post" class="grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
+          <!-- Left: Handoff + Preflight/Dry-run + Audit Log -->
+          <div class="lg:col-span-7 space-y-5">
+            <!-- Structured Handoff Panel -->
+            <div class="bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-white">Handoff / Notatka dla operatora</h3>
+                <span v-if="activeKanbanCard.post.operator_note_author" class="text-[11px] font-mono text-neutral-400">
+                  Ostatni wpis: {{ String(activeKanbanCard.post.operator_note_author).toUpperCase() }} · {{ (activeKanbanCard.post.operator_note_at || '').slice(0, 16).replace('T', ' ') }}
+                </span>
+              </div>
+              <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
+              <textarea
+                id="studio-operator-note"
+                v-model="handoffNoteInput"
+                rows="3"
+                maxlength="1000"
+                placeholder="Co sprawdzono, dlaczego szkic jest gotowy lub jakiej decyzji operatora brakuje..."
+                class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none"
+              ></textarea>
+              <div class="flex flex-wrap gap-2">
+                <button type="button" @click="saveHandoff('ready_for_review')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25">
+                  Gotowe do przeglądu
+                </button>
+                <button type="button" @click="saveHandoff('blocked_needs_decision')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25">
+                  Zablokowane — potrzebuję decyzji
+                </button>
+                <button type="button" @click="saveHandoff('propose_discard')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25">
+                  Do odrzucenia
+                </button>
+              </div>
+              <div v-if="activeKanbanCard.post.handoff_state" role="status" class="text-xs text-neutral-300">
+                Status handoff: <strong class="text-white">{{ activeKanbanCard.post.handoff_state }}</strong>
+              </div>
+              <div v-if="handoffStatusText" role="status" class="text-xs text-emerald-400">{{ handoffStatusText }}</div>
+            </div>
+
+            <!-- Preflight & Dry-run Panel -->
+            <div class="bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-white">Preflight mediów i Tryb testowy (Dry-run)</h3>
+                <div class="flex items-center gap-2">
+                  <button type="button" @click="loadPreflight()" :disabled="preflightLoading" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
+                    {{ preflightLoading ? 'Sprawdzam...' : 'Odśwież preflight' }}
+                  </button>
+                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white">
+                    {{ dryRunLoading ? 'Symulacja...' : 'Symuluj publikację (Dry-run)' }}
+                  </button>
+                </div>
+              </div>
+              <label class="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
+                <input type="checkbox" :checked="!!activeKanbanCard.post.is_test" @change="toggleIsTestCard($event.target.checked)" class="rounded border-subtle bg-elevated">
+                Karta testowa (nie publikuj na żywo)
+              </label>
+              <div v-if="preflightData" role="status" class="space-y-1.5 text-xs">
+                <div :class="preflightData.ok ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'">
+                  {{ preflightData.ok ? '✓ Preflight zaliczony — gotowe do zatwierdzenia' : '✕ Preflight zablokowany — popraw błędy poniżej' }}
+                </div>
+                <ul v-if="(preflightData.blocking_issues || []).length" class="list-disc pl-5 text-red-300 space-y-0.5">
+                  <li v-for="(issue, idx) in preflightData.blocking_issues" :key="'blk-' + idx">{{ issue }}</li>
+                </ul>
+                <ul v-if="(preflightData.warnings || []).length" class="list-disc pl-5 text-amber-300 space-y-0.5">
+                  <li v-for="(warn, idx) in preflightData.warnings" :key="'wrn-' + idx">{{ warn }}</li>
+                </ul>
+              </div>
+              <div v-if="dryRunResult" role="status" class="p-3 rounded-lg bg-elevated/60 border border-subtle text-xs space-y-1">
+                <div :class="dryRunResult.ok ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'">
+                  Dry-run: {{ dryRunResult.ok ? 'OK (bez wywołań Meta API)' : 'Wykryto problemy' }}
+                </div>
+                <div v-if="dryRunResult.ran_at" class="text-neutral-400 font-mono text-[11px]">
+                  {{ dryRunResult.ran_at }} · rola: {{ dryRunResult.actor || authState.role }}
+                </div>
+              </div>
+            </div>
+
+            <!-- Collapsible Audit Log -->
+            <div class="bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-white">Historia zmian</h3>
+                <button type="button" @click="toggleAuditLog" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
+                  {{ auditLogOpen ? 'Ukryj historię' : 'Pokaż historię' }}
+                </button>
+              </div>
+              <div v-if="auditStatusText" role="status" class="text-xs text-emerald-400">{{ auditStatusText }}</div>
+              <div v-if="auditLogOpen" class="space-y-2 max-h-72 overflow-y-auto">
+                <div v-if="auditLoading" class="text-xs text-neutral-400">Ładowanie historii...</div>
+                <div v-else-if="!auditEvents.length" class="text-xs text-neutral-400">Brak zapisanych zdarzeń dla tego posta.</div>
+                <div v-for="ev in auditEvents" :key="ev.id" class="p-2.5 rounded-lg bg-elevated/60 border border-subtle text-xs flex items-start justify-between gap-3">
+                  <div class="space-y-0.5 min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-canvas text-neutral-300">{{ String(ev.actor_role || '').toUpperCase() }}</span>
+                      <span class="font-semibold text-neutral-200">{{ ev.action }}</span>
+                      <span class="text-neutral-500 font-mono text-[10px]">{{ (ev.created_at || '').slice(0, 19).replace('T', ' ') }}</span>
+                    </div>
+                    <div v-if="(ev.changed_fields || []).length" class="text-neutral-400 truncate">
+                      Pola: {{ ev.changed_fields.join(', ') }}
+                    </div>
+                  </div>
+                  <button
+                    v-if="authState.role === 'admin'"
+                    type="button"
+                    @click="revertAuditEvent(ev.id)"
+                    class="shrink-0 px-2 py-1 text-[11px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25"
+                  >
+                    Cofnij do stanu sprzed zmiany
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Live 1:1 Instagram & Threads Preview -->
+          <div class="lg:col-span-5 bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-semibold text-white">Podgląd 1:1</h3>
+              <div class="flex gap-1 bg-canvas p-1 rounded-full border border-subtle">
+                <button type="button" @click="previewPlatform = 'instagram'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'instagram' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Instagram</button>
+                <button type="button" @click="previewPlatform = 'threads'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'threads' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Threads</button>
+              </div>
+            </div>
+            <div v-if="previewPlatform === 'instagram'" class="rounded-xl border border-subtle bg-canvas overflow-hidden">
+              <div class="px-3 py-2 flex items-center justify-between border-b border-subtle">
+                <span class="text-xs font-semibold text-white">@botan_gra_sam</span>
+                <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5</span>
+              </div>
+              <div :style="{ aspectRatio: cropAspectCss }" class="w-full bg-black/70 flex items-center justify-center overflow-hidden">
+                <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd 1:1 Instagram">
+                <span v-else class="text-xs text-neutral-500">Brak zdjęcia</span>
+              </div>
+              <div class="p-3 text-xs text-neutral-200 space-y-1.5">
+                <p class="whitespace-pre-line">
+                  <strong class="text-white mr-1">botan_gra_sam</strong>
+                  <template v-if="previewCaptionExpanded || activePreviewCaption.length <= 125">{{ activePreviewCaption || '(brak opisu)' }}</template>
+                  <template v-else>{{ activePreviewCaption.slice(0, 125) }}…</template>
+                </p>
+                <button v-if="activePreviewCaption.length > 125" type="button" @click="previewCaptionExpanded = !previewCaptionExpanded" class="text-[11px] text-neutral-400 hover:text-white">
+                  {{ previewCaptionExpanded ? 'zwiń' : '... więcej' }}
+                </button>
+                <div v-if="activeKanbanCard.post.first_comment" class="mt-2 p-2 rounded-lg bg-elevated/70 text-[11px] text-neutral-300">
+                  <strong class="text-neutral-200">1. komentarz:</strong> {{ activeKanbanCard.post.first_comment }}
+                </div>
+              </div>
+            </div>
+            <div v-else class="rounded-xl border border-subtle bg-canvas p-4 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold text-white">@botan_gra_sam · Threads</span>
+                <span class="text-[11px] font-mono" :class="activePreviewThreads.length > 500 ? 'text-red-400' : 'text-neutral-400'">{{ activePreviewThreads.length }}/500 znaków</span>
+              </div>
+              <p class="text-xs text-neutral-200 whitespace-pre-line">{{ activePreviewThreads || '(brak wariantu Threads)' }}</p>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- ============================================================ -->
@@ -1626,6 +1823,160 @@
             </div>
           </div>
         </fieldset>
+
+        <!-- Plan 021: Collaboration Handoff, 1:1 IG/Threads Preview, Preflight/Dry-run & Audit Log -->
+        <div v-if="activeKanbanCard && activeKanbanCard.post" class="grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
+          <!-- Left: Handoff + Preflight/Dry-run + Audit Log -->
+          <div class="lg:col-span-7 space-y-5">
+            <!-- Structured Handoff Panel -->
+            <div class="bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-white">Handoff / Notatka dla operatora</h3>
+                <span v-if="activeKanbanCard.post.operator_note_author" class="text-[11px] font-mono text-neutral-400">
+                  Ostatni wpis: {{ String(activeKanbanCard.post.operator_note_author).toUpperCase() }} · {{ (activeKanbanCard.post.operator_note_at || '').slice(0, 16).replace('T', ' ') }}
+                </span>
+              </div>
+              <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
+              <textarea
+                id="studio-operator-note"
+                v-model="handoffNoteInput"
+                rows="3"
+                maxlength="1000"
+                placeholder="Co sprawdzono, dlaczego szkic jest gotowy lub jakiej decyzji operatora brakuje..."
+                class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none"
+              ></textarea>
+              <div class="flex flex-wrap gap-2">
+                <button type="button" @click="saveHandoff('ready_for_review')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25">
+                  Gotowe do przeglądu
+                </button>
+                <button type="button" @click="saveHandoff('blocked_needs_decision')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25">
+                  Zablokowane — potrzebuję decyzji
+                </button>
+                <button type="button" @click="saveHandoff('propose_discard')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25">
+                  Do odrzucenia
+                </button>
+              </div>
+              <div v-if="activeKanbanCard.post.handoff_state" role="status" class="text-xs text-neutral-300">
+                Status handoff: <strong class="text-white">{{ activeKanbanCard.post.handoff_state }}</strong>
+              </div>
+              <div v-if="handoffStatusText" role="status" class="text-xs text-emerald-400">{{ handoffStatusText }}</div>
+            </div>
+
+            <!-- Preflight & Dry-run Panel -->
+            <div class="bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-white">Preflight mediów i Tryb testowy (Dry-run)</h3>
+                <div class="flex items-center gap-2">
+                  <button type="button" @click="loadPreflight()" :disabled="preflightLoading" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
+                    {{ preflightLoading ? 'Sprawdzam...' : 'Odśwież preflight' }}
+                  </button>
+                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white">
+                    {{ dryRunLoading ? 'Symulacja...' : 'Symuluj publikację (Dry-run)' }}
+                  </button>
+                </div>
+              </div>
+              <label class="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
+                <input type="checkbox" :checked="!!activeKanbanCard.post.is_test" @change="toggleIsTestCard($event.target.checked)" class="rounded border-subtle bg-elevated">
+                Karta testowa (nie publikuj na żywo)
+              </label>
+              <div v-if="preflightData" role="status" class="space-y-1.5 text-xs">
+                <div :class="preflightData.ok ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'">
+                  {{ preflightData.ok ? '✓ Preflight zaliczony — gotowe do zatwierdzenia' : '✕ Preflight zablokowany — popraw błędy poniżej' }}
+                </div>
+                <ul v-if="(preflightData.blocking_issues || []).length" class="list-disc pl-5 text-red-300 space-y-0.5">
+                  <li v-for="(issue, idx) in preflightData.blocking_issues" :key="'blk-' + idx">{{ issue }}</li>
+                </ul>
+                <ul v-if="(preflightData.warnings || []).length" class="list-disc pl-5 text-amber-300 space-y-0.5">
+                  <li v-for="(warn, idx) in preflightData.warnings" :key="'wrn-' + idx">{{ warn }}</li>
+                </ul>
+              </div>
+              <div v-if="dryRunResult" role="status" class="p-3 rounded-lg bg-elevated/60 border border-subtle text-xs space-y-1">
+                <div :class="dryRunResult.ok ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'">
+                  Dry-run: {{ dryRunResult.ok ? 'OK (bez wywołań Meta API)' : 'Wykryto problemy' }}
+                </div>
+                <div v-if="dryRunResult.ran_at" class="text-neutral-400 font-mono text-[11px]">
+                  {{ dryRunResult.ran_at }} · rola: {{ dryRunResult.actor || authState.role }}
+                </div>
+              </div>
+            </div>
+
+            <!-- Collapsible Audit Log -->
+            <div class="bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-white">Historia zmian</h3>
+                <button type="button" @click="toggleAuditLog" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
+                  {{ auditLogOpen ? 'Ukryj historię' : 'Pokaż historię' }}
+                </button>
+              </div>
+              <div v-if="auditStatusText" role="status" class="text-xs text-emerald-400">{{ auditStatusText }}</div>
+              <div v-if="auditLogOpen" class="space-y-2 max-h-72 overflow-y-auto">
+                <div v-if="auditLoading" class="text-xs text-neutral-400">Ładowanie historii...</div>
+                <div v-else-if="!auditEvents.length" class="text-xs text-neutral-400">Brak zapisanych zdarzeń dla tego posta.</div>
+                <div v-for="ev in auditEvents" :key="ev.id" class="p-2.5 rounded-lg bg-elevated/60 border border-subtle text-xs flex items-start justify-between gap-3">
+                  <div class="space-y-0.5 min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-canvas text-neutral-300">{{ String(ev.actor_role || '').toUpperCase() }}</span>
+                      <span class="font-semibold text-neutral-200">{{ ev.action }}</span>
+                      <span class="text-neutral-500 font-mono text-[10px]">{{ (ev.created_at || '').slice(0, 19).replace('T', ' ') }}</span>
+                    </div>
+                    <div v-if="(ev.changed_fields || []).length" class="text-neutral-400 truncate">
+                      Pola: {{ ev.changed_fields.join(', ') }}
+                    </div>
+                  </div>
+                  <button
+                    v-if="authState.role === 'admin'"
+                    type="button"
+                    @click="revertAuditEvent(ev.id)"
+                    class="shrink-0 px-2 py-1 text-[11px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25"
+                  >
+                    Cofnij do stanu sprzed zmiany
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Live 1:1 Instagram & Threads Preview -->
+          <div class="lg:col-span-5 bg-surface border border-subtle rounded-2xl p-5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-semibold text-white">Podgląd 1:1</h3>
+              <div class="flex gap-1 bg-canvas p-1 rounded-full border border-subtle">
+                <button type="button" @click="previewPlatform = 'instagram'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'instagram' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Instagram</button>
+                <button type="button" @click="previewPlatform = 'threads'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'threads' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Threads</button>
+              </div>
+            </div>
+            <div v-if="previewPlatform === 'instagram'" class="rounded-xl border border-subtle bg-canvas overflow-hidden">
+              <div class="px-3 py-2 flex items-center justify-between border-b border-subtle">
+                <span class="text-xs font-semibold text-white">@botan_gra_sam</span>
+                <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5</span>
+              </div>
+              <div :style="{ aspectRatio: cropAspectCss }" class="w-full bg-black/70 flex items-center justify-center overflow-hidden">
+                <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd 1:1 Instagram">
+                <span v-else class="text-xs text-neutral-500">Brak zdjęcia</span>
+              </div>
+              <div class="p-3 text-xs text-neutral-200 space-y-1.5">
+                <p class="whitespace-pre-line">
+                  <strong class="text-white mr-1">botan_gra_sam</strong>
+                  <template v-if="previewCaptionExpanded || activePreviewCaption.length <= 125">{{ activePreviewCaption || '(brak opisu)' }}</template>
+                  <template v-else>{{ activePreviewCaption.slice(0, 125) }}…</template>
+                </p>
+                <button v-if="activePreviewCaption.length > 125" type="button" @click="previewCaptionExpanded = !previewCaptionExpanded" class="text-[11px] text-neutral-400 hover:text-white">
+                  {{ previewCaptionExpanded ? 'zwiń' : '... więcej' }}
+                </button>
+                <div v-if="activeKanbanCard.post.first_comment" class="mt-2 p-2 rounded-lg bg-elevated/70 text-[11px] text-neutral-300">
+                  <strong class="text-neutral-200">1. komentarz:</strong> {{ activeKanbanCard.post.first_comment }}
+                </div>
+              </div>
+            </div>
+            <div v-else class="rounded-xl border border-subtle bg-canvas p-4 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold text-white">@botan_gra_sam · Threads</span>
+                <span class="text-[11px] font-mono" :class="activePreviewThreads.length > 500 ? 'text-red-400' : 'text-neutral-400'">{{ activePreviewThreads.length }}/500 znaków</span>
+              </div>
+              <p class="text-xs text-neutral-200 whitespace-pre-line">{{ activePreviewThreads || '(brak wariantu Threads)' }}</p>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- ============================================================ -->

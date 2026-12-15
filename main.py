@@ -20,7 +20,7 @@ if sys.platform == "win32":
 
 import cv2
 from PIL import Image
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -39,6 +39,7 @@ from core.bgg_csv_parser import parse_bgg_csv
 from core.copy_engine import CopyEngine, sanitize_llm_artifacts
 from core.db import (
     DEFAULT_DB_PATH,
+    append_post_audit_event,
     claim_post_for_publish,
     count_recent_publishes,
     create_card,
@@ -51,12 +52,15 @@ from core.db import (
     get_card,
     get_game_memory,
     get_post,
+    get_post_audit_event,
     get_post_by_card_id,
+    get_publisher_by_name,
     get_signature,
     init_db,
     list_board_games,
     list_cards,
     list_populated_idea_refs,
+    list_post_audit_events,
     list_publishers,
     list_shelf_summaries,
     list_signatures,
@@ -79,6 +83,8 @@ from core.db import (
 )
 from core.export import ExportPipeline
 from core.models import (
+    IG_CAPTION_MAX_CHARS,
+    IG_HASHTAG_MAX,
     BoardGame,
     ContentAngle,
     HookVariant,
@@ -94,6 +100,7 @@ from core.models import (
     PublisherMapUpdate,
     SignatureCreate,
     SignatureUpdate,
+    utc_now_iso,
     validate_publishable,
 )
 from core.photo_engine import PhotoConfig, PhotoEngine, safe_cv2_read, safe_cv2_write
@@ -103,6 +110,8 @@ from services.alerter import send_alert
 from services.auth import (
     ActorContext,
     SESSION_COOKIE_NAME,
+    check_agent_llm_quota,
+    check_agent_upload_quota,
     get_agent_token,
     get_client_ip,
     is_agent_access_enabled,
@@ -112,11 +121,18 @@ from services.auth import (
     login_rate_limiter,
     maybe_alert_agent_login,
     mint_session_cookie,
+    require_admin,
+    resolve_request_actor,
     set_agent_access_enabled,
     validate_auth_startup_config,
     verify_bearer_token,
     verify_credentials,
     verify_session_cookie,
+)
+from core.media_validator import (
+    resolve_safe_media_path,
+    validate_media_for_instagram,
+    validate_uploaded_bytes,
 )
 from services.bgg import BGGClient
 from services.crosspost import CrosspostService
@@ -274,11 +290,17 @@ async def local_client_boundary_guard(request: Request, call_next):
                 headers={"Retry-After": "900"},
             )
         actor = verify_bearer_token(auth_header)
-        if actor is None and is_auth_required() and not _is_public_unauth_path(method, path):
+        if actor is None:
             login_rate_limiter.record_failure(ip)
             return JSONResponse({"detail": "Invalid bearer token"}, status_code=401)
-    elif cookie_val:
-        actor = verify_session_cookie(cookie_val)
+    else:
+        raw_cookie_header = request.headers.get("cookie", "")
+        cookie_name_re = rf"(?:^|;\s*){re.escape(SESSION_COOKIE_NAME)}(?:=|;|$)"
+        cookie_present = cookie_val is not None or re.search(cookie_name_re, raw_cookie_header) is not None
+        if cookie_present:
+            actor = verify_session_cookie(cookie_val)
+            if actor is None:
+                return JSONResponse({"detail": "Invalid session cookie"}, status_code=401)
 
     # 3. Enforce authentication when DEPLOYMENT_MODE=public or REQUIRE_AUTH_LOCAL=1
     if is_auth_required():
@@ -394,6 +416,264 @@ def _memory_for_game(game_ctx: Optional[BoardGameContext]) -> Optional[Dict[str,
     return None
 
 
+AGENT_ALLOWED_STAGES = {"ideas", "preparing", "studio"}
+AGENT_PRIVILEGED_POST_FIELDS = {
+    "is_approved",
+    "scheduled_for",
+    "external_id",
+    "permalink",
+    "published_at",
+    "publish_status",
+    "publish_error",
+    "insights",
+}
+CONTENT_MUTATION_FIELDS = {
+    "caption",
+    "generated_caption",
+    "threads_caption",
+    "first_comment",
+    "media_paths",
+    "thumbnail_url",
+}
+AUDIT_TRACKED_FIELDS = (
+    "caption",
+    "generated_caption",
+    "threads_caption",
+    "first_comment",
+    "draft_notes",
+    "handoff_state",
+    "operator_note",
+    "operator_note_author",
+    "media_paths",
+    "thumbnail_url",
+    "publish_targets",
+    "is_test",
+    "is_approved",
+    "scheduled_for",
+    "card_status",
+)
+THREADS_MAX_CHARS = 500
+_HASHTAG_COUNT_RE = re.compile(r"(?<!\w)#\w+")
+
+
+def _json_safe(value: Any) -> Any:
+    """Returns a JSON-shaped copy so audit snapshots never fail serialization."""
+    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _audit_snapshot(post: Post, card: Optional[KanbanCard] = None) -> Dict[str, Any]:
+    if card is None:
+        card = get_card(post.kanban_card_id)
+    snapshot: Dict[str, Any] = {}
+    for field in AUDIT_TRACKED_FIELDS:
+        if field == "card_status":
+            snapshot[field] = card.status if card else None
+        else:
+            snapshot[field] = getattr(post, field, None)
+    return _json_safe(snapshot)
+
+
+def _append_audit(
+    post: Post,
+    actor_role: str,
+    action: str,
+    *,
+    card: Optional[KanbanCard] = None,
+    changed_fields: Optional[List[str]] = None,
+    before_state: Optional[Dict[str, Any]] = None,
+    after_state: Optional[Dict[str, Any]] = None,
+    request: Optional[Request] = None,
+):
+    client_ip = get_client_ip(request) if request is not None else None
+    return append_post_audit_event(
+        post.id,
+        actor_role,
+        action,
+        card_id=(card.id if card else post.kanban_card_id),
+        changed_fields=changed_fields or [],
+        before_state=before_state or {},
+        after_state=after_state or {},
+        client_ip=client_ip,
+    )
+
+
+def _safe_media_path_or_400(raw_path: str) -> Path:
+    try:
+        return resolve_safe_media_path(raw_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _validate_post_media_payload(update_data: Dict[str, Any]) -> None:
+    if "media_paths" in update_data:
+        for raw in update_data.get("media_paths") or []:
+            if raw and str(raw).strip():
+                _safe_media_path_or_400(str(raw))
+    if "thumbnail_url" in update_data:
+        thumb = update_data.get("thumbnail_url")
+        if thumb and str(thumb).strip():
+            _safe_media_path_or_400(str(thumb))
+
+
+def _post_media_inputs(post: Post) -> List[str]:
+    media = [str(p).strip() for p in (post.media_paths or []) if p and str(p).strip()]
+    if not media and post.thumbnail_url and post.thumbnail_url.strip():
+        media = [post.thumbnail_url.strip()]
+    return media
+
+
+def _publisher_names_for_post(post: Post) -> List[str]:
+    card = get_card(post.kanban_card_id)
+    if not card:
+        return []
+    if card.board_game_id:
+        game = get_board_game(card.board_game_id)
+        return list(game.publishers or []) if game else []
+    if card.game_ref:
+        try:
+            ref = json.loads(card.game_ref)
+        except Exception:
+            ref = {}
+        if isinstance(ref, dict):
+            publishers = ref.get("publishers") or []
+            return [str(p) for p in publishers if p]
+    return []
+
+
+def _publisher_preflight_info(post: Post, caption: str) -> Dict[str, Any]:
+    for publisher_name in _publisher_names_for_post(post):
+        entry = get_publisher_by_name(publisher_name)
+        if not entry or not entry.ig_handle or not entry.is_verified:
+            continue
+        handle = entry.ig_handle if entry.ig_handle.startswith("@") else f"@{entry.ig_handle}"
+        mentioned = handle.lower() in caption.lower()
+        warning = None
+        if not mentioned:
+            warning = f"Wydawca {publisher_name} ma zweryfikowany handle {handle}, ale nie występuje w podpisie."
+        return {
+            "checked": True,
+            "publisher_name": publisher_name,
+            "ig_handle": handle,
+            "mentioned": mentioned,
+            "missing": not mentioned,
+            "warning": warning,
+        }
+    return {
+        "checked": False,
+        "publisher_name": None,
+        "ig_handle": None,
+        "mentioned": False,
+        "missing": False,
+        "warning": None,
+    }
+
+
+def _dedupe_messages(messages: List[str]) -> List[str]:
+    seen = set()
+    result = []
+    for message in messages:
+        if message not in seen:
+            seen.add(message)
+            result.append(message)
+    return result
+
+
+def _build_post_preflight(post: Post) -> Dict[str, Any]:
+    caption = (post.caption or post.generated_caption or "").strip()
+    threads_caption = (post.threads_caption or "").strip()
+    preview_post = post.model_copy(update={"is_approved": True})
+    text_issues = validate_publishable(preview_post)
+
+    media_inputs = _post_media_inputs(post)
+    media_report = validate_media_for_instagram(media_inputs, post.publish_targets)
+    blocking_issues = _dedupe_messages(text_issues + list(media_report.get("blocking_issues") or []))
+    warnings = _dedupe_messages(list(media_report.get("warnings") or []))
+
+    hashtag_count = len(_HASHTAG_COUNT_RE.findall(caption))
+    threads_hashtag_count = len(_HASHTAG_COUNT_RE.findall(threads_caption))
+    publisher_info = _publisher_preflight_info(post, caption)
+    if publisher_info.get("warning"):
+        warnings.append(publisher_info["warning"])
+    if threads_caption and len(threads_caption) > THREADS_MAX_CHARS:
+        warnings.append(f"Wariant Threads przekracza {THREADS_MAX_CHARS} znaków (ma {len(threads_caption)}).")
+    if threads_hashtag_count:
+        warnings.append(f"Wariant Threads zawiera hashtagi ({threads_hashtag_count}) — profil używa ich tylko na IG.")
+
+    warnings = _dedupe_messages(warnings)
+    return {
+        "post_id": post.id,
+        "ok": not blocking_issues,
+        "blocking_issues": blocking_issues,
+        "warnings": warnings,
+        "text_checks": {
+            "blocking_issues": text_issues,
+            "validate_publishable_ignoring_approval": text_issues,
+        },
+        "media": media_report,
+        "media_checks": media_report,
+        "media_inputs": media_inputs,
+        "hashtag_count": hashtag_count,
+        "threads_hashtag_count": threads_hashtag_count,
+        "ig_char_count": len(caption),
+        "threads_char_count": len(threads_caption),
+        "character_counts": {
+            "instagram": len(caption),
+            "threads": len(threads_caption),
+        },
+        "limits": {
+            "instagram_caption_max": IG_CAPTION_MAX_CHARS,
+            "threads_caption_max": THREADS_MAX_CHARS,
+            "hashtag_max": IG_HASHTAG_MAX,
+        },
+        "publisher": publisher_info,
+        "publisher_handle_missing": bool(publisher_info.get("missing")),
+        "is_approved": post.is_approved,
+        "is_test": post.is_test,
+        "checked_at": utc_now_iso(),
+    }
+
+
+def _local_media_token_check(media_inputs: List[str]) -> Dict[str, Any]:
+    """Exercises mint/resolve/revoke locally; no external network calls happen here."""
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    for raw_path in media_inputs:
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+        item: Dict[str, Any] = {"path": raw_path, "ok": False, "skipped": True}
+        items.append(item)
+        try:
+            resolved = resolve_safe_media_path(raw_path)
+        except ValueError as exc:
+            item["error"] = str(exc)
+            continue
+        if not resolved.exists() or not resolved.is_file():
+            item["error"] = "media file does not exist"
+            continue
+        token = media_links.mint(resolved)
+        try:
+            roundtrip = media_links.resolve(token, enforce_roots=True)
+            media_links.revoke(token)
+            revoked_ok = media_links.resolve(token, enforce_roots=True) is None
+            item["skipped"] = False
+            item["ok"] = bool(
+                roundtrip is not None
+                and os.path.normcase(str(roundtrip)) == os.path.normcase(str(resolved))
+                and revoked_ok
+            )
+            if roundtrip is None:
+                item["error"] = "minted token did not resolve"
+            elif not revoked_ok:
+                item["error"] = "revoked token still resolves"
+        finally:
+            media_links.revoke(token)
+    return {
+        "ok": bool(items) and all(bool(item.get("ok")) for item in items),
+        "items": items,
+    }
+
+
 # ============================================================
 # Kanban & Posts Endpoints
 # ============================================================
@@ -435,29 +715,89 @@ def get_kanban_board():
 
 
 @app.post("/api/kanban")
-def api_create_card(card_in: KanbanCardCreate):
+def api_create_card(
+    card_in: KanbanCardCreate,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    if actor.role == "agent" and (
+        card_in.status not in AGENT_ALLOWED_STAGES or card_in.scheduled_for is not None
+    ):
+        raise HTTPException(status_code=403, detail="Agent może tworzyć wyłącznie robocze karty w ideas/preparing/studio.")
     card = create_card(card_in)
     # Auto-create linked post record with draft notes if provided
-    create_post(PostCreate(kanban_card_id=card.id, platform="instagram", draft_notes=card_in.draft_notes))
+    post = create_post(PostCreate(kanban_card_id=card.id, platform="instagram", draft_notes=card_in.draft_notes))
+    _append_audit(
+        post,
+        actor.role,
+        "card_created",
+        card=card,
+        changed_fields=list(AUDIT_TRACKED_FIELDS),
+        before_state={},
+        after_state=_audit_snapshot(post, card),
+        request=request,
+    )
     return card_to_full_dict(card)
 
 
 @app.put("/api/kanban/{card_id}")
-def api_update_card(card_id: str, card_update: KanbanCardUpdate):
+def api_update_card(
+    card_id: str,
+    card_update: KanbanCardUpdate,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    existing = get_card(card_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Card not found")
+    post = get_post_by_card_id(card_id)
+    if not post:
+        post = create_post(PostCreate(kanban_card_id=card_id, platform="instagram"))
+
+    update_data = card_update.model_dump(exclude_unset=True)
+    target_status = card_update.status or existing.status
+    if actor.role == "agent" and (
+        existing.status not in AGENT_ALLOWED_STAGES
+        or target_status not in AGENT_ALLOWED_STAGES
+        or post.is_approved
+        or post.scheduled_for is not None
+        or existing.scheduled_for is not None
+        or card_update.scheduled_for is not None
+    ):
+        raise HTTPException(status_code=403, detail="Agent może edytować wyłącznie niezatwierdzone robocze karty w ideas/preparing/studio.")
+
+    before = _audit_snapshot(post, existing)
     card = update_card(card_id, card_update)
     if not card:
         raise HTTPException(status_code=404, detail="Card not found")
-    if card_update.draft_notes is not None:
-        post = get_post_by_card_id(card_id)
-        if post:
-            update_post(post.id, PostUpdate(draft_notes=card_update.draft_notes))
-        else:
-            create_post(PostCreate(kanban_card_id=card_id, platform="instagram", draft_notes=card_update.draft_notes))
+    if "draft_notes" in update_data:
+        post = update_post(post.id, PostUpdate(draft_notes=card_update.draft_notes)) or post
+    else:
+        post = get_post_by_card_id(card_id) or post
+
+    changed_fields = ["card_status" if key == "status" else key for key in update_data.keys()]
+    if card.status != existing.status and "card_status" not in changed_fields:
+        changed_fields.append("card_status")
+    action = "stage_moved" if "card_status" in changed_fields else "card_updated"
+    _append_audit(
+        post,
+        actor.role,
+        action,
+        card=card,
+        changed_fields=changed_fields,
+        before_state=before,
+        after_state=_audit_snapshot(post, card),
+        request=request,
+    )
     return card_to_full_dict(card)
 
 
 @app.post("/api/kanban/{card_id}/duplicate")
-def api_duplicate_card(card_id: str):
+def api_duplicate_card(
+    card_id: str,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
     """Clones a card's working draft into a fresh IDEA card (no media,
     no approval, no schedule, no publish state)."""
     source = get_card(card_id)
@@ -477,7 +817,7 @@ def api_duplicate_card(card_id: str):
     source_post = get_post_by_card_id(card_id)
     new_post = create_post(PostCreate(kanban_card_id=new_card.id, platform="instagram"))
     if source_post:
-        update_post(
+        new_post = update_post(
             new_post.id,
             PostUpdate(
                 draft_notes=source_post.draft_notes,
@@ -488,7 +828,17 @@ def api_duplicate_card(card_id: str):
                 hook_type=source_post.hook_type,
                 publish_targets=source_post.publish_targets,
             ),
-        )
+        ) or new_post
+    _append_audit(
+        new_post,
+        actor.role,
+        "card_created",
+        card=new_card,
+        changed_fields=list(AUDIT_TRACKED_FIELDS),
+        before_state={},
+        after_state=_audit_snapshot(new_post, new_card),
+        request=request,
+    )
     return card_to_full_dict(new_card)
 
 
@@ -506,9 +856,8 @@ def _move_gate_issues(card: KanbanCard, post: Optional[Post], target: KanbanStat
     if card.status == "published" and target != "published":
         return ["Post jest już opublikowany — cofanie etapu zafałszuje pipeline. Dodatkową publikację planuj jako nowy cel, nie przez przesuwanie karty."]
     if target == "approved":
-        has_caption = bool(post and (post.caption or post.generated_caption or "").strip())
-        if not has_caption:
-            return ["Przejście do 'Zatwierdzone' wymaga posta z treścią podpisu."]
+        if not post or not post.is_approved:
+            return ["Przejście do 'Zatwierdzone' wymaga kliknięcia 'Zatwierdź post' przez operatora."]
         return []
     if target == "scheduled":
         issues = validate_publishable(post)
@@ -523,23 +872,54 @@ def _move_gate_issues(card: KanbanCard, post: Optional[Post], target: KanbanStat
 
 
 @app.post("/api/kanban/{card_id}/move")
-def api_move_card(card_id: str, payload: MoveCardPayload):
+def api_move_card(
+    card_id: str,
+    payload: MoveCardPayload,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
     existing = get_card(card_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Card not found")
-    issues = _move_gate_issues(existing, get_post_by_card_id(card_id), payload.status)
+    post = get_post_by_card_id(card_id)
+    if not post:
+        post = create_post(PostCreate(kanban_card_id=card_id, platform="instagram"))
+
+    if actor.role == "agent" and (
+        existing.status not in AGENT_ALLOWED_STAGES
+        or payload.status not in AGENT_ALLOWED_STAGES
+        or post.is_approved
+        or post.scheduled_for is not None
+        or existing.scheduled_for is not None
+    ):
+        raise HTTPException(status_code=403, detail="Agent może przesuwać wyłącznie niezatwierdzone robocze karty w ideas/preparing/studio.")
+
+    before = _audit_snapshot(post, existing)
+    issues = _move_gate_issues(existing, post, payload.status)
     if issues:
         raise HTTPException(status_code=422, detail=issues)
     card = move_card(card_id, payload.status, payload.column_order)
     if not card:
         raise HTTPException(status_code=404, detail="Card not found")
+    changed_fields = ["card_status"]
     # If moved to published, update published_at on post
     if payload.status == "published":
-        post = get_post_by_card_id(card_id)
-        if post:
-            update_post(post.id, PostUpdate(published_at=datetime.now(timezone.utc).isoformat()))
+        post = update_post(post.id, PostUpdate(published_at=datetime.now(timezone.utc).isoformat())) or post
+        changed_fields.append("published_at")
         if card.board_game_id:
             update_game_last_posted(card.board_game_id)
+    else:
+        post = get_post_by_card_id(card_id) or post
+    _append_audit(
+        post,
+        actor.role,
+        "stage_moved",
+        card=card,
+        changed_fields=changed_fields,
+        before_state=before,
+        after_state=_audit_snapshot(post, card),
+        request=request,
+    )
     return card_to_full_dict(card)
 
 
@@ -548,7 +928,11 @@ class PostponePayload(BaseModel):
 
 
 @app.post("/api/kanban/{card_id}/postpone")
-def api_postpone_card(card_id: str, payload: PostponePayload):
+def api_postpone_card(
+    card_id: str,
+    payload: PostponePayload,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     card = postpone_card(card_id, hours=payload.hours)
     if not card:
         raise HTTPException(status_code=404, detail="Card not found")
@@ -556,7 +940,10 @@ def api_postpone_card(card_id: str, payload: PostponePayload):
 
 
 @app.delete("/api/kanban/{card_id}")
-def api_delete_card(card_id: str):
+def api_delete_card(
+    card_id: str,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     success = delete_card(card_id)
     if not success:
         raise HTTPException(status_code=404, detail="Card not found")
@@ -576,10 +963,92 @@ def api_get_post_by_card(card_id: str):
 
 
 @app.put("/api/posts/{post_id}")
-def api_update_post(post_id: str, update_in: PostUpdate):
-    post = update_post(post_id, update_in)
+def api_update_post(
+    post_id: str,
+    update_in: PostUpdate,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    existing = get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+    card = get_card(existing.kanban_card_id)
+    update_data = update_in.model_dump(exclude_unset=True)
+
+    if actor.role == "agent":
+        privileged = sorted(set(update_data) & AGENT_PRIVILEGED_POST_FIELDS)
+        if (
+            existing.is_approved
+            or existing.scheduled_for is not None
+            or not card
+            or card.status not in AGENT_ALLOWED_STAGES
+            or privileged
+        ):
+            detail = "Agent może edytować wyłącznie niezatwierdzone szkice w ideas/preparing/studio."
+            if privileged:
+                detail = f"Pola zastrzeżone dla operatora: {', '.join(privileged)}."
+            raise HTTPException(status_code=403, detail=detail)
+
+    _validate_post_media_payload(update_data)
+
+    # Handoff provenance is server-stamped; client-supplied author/time is never trusted.
+    update_data.pop("operator_note_author", None)
+    update_data.pop("operator_note_at", None)
+    if "operator_note" in update_data or "handoff_state" in update_data:
+        update_data["operator_note_author"] = actor.role
+        update_data["operator_note_at"] = utc_now_iso()
+
+    content_changed = any(
+        field in update_data and getattr(existing, field) != update_data[field]
+        for field in CONTENT_MUTATION_FIELDS
+    )
+    explicit_reapproval = update_data.get("is_approved") is True
+    auto_unapprove = bool(
+        actor.role == "admin"
+        and existing.is_approved
+        and existing.publish_status != "published"
+        and content_changed
+        and not explicit_reapproval
+    )
+    if auto_unapprove:
+        update_data["is_approved"] = False
+        update_data["scheduled_for"] = None
+
+    before = _audit_snapshot(existing, card)
+    post = update_post(post_id, PostUpdate(**update_data))
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
+
+    card_after = get_card(post.kanban_card_id)
+    if auto_unapprove and card_after and card_after.status in ("approved", "scheduled"):
+        card_after = move_card(card_after.id, "studio", 0) or card_after
+        post = get_post(post_id) or post
+
+    changed_fields = list(update_data.keys())
+    if auto_unapprove and "card_status" not in changed_fields:
+        changed_fields.append("card_status")
+    after = _audit_snapshot(post, card_after)
+    _append_audit(
+        post,
+        actor.role,
+        "post_updated",
+        card=card_after,
+        changed_fields=changed_fields,
+        before_state=before,
+        after_state=after,
+        request=request,
+    )
+    if auto_unapprove:
+        _append_audit(
+            post,
+            actor.role,
+            "auto_unapproved_on_edit",
+            card=card_after,
+            changed_fields=["is_approved", "scheduled_for", "card_status"],
+            before_state=before,
+            after_state=after,
+            request=request,
+        )
     return post
 
 
@@ -598,18 +1067,202 @@ class ApprovePayload(BaseModel):
     is_approved: bool = True
 
 
+@app.get("/api/posts/{post_id}/preflight")
+def api_post_preflight(
+    post_id: str,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    """Local publish readiness preview for both the operator and the draft agent."""
+    del actor  # read-only endpoint; resolution still enforces authentication/role parsing
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return _build_post_preflight(post)
+
+
+@app.post("/api/posts/{post_id}/approve")
 @app.put("/api/posts/{post_id}/approve")
-def api_approve_post(post_id: str, payload: ApprovePayload):
+def api_approve_post(
+    post_id: str,
+    payload: ApprovePayload,
+    request: Request,
+    admin_actor: ActorContext = Depends(require_admin),
+):
+    existing = get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+    card = get_card(existing.kanban_card_id)
+    before = _audit_snapshot(existing, card)
+
+    if payload.is_approved:
+        preflight = _build_post_preflight(existing)
+        if preflight["blocking_issues"]:
+            raise HTTPException(status_code=422, detail=preflight["blocking_issues"])
+
     post = update_post(post_id, PostUpdate(is_approved=payload.is_approved))
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
     # If approved, move card to 'approved' if it was in ideas, preparing, or studio
     card = get_card(post.kanban_card_id)
+    changed_fields = ["is_approved"]
     if card and payload.is_approved and card.status in ("ideas", "preparing", "studio"):
-        move_card(card.id, "approved", 0)
+        card = move_card(card.id, "approved", 0) or card
+        changed_fields.append("card_status")
     elif card and not payload.is_approved and card.status == "approved":
-        move_card(card.id, "studio", 0)
+        card = move_card(card.id, "studio", 0) or card
+        changed_fields.append("card_status")
+    _append_audit(
+        post,
+        admin_actor.role,
+        "approved" if payload.is_approved else "unapproved",
+        card=card,
+        changed_fields=changed_fields,
+        before_state=before,
+        after_state=_audit_snapshot(post, card),
+        request=request,
+    )
     return post
+
+
+@app.post("/api/posts/{post_id}/dry-run")
+def api_post_dry_run(
+    post_id: str,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    """Runs the complete local publish simulation without calling Meta/FB/Threads."""
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    before = _audit_snapshot(post)
+    preflight = _build_post_preflight(post)
+    token_check = _local_media_token_check(list(preflight.get("media_inputs") or []))
+    blocking_issues = list(preflight["blocking_issues"])
+    for item in token_check["items"]:
+        if not item.get("ok"):
+            reason = item.get("error") or "one-shot media token check failed"
+            blocking_issues.append(f"{item['path']}: {reason}")
+    blocking_issues = _dedupe_messages(blocking_issues)
+    ok = not blocking_issues
+
+    record = {
+        "ran_at": utc_now_iso(),
+        "actor": actor.role,
+        "ok": ok,
+        "blocking_issues": blocking_issues,
+        "warnings": list(preflight["warnings"]),
+    }
+    merged_insights = dict(post.insights or {})
+    merged_insights["last_dry_run"] = record
+    updated = update_post(post_id, PostUpdate(insights=merged_insights)) or post
+
+    card = get_card(post.kanban_card_id)
+    after = _audit_snapshot(updated, card)
+    after["last_dry_run"] = _json_safe(record)
+    _append_audit(
+        updated,
+        actor.role,
+        "dry_run",
+        card=card,
+        changed_fields=["insights"],
+        before_state=before,
+        after_state=after,
+        request=request,
+    )
+    return {
+        **record,
+        "preflight": preflight,
+        "token_check": token_check,
+        "post_id": post_id,
+    }
+
+
+@app.get("/api/posts/{post_id}/audit-log")
+def api_post_audit_log(
+    post_id: str,
+    limit: int = 50,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    del actor  # read-only for both roles; authentication/role resolution still applies
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    events = list_post_audit_events(post_id, limit=limit)
+    return {"events": [event.model_dump() for event in events], "count": len(events)}
+
+
+@app.post("/api/posts/{post_id}/revert/{event_id}")
+def api_revert_post_event(
+    post_id: str,
+    event_id: str,
+    request: Request,
+    admin_actor: ActorContext = Depends(require_admin),
+):
+    post = get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    event = get_post_audit_event(event_id)
+    if not event or event.post_id != post_id:
+        raise HTTPException(status_code=404, detail="Audit event not found for this post")
+    if not isinstance(event.before_state, dict) or not event.before_state:
+        raise HTTPException(status_code=400, detail="Audit event has no restorable before_state")
+
+    card = get_card(post.kanban_card_id)
+    current_snapshot = _audit_snapshot(post, card)
+    restore_fields = [field for field in AUDIT_TRACKED_FIELDS if field != "card_status"]
+    update_data = {
+        field: event.before_state[field]
+        for field in restore_fields
+        if field in event.before_state
+    }
+    update_data["is_approved"] = False
+    handoff_touched = any(
+        field in update_data and getattr(post, field) != update_data[field]
+        for field in ("operator_note", "handoff_state")
+    )
+    if handoff_touched:
+        update_data["operator_note_author"] = admin_actor.role
+        update_data["operator_note_at"] = utc_now_iso()
+
+    updated = update_post(post_id, PostUpdate(**update_data))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    target_status = event.before_state.get("card_status")
+    valid_statuses = {"ideas", "preparing", "studio", "approved", "scheduled", "published", "archived"}
+    card_after = get_card(post.kanban_card_id)
+    if (
+        card_after
+        and card_after.status != "published"
+        and target_status in valid_statuses
+        and card_after.status != target_status
+    ):
+        card_after = move_card(card_after.id, target_status, card_after.column_order) or card_after
+
+    updated = get_post(post_id) or updated
+    after = _audit_snapshot(updated, card_after)
+    changed_fields = [
+        field
+        for field in restore_fields
+        if field in update_data and current_snapshot.get(field) != after.get(field)
+    ]
+    if current_snapshot.get("card_status") != after.get("card_status"):
+        changed_fields.append("card_status")
+    _append_audit(
+        updated,
+        admin_actor.role,
+        "reverted",
+        card=card_after,
+        changed_fields=changed_fields,
+        before_state=current_snapshot,
+        after_state=after,
+        request=request,
+    )
+    body = updated.model_dump()
+    body["card_status"] = card_after.status if card_after else None
+    body["reverted_event_id"] = event_id
+    return body
 
 
 # ============================================================
@@ -675,7 +1328,10 @@ class BggSyncPayload(BaseModel):
 
 
 @app.post("/api/collection/sync")
-async def api_sync_bgg(payload: BggSyncPayload):
+async def api_sync_bgg(
+    payload: BggSyncPayload,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     """Syncs BGG collection for username, or falls back to offline sample collection."""
     if not payload.username or not payload.username.strip():
         games = bgg_client.load_offline_sample()
@@ -706,7 +1362,10 @@ async def api_sync_bgg(payload: BggSyncPayload):
 
 
 @app.post("/api/collection/upload-csv")
-async def api_upload_csv(file: UploadFile = File(...)):
+async def api_upload_csv(
+    file: UploadFile = File(...),
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     content = await file.read()
     if not parse_bgg_csv(content):
         raise HTTPException(status_code=400, detail="Could not parse any board games from CSV")
@@ -756,8 +1415,12 @@ class SynthesizeThreadPayload(BaseModel):
     snippet: str
 
 @app.post("/api/forum/synthesize-thread")
-async def api_synthesize_thread(payload: SynthesizeThreadPayload):
+async def api_synthesize_thread(
+    payload: SynthesizeThreadPayload,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
     """Runs full thread synthesis via ForumResearcher (OpenRouter Tier 1, non-ZDR) on demand and returns starter_notes + content_angle."""
+    check_agent_llm_quota(actor)
     notes, angle = await forum_researcher.synthesize_thread(payload.title, payload.snippet, timeout=30.0)
     return {"starter_notes": notes, "content_angle": angle}
 
@@ -936,7 +1599,12 @@ class PopulateIdeasPayload(BaseModel):
     count: int = 10
 
 
-async def _populate_ideas_core(count: int, idea_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+async def _populate_ideas_core(
+    count: int,
+    idea_ids: Optional[List[str]] = None,
+    actor_role: str = "system",
+    client_ip: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Gathers radar proposals and injects them as KanbanCard records into the
     'ideas' column. Skips duplicates (same title or same game already in an
@@ -986,12 +1654,22 @@ async def _populate_ideas_core(count: int, idea_ids: Optional[List[str]] = None)
             content_angle=angle,
             angle_ref=angle_ref if angle == "CROWDFUNDING_PICK" else None,
         ))
-        create_post(PostCreate(
+        post = create_post(PostCreate(
             kanban_card_id=card.id,
             platform="instagram",
             draft_notes=clean_notes,
             bgg_hotness_rank=idea.bgg_hotness_rank,
         ))
+        append_post_audit_event(
+            post.id,
+            actor_role,
+            "card_created",
+            card_id=card.id,
+            changed_fields=list(AUDIT_TRACKED_FIELDS),
+            before_state={},
+            after_state=_audit_snapshot(post, card),
+            client_ip=client_ip,
+        )
         record_idea_suggestion(
             ref, idea.game_id or None, idea.game_name,
             idea.suggested_title, idea.trigger_type, kanban_card_id=card.id,
@@ -1009,12 +1687,22 @@ async def _populate_ideas_core(count: int, idea_ids: Optional[List[str]] = None)
 
 
 @app.post("/api/radar/populate-ideas")
-async def api_radar_populate_ideas(payload: PopulateIdeasPayload):
+async def api_radar_populate_ideas(
+    payload: PopulateIdeasPayload,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
     """
     Injects radar proposals directly as KanbanCard records into the 'ideas' column.
     Skips duplicates (same title or same game already in an active column).
     """
-    return await _populate_ideas_core(payload.count, payload.idea_ids)
+    check_agent_llm_quota(actor)
+    return await _populate_ideas_core(
+        payload.count,
+        payload.idea_ids,
+        actor_role=actor.role,
+        client_ip=get_client_ip(request),
+    )
 
 
 # ============================================================
@@ -1058,7 +1746,7 @@ publish_scheduler.idea_provider = _autopopulate_radar_ideas
 # ============================================================
 
 @app.get("/api/meta/status")
-async def api_meta_status():
+async def api_meta_status(_admin_actor: ActorContext = Depends(require_admin)):
     """Meta Graph API configuration/token status (for the UI badge)."""
     configured = meta_publisher.is_configured
     valid = await meta_publisher.verify_token() if configured else False
@@ -1124,7 +1812,7 @@ async def api_meta_status():
 
 
 @app.get("/api/health/services")
-async def api_health_services():
+async def api_health_services(_admin_actor: ActorContext = Depends(require_admin)):
     """GREEN/RED health probe for the three publish platforms (IG / FB / Threads)."""
     ig_ok = await meta_publisher.verify_token() if meta_publisher.is_configured else False
     if ig_ok:
@@ -1163,7 +1851,7 @@ async def api_health_services():
 
 
 @app.get("/api/health/llm")
-async def api_health_llm():
+async def api_health_llm(_admin_actor: ActorContext = Depends(require_admin)):
     """GREEN/RED/OFF health probe for every LLM provider in the copywriter chain."""
     import aiohttp as _aio
 
@@ -1233,7 +1921,7 @@ async def api_health_llm():
 
 
 @app.get("/api/meta/metrics")
-async def api_meta_metrics():
+async def api_meta_metrics(_admin_actor: ActorContext = Depends(require_admin)):
     """Account-level metrics from Meta Graph API."""
     try:
         return await meta_publisher.get_metrics()
@@ -1255,6 +1943,9 @@ async def _run_publish_background(
     media: str,
     is_carousel: bool,
     is_video: bool,
+    actor_role: str = "system",
+    client_ip: Optional[str] = None,
+    before_state: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Background publish task: container -> poll -> media_publish can take
@@ -1268,14 +1959,43 @@ async def _run_publish_background(
         await execute_publish_pipeline(
             post, meta_publisher, caption, media, is_carousel, is_video
         )
+        final_post = get_post(post_id)
+        if final_post:
+            append_post_audit_event(
+                post_id,
+                actor_role,
+                "publish",
+                card_id=final_post.kanban_card_id,
+                changed_fields=["external_id", "permalink", "published_at", "publish_status", "card_status"],
+                before_state=before_state or {},
+                after_state=_audit_snapshot(final_post),
+                client_ip=client_ip,
+            )
     except Exception as e:
         logger.warning(f"Background publish of {post_id} failed: {e}")
         set_post_publish_error(post_id, str(e))
+        failed_post = get_post(post_id)
+        if failed_post:
+            append_post_audit_event(
+                post_id,
+                actor_role,
+                "publish_failed",
+                card_id=failed_post.kanban_card_id,
+                changed_fields=["publish_status", "publish_error"],
+                before_state=before_state or {},
+                after_state=_audit_snapshot(failed_post),
+                client_ip=client_ip,
+            )
         await send_alert(f"❌ Insta Manager: publikacja {post_id} nie powiodła — {e}")
 
 
 @app.post("/api/posts/{post_id}/publish", status_code=202)
-async def api_publish_post(post_id: str, payload: Optional[PublishPostPayload] = None):
+async def api_publish_post(
+    post_id: str,
+    request: Request,
+    payload: Optional[PublishPostPayload] = None,
+    admin_actor: ActorContext = Depends(require_admin),
+):
     """
     Starts publishing an approved post to Instagram via Meta Graph API.
     Returns 202 immediately — media processing (container polling, up to a few
@@ -1285,6 +2005,7 @@ async def api_publish_post(post_id: str, payload: Optional[PublishPostPayload] =
     post = get_post(post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
+    publish_before = _audit_snapshot(post)
     if not post.is_approved:
         raise HTTPException(
             status_code=403,
@@ -1347,8 +2068,27 @@ async def api_publish_post(post_id: str, payload: Optional[PublishPostPayload] =
             detail="Publikacja tego posta już trwa albo post jest już opublikowany.",
         )
 
+    processing_post = get_post(post.id) or post
+    _append_audit(
+        processing_post,
+        admin_actor.role,
+        "publish_started",
+        changed_fields=["publish_status"],
+        before_state=publish_before,
+        after_state=_audit_snapshot(processing_post),
+        request=request,
+    )
     asyncio.create_task(
-        _run_publish_background(post.id, caption, media, is_carousel, is_video)
+        _run_publish_background(
+            post.id,
+            caption,
+            media,
+            is_carousel,
+            is_video,
+            actor_role=admin_actor.role,
+            client_ip=get_client_ip(request),
+            before_state=publish_before,
+        )
     )
     return {"post_id": post.id, "publish_status": "processing"}
 
@@ -1363,7 +2103,10 @@ def api_persona():
 
 
 @app.post("/api/persona/refresh")
-async def api_persona_refresh(limit: int = 25):
+async def api_persona_refresh(
+    limit: int = 25,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     """
     Fetches own IG media captions and re-mines the creator persona.
     The same media fetch also refreshes per-game memory when enabled.
@@ -1398,7 +2141,12 @@ class SchedulePostPayload(BaseModel):
 
 
 @app.post("/api/posts/{post_id}/schedule")
-def api_schedule_post(post_id: str, payload: SchedulePostPayload):
+def api_schedule_post(
+    post_id: str,
+    payload: SchedulePostPayload,
+    request: Request,
+    admin_actor: ActorContext = Depends(require_admin),
+):
     """
     Arms a post for auto-publishing at `scheduled_for` (local scheduler —
     Graph API has no native scheduling). Pre-flight gate: the post must be
@@ -1407,6 +2155,7 @@ def api_schedule_post(post_id: str, payload: SchedulePostPayload):
     post = get_post(post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
+    before = _audit_snapshot(post)
     try:
         dt = datetime.fromisoformat(payload.scheduled_for.strip())
     except ValueError:
@@ -1420,22 +2169,55 @@ def api_schedule_post(post_id: str, payload: SchedulePostPayload):
     scheduled_utc = dt.astimezone(timezone.utc).isoformat()
 
     updated = set_post_schedule(post_id, scheduled_utc)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Post not found")
     card = get_card(post.kanban_card_id)
+    changed_fields = ["scheduled_for"]
     if card and card.status not in ("scheduled", "published"):
-        move_card(card.id, "scheduled", 0)
+        card = move_card(card.id, "scheduled", 0) or card
+        changed_fields.append("card_status")
+    _append_audit(
+        updated,
+        admin_actor.role,
+        "scheduled",
+        card=card,
+        changed_fields=changed_fields,
+        before_state=before,
+        after_state=_audit_snapshot(updated, card),
+        request=request,
+    )
     return {"post": updated.model_dump(), "scheduled_for": scheduled_utc}
 
 
 @app.delete("/api/posts/{post_id}/schedule")
-def api_unschedule_post(post_id: str):
+def api_unschedule_post(
+    post_id: str,
+    request: Request,
+    admin_actor: ActorContext = Depends(require_admin),
+):
     """Disarms a post's auto-publish schedule."""
     post = get_post(post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
+    before = _audit_snapshot(post)
     updated = set_post_schedule(post_id, None)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Post not found")
     card = get_card(post.kanban_card_id)
+    changed_fields = ["scheduled_for"]
     if card and card.status == "scheduled":
-        move_card(card.id, "approved", 0)
+        card = move_card(card.id, "approved", 0) or card
+        changed_fields.append("card_status")
+    _append_audit(
+        updated,
+        admin_actor.role,
+        "unscheduled",
+        card=card,
+        changed_fields=changed_fields,
+        before_state=before,
+        after_state=_audit_snapshot(updated, card),
+        request=request,
+    )
     return {"post": updated.model_dump()}
 
 
@@ -1460,7 +2242,7 @@ async def api_post_insights(post_id: str):
 
 
 @app.post("/api/admin/reconcile-links")
-async def api_reconcile_links():
+async def api_reconcile_links(_admin_actor: ActorContext = Depends(require_admin)):
     """Runs the published-post link reconcile sweep on demand (debug/ops)."""
     from services.reconcile import reconcile_published_links
     return await reconcile_published_links(meta_publisher)
@@ -1485,7 +2267,10 @@ async def api_unread_comments():
 
 
 @app.post("/api/posts/{post_id}/comments/mark-read")
-async def api_mark_post_comments_read(post_id: str):
+async def api_mark_post_comments_read(
+    post_id: str,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     """Marks all synced comments on a post as read."""
     from core.db import mark_post_comments_read
     updated = mark_post_comments_read(post_id)
@@ -1493,7 +2278,11 @@ async def api_mark_post_comments_read(post_id: str):
 
 
 @app.post("/api/comments/{comment_id}/reply")
-async def api_reply_to_comment(comment_id: str, payload: Dict[str, Any]):
+async def api_reply_to_comment(
+    comment_id: str,
+    payload: Dict[str, Any],
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     """Sends a public reply to an Instagram comment via Meta Graph API."""
     from core.db import mark_comment_replied
     message = str(payload.get("message") or "").strip()
@@ -1510,7 +2299,7 @@ async def api_reply_to_comment(comment_id: str, payload: Dict[str, Any]):
 
 
 @app.post("/api/admin/sync-comments")
-async def api_admin_sync_comments():
+async def api_admin_sync_comments(_admin_actor: ActorContext = Depends(require_admin)):
     """Runs inbound Instagram comments sync on demand."""
     from services.comments_sync import sync_recent_comments
     return await sync_recent_comments(meta_publisher)
@@ -1647,7 +2436,10 @@ def api_list_publishers(verified_only: bool = False):
 
 
 @app.post("/api/publishers")
-def api_create_publisher(pub_in: PublisherMapCreate):
+def api_create_publisher(
+    pub_in: PublisherMapCreate,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     pub = upsert_publisher_map(pub_in)
     return pub
 
@@ -1657,7 +2449,11 @@ class VerifyPublisherPayload(BaseModel):
 
 
 @app.put("/api/publishers/{pub_id}/verify")
-def api_verify_publisher(pub_id: int, payload: VerifyPublisherPayload):
+def api_verify_publisher(
+    pub_id: int,
+    payload: VerifyPublisherPayload,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     pub = verify_publisher(pub_id, is_verified=payload.is_verified)
     if not pub:
         raise HTTPException(status_code=404, detail="Publisher not found")
@@ -1665,7 +2461,11 @@ def api_verify_publisher(pub_id: int, payload: VerifyPublisherPayload):
 
 
 @app.put("/api/publishers/{pub_id}")
-def api_update_publisher(pub_id: int, payload: PublisherMapUpdate):
+def api_update_publisher(
+    pub_id: int,
+    payload: PublisherMapUpdate,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     """Edits name/handle/notes/verification of an existing publisher mapping."""
     pub = update_publisher(pub_id, payload)
     if not pub:
@@ -1674,7 +2474,10 @@ def api_update_publisher(pub_id: int, payload: PublisherMapUpdate):
 
 
 @app.delete("/api/publishers/{pub_id}")
-def api_delete_publisher(pub_id: int):
+def api_delete_publisher(
+    pub_id: int,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     success = delete_publisher(pub_id)
     if not success:
         raise HTTPException(status_code=404, detail="Publisher not found")
@@ -1687,12 +2490,19 @@ def api_list_signatures(kind: Optional[str] = None):
 
 
 @app.post("/api/signatures")
-def api_create_signature(sig_in: SignatureCreate):
+def api_create_signature(
+    sig_in: SignatureCreate,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     return create_signature(sig_in)
 
 
 @app.put("/api/signatures/{sig_id}")
-def api_update_signature(sig_id: str, payload: SignatureUpdate):
+def api_update_signature(
+    sig_id: str,
+    payload: SignatureUpdate,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     sig = update_signature(sig_id, payload)
     if not sig:
         raise HTTPException(status_code=404, detail="Signature not found")
@@ -1702,7 +2512,10 @@ def api_update_signature(sig_id: str, payload: SignatureUpdate):
 
 
 @app.delete("/api/signatures/{sig_id}")
-def api_delete_signature(sig_id: str):
+def api_delete_signature(
+    sig_id: str,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     if not delete_signature(sig_id):
         raise HTTPException(status_code=404, detail="Signature not found")
     return {"deleted": True}
@@ -1720,8 +2533,8 @@ def validate_safe_path(target: Union[str, Path]) -> Path:
 
 
 def validate_upload_path(target: Union[str, Path]) -> Path:
-    """Stricter check for photo/Vision endpoints: workspace AND inside assets/uploads."""
-    resolved = validate_safe_path(target)
+    """Stricter check for photo/Vision endpoints: media root AND inside assets/uploads."""
+    resolved = _safe_media_path_or_400(str(target))
     uploads_root = (Path.cwd() / "assets/uploads").resolve()
     try:
         resolved.relative_to(uploads_root)
@@ -1760,7 +2573,11 @@ def _downscale_on_ingest(path: Path, max_dim: int = 3000) -> None:
 
 
 @app.post("/api/photo/upload")
-async def api_photo_upload(file: UploadFile = File(...)):
+async def api_photo_upload(
+    file: UploadFile = File(...),
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    check_agent_upload_quota(actor)
     uploads_dir = Path("assets/uploads")
     uploads_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1775,6 +2592,13 @@ async def api_photo_upload(file: UploadFile = File(...)):
     content = await file.read()
     if not content or len(content) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes)")
+    try:
+        upload_meta = validate_uploaded_bytes(clean_name, content)
+    except ValueError as exc:
+        detail = str(exc)
+        if "invalid or unsupported image data" in detail.lower():
+            detail = "Invalid image format. Supported formats: JPEG, PNG, WebP"
+        raise HTTPException(status_code=400, detail=detail)
     limit = 250 * 1024 * 1024 if is_video else 50 * 1024 * 1024
     if len(content) > limit:
         raise HTTPException(
@@ -2029,7 +2853,7 @@ def _run_render_spotlight(payload: RenderSpotlightPayload) -> Dict[str, Any]:
 
     hero_path = None
     if payload.hero_image_path:
-        hero_path = str(validate_safe_path(payload.hero_image_path))
+        hero_path = str(_safe_media_path_or_400(payload.hero_image_path))
 
     ratio = _parse_aspect(payload.aspect_ratio)
     rendered_pil = composer.render_spotlight(
@@ -2082,7 +2906,11 @@ class GenerateHooksPayload(BaseModel):
 
 
 @app.post("/api/copy/hooks")
-async def api_copy_hooks(payload: GenerateHooksPayload):
+async def api_copy_hooks(
+    payload: GenerateHooksPayload,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    check_agent_llm_quota(actor)
     game = get_board_game(payload.game_id) if payload.game_id else None
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
     versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
@@ -2120,7 +2948,11 @@ class ComposePostPayload(BaseModel):
 
 
 @app.post("/api/copy/compose")
-async def api_copy_compose(payload: ComposePostPayload):
+async def api_copy_compose(
+    payload: ComposePostPayload,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    check_agent_llm_quota(actor)
     game = get_board_game(payload.game_id) if payload.game_id else None
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
     versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
@@ -2211,7 +3043,10 @@ VALID_PROVIDERS = {"openrouter", "openai", "anthropic", "ollama", "devin", "agy"
 
 
 @app.put("/api/copy/provider")
-async def api_copy_set_provider(payload: SetProviderPayload):
+async def api_copy_set_provider(
+    payload: SetProviderPayload,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     """Pins the copywriter to a specific LLM provider for the current server session.
     Pass provider=null / "" to revert to automatic chain resolution."""
     p = (payload.provider or "").strip().lower() or None
@@ -2239,12 +3074,14 @@ class MockupPreviewPayload(BaseModel):
 def api_render_copy_mockup(payload: MockupPreviewPayload):
     game = get_board_game(payload.game_id) if payload.game_id else None
     feed_pil = None
-    if payload.image_path and Path(payload.image_path).exists():
-        try:
-            feed_pil = Image.open(payload.image_path)
-        except Exception:
-            pass
-    elif game and game.image_local_path and Path(game.image_local_path).exists():
+    if payload.image_path:
+        safe_image_path = _safe_media_path_or_400(payload.image_path)
+        if safe_image_path.exists():
+            try:
+                feed_pil = Image.open(safe_image_path)
+            except Exception:
+                pass
+    if feed_pil is None and game and game.image_local_path and Path(game.image_local_path).exists():
         try:
             feed_pil = Image.open(game.image_local_path)
         except Exception:
@@ -2280,7 +3117,10 @@ class ExportPostPayload(BaseModel):
 
 
 @app.post("/api/export/post")
-def api_export_post(payload: ExportPostPayload):
+def api_export_post(
+    payload: ExportPostPayload,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
     post = get_post(payload.post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")

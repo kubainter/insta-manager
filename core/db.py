@@ -16,6 +16,7 @@ from core.models import (
     KanbanCardUpdate,
     KanbanStatus,
     Post,
+    PostAuditEvent,
     PostCreate,
     PostUpdate,
     PublisherMap,
@@ -239,6 +240,39 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         for col in ("content_angle", "angle_ref"):
             if col not in card_cols:
                 conn.execute(f"ALTER TABLE kanban_cards ADD COLUMN {col} TEXT")
+
+        post_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(posts)").fetchall()
+        }
+        for col, ddl in (
+            ("is_test", "INTEGER DEFAULT 0"),
+            ("handoff_state", "TEXT"),
+            ("operator_note", "TEXT"),
+            ("operator_note_author", "TEXT"),
+            ("operator_note_at", "TEXT"),
+        ):
+            if col not in post_cols:
+                conn.execute(f"ALTER TABLE posts ADD COLUMN {col} {ddl}")
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS post_audit_log (
+            id TEXT PRIMARY KEY,
+            post_id TEXT NOT NULL,
+            card_id TEXT,
+            actor_role TEXT NOT NULL,
+            action TEXT NOT NULL,
+            changed_fields_json TEXT NOT NULL DEFAULT '[]',
+            before_json TEXT NOT NULL DEFAULT '{}',
+            after_json TEXT NOT NULL DEFAULT '{}',
+            client_ip TEXT,
+            created_at TEXT NOT NULL
+        );
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_post_created "
+            "ON post_audit_log(post_id, created_at DESC);"
+        )
 
 
 # ==========================================
@@ -508,6 +542,7 @@ def create_post(post_in: PostCreate, db_path: Path | str = DEFAULT_DB_PATH) -> P
 def _row_to_post(row: sqlite3.Row) -> Post:
     d = dict(row)
     d["is_approved"] = bool(d["is_approved"])
+    d["is_test"] = bool(d.get("is_test") or 0)
     d["publish_attempts"] = int(d.get("publish_attempts") or 0)
     insights_raw = d.pop("insights_json", None)
     if insights_raw and not d.get("insights"):
@@ -545,6 +580,8 @@ def update_post(post_id: str, post_update: PostUpdate, db_path: Path | str = DEF
 
     if "is_approved" in update_dict and update_dict["is_approved"] is not None:
         update_dict["is_approved"] = 1 if update_dict["is_approved"] else 0
+    if "is_test" in update_dict and update_dict["is_test"] is not None:
+        update_dict["is_test"] = 1 if update_dict["is_test"] else 0
     if "publish_targets" in update_dict and update_dict["publish_targets"] is not None:
         update_dict["publish_targets"] = json.dumps(update_dict["publish_targets"], ensure_ascii=False)
     if "media_paths" in update_dict and update_dict["media_paths"] is not None:
@@ -1011,6 +1048,7 @@ def claim_due_scheduled_posts(
             for r in conn.execute(
                 "SELECT id FROM posts WHERE scheduled_for IS NOT NULL "
                 "AND scheduled_for <= ? AND external_id IS NULL AND is_approved = 1 "
+                "AND COALESCE(is_test, 0) = 0 "
                 "AND (publish_status IS NULL OR publish_status NOT IN ('processing', 'reconcile_pending')) "
                 "ORDER BY scheduled_for",
                 (due,),
@@ -1618,3 +1656,113 @@ def set_app_setting(
             """,
             (key, str(value), utc_now_iso()),
         )
+
+
+# ==========================================
+# Post Audit Log CRUD
+# ==========================================
+
+def _row_to_post_audit_event(row: sqlite3.Row) -> PostAuditEvent:
+    d = dict(row)
+    try:
+        changed_fields = json.loads(d.get("changed_fields_json") or "[]")
+    except Exception:
+        changed_fields = []
+    try:
+        before_state = json.loads(d.get("before_json") or "{}")
+    except Exception:
+        before_state = {}
+    try:
+        after_state = json.loads(d.get("after_json") or "{}")
+    except Exception:
+        after_state = {}
+    return PostAuditEvent(
+        id=d["id"],
+        post_id=d["post_id"],
+        card_id=d.get("card_id"),
+        actor_role=d["actor_role"],
+        action=d["action"],
+        changed_fields=changed_fields if isinstance(changed_fields, list) else [],
+        before_state=before_state if isinstance(before_state, dict) else {},
+        after_state=after_state if isinstance(after_state, dict) else {},
+        client_ip=d.get("client_ip"),
+        created_at=d["created_at"],
+    )
+
+
+def append_post_audit_event(
+    post_id: str,
+    actor_role: str,
+    action: str,
+    card_id: Optional[str] = None,
+    changed_fields: Optional[List[str]] = None,
+    before_state: Optional[Dict[str, Any]] = None,
+    after_state: Optional[Dict[str, Any]] = None,
+    client_ip: Optional[str] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> PostAuditEvent:
+    """Appends an immutable audit entry for a post/card mutation."""
+    event = PostAuditEvent(
+        id=uuid4().hex,
+        post_id=post_id,
+        card_id=card_id,
+        actor_role=actor_role,  # type: ignore[arg-type]
+        action=action,
+        changed_fields=list(changed_fields or []),
+        before_state=dict(before_state or {}),
+        after_state=dict(after_state or {}),
+        client_ip=client_ip,
+        created_at=utc_now_iso(),
+    )
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO post_audit_log (
+                id, post_id, card_id, actor_role, action,
+                changed_fields_json, before_json, after_json, client_ip, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.id,
+                event.post_id,
+                event.card_id,
+                event.actor_role,
+                event.action,
+                json.dumps(event.changed_fields, ensure_ascii=False),
+                json.dumps(event.before_state, ensure_ascii=False),
+                json.dumps(event.after_state, ensure_ascii=False),
+                event.client_ip,
+                event.created_at,
+            ),
+        )
+    return event
+
+
+def list_post_audit_events(
+    post_id: str,
+    limit: int = 50,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> List[PostAuditEvent]:
+    """Returns audit events for a post, newest first."""
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM post_audit_log WHERE post_id = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (post_id, max(1, int(limit))),
+        ).fetchall()
+    return [_row_to_post_audit_event(r) for r in rows]
+
+
+def get_post_audit_event(
+    event_id: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PostAuditEvent]:
+    """Fetches a single audit event by id."""
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM post_audit_log WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return _row_to_post_audit_event(row)
