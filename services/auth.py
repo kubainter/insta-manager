@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "insta_session"
 SESSION_VERSION = "v1"
+MIN_OPERATOR_TOKEN_LEN = 12
 MIN_TOKEN_LEN = 32
 
 _AGENT_SETTING_KEY = "agent_access_enabled"
@@ -132,21 +133,22 @@ def set_agent_access_enabled(enabled: bool) -> dict:
 def validate_auth_startup_config() -> None:
     """
     Fail-fast startup validation:
-    - In public mode, OPERATOR_API_TOKEN is mandatory and >= 32 chars.
+    - In public mode (or REQUIRE_AUTH_LOCAL=1), OPERATOR_API_TOKEN is mandatory and >= 12 chars
+      so the human operator can use a strong passphrase/password with special characters.
     - If AGENT_API_TOKEN is configured, it must be >= 32 chars and distinct from OPERATOR_API_TOKEN.
     """
     op_tok = get_operator_token()
     ag_tok = get_agent_token()
 
     if is_public_mode():
-        if not op_tok or len(op_tok) < MIN_TOKEN_LEN:
+        if not op_tok or len(op_tok) < MIN_OPERATOR_TOKEN_LEN:
             raise RuntimeError(
-                f"DEPLOYMENT_MODE=public requires OPERATOR_API_TOKEN with at least {MIN_TOKEN_LEN} characters."
+                f"DEPLOYMENT_MODE=public requires OPERATOR_API_TOKEN with at least {MIN_OPERATOR_TOKEN_LEN} characters."
             )
     elif is_auth_required():
-        if not op_tok or len(op_tok) < MIN_TOKEN_LEN:
+        if not op_tok or len(op_tok) < MIN_OPERATOR_TOKEN_LEN:
             raise RuntimeError(
-                f"REQUIRE_AUTH_LOCAL=1 requires OPERATOR_API_TOKEN with at least {MIN_TOKEN_LEN} characters."
+                f"REQUIRE_AUTH_LOCAL=1 requires OPERATOR_API_TOKEN with at least {MIN_OPERATOR_TOKEN_LEN} characters."
             )
 
     if ag_tok:
