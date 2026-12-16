@@ -112,6 +112,7 @@ from services.auth import (
     SESSION_COOKIE_NAME,
     check_agent_llm_quota,
     check_agent_upload_quota,
+    get_agent_quota_status,
     get_agent_token,
     get_client_ip,
     is_agent_access_enabled,
@@ -726,7 +727,12 @@ def api_create_card(
         raise HTTPException(status_code=403, detail="Agent może tworzyć wyłącznie robocze karty w ideas/preparing/studio.")
     card = create_card(card_in)
     # Auto-create linked post record with draft notes if provided
-    post = create_post(PostCreate(kanban_card_id=card.id, platform="instagram", draft_notes=card_in.draft_notes))
+    post = create_post(PostCreate(
+        kanban_card_id=card.id,
+        platform="instagram",
+        draft_notes=card_in.draft_notes,
+        is_test=card_in.is_test,
+    ))
     _append_audit(
         post,
         actor.role,
@@ -765,6 +771,8 @@ def api_update_card(
         or card_update.scheduled_for is not None
     ):
         raise HTTPException(status_code=403, detail="Agent może edytować wyłącznie niezatwierdzone robocze karty w ideas/preparing/studio.")
+    if existing.status == "published" or post.publish_status == "published":
+        raise HTTPException(status_code=409, detail="Opublikowana karta jest tylko do odczytu.")
 
     before = _audit_snapshot(post, existing)
     card = update_card(card_id, card_update)
@@ -989,6 +997,9 @@ def api_update_post(
                 detail = f"Pola zastrzeżone dla operatora: {', '.join(privileged)}."
             raise HTTPException(status_code=403, detail=detail)
 
+    if existing.publish_status == "published" or (card and card.status == "published"):
+        raise HTTPException(status_code=409, detail="Opublikowany post jest tylko do odczytu.")
+
     _validate_post_media_payload(update_data)
 
     # Handoff provenance is server-stamped; client-supplied author/time is never trusted.
@@ -1134,6 +1145,20 @@ def api_post_dry_run(
     post = get_post(post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
+    card = get_card(post.kanban_card_id)
+    if actor.role == "agent" and (
+        post.is_approved
+        or post.scheduled_for is not None
+        or not card
+        or card.scheduled_for is not None
+        or card.status not in AGENT_ALLOWED_STAGES
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Agent może uruchamiać dry-run wyłącznie na niezatwierdzonych szkicach w ideas/preparing/studio.",
+        )
+    if post.publish_status == "published" or (card and card.status == "published"):
+        raise HTTPException(status_code=409, detail="Post jest już opublikowany — symulacja dry-run jest zablokowana.")
 
     before = _audit_snapshot(post)
     preflight = _build_post_preflight(post)
@@ -1315,7 +1340,7 @@ async def api_bgg_search(q: str = ""):
 
 
 @app.get("/api/bgg/resolve")
-async def api_bgg_resolve(bgg_id: str):
+async def api_bgg_resolve(bgg_id: str, _actor: ActorContext = Depends(resolve_request_actor)):
     """Resolves a BGG thing id to a game context snapshot (geekdo JSON API)."""
     data = await bgg_client.resolve_game_geekdo(bgg_id)
     if not data:
@@ -2366,6 +2391,7 @@ def api_auth_login(payload: LoginPayload, request: Request):
             "expires_at": expires_at,
             "agent_access_enabled": is_agent_access_enabled(),
             "agent_configured": bool(get_agent_token()),
+            "quotas": get_agent_quota_status(ActorContext(role=role, auth_method="cookie")),
         }
     )
     resp.set_cookie(
@@ -2400,6 +2426,7 @@ def api_auth_me(request: Request):
         "auth_required": is_auth_required(),
         "agent_access_enabled": is_agent_access_enabled(),
         "agent_configured": bool(get_agent_token()),
+        "quotas": get_agent_quota_status(actor),
     }
 
 

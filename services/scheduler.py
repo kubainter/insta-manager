@@ -25,6 +25,7 @@ import httpx
 
 from core.db import (
     DEFAULT_DB_PATH,
+    append_post_audit_event,
     claim_due_scheduled_posts,
     count_posts_with_disabled_first_comment,
     count_recent_publishes,
@@ -103,6 +104,46 @@ PUBLISH_DAILY_LIMIT_ENV = "META_PUBLISH_DAILY_LIMIT"
 
 class MetaPublishRateLimitError(RuntimeError):
     """Rolling 24 h Meta publish cap reached — transient, retry next window."""
+
+
+def _scheduler_audit_snapshot(post: Post, card_status: Optional[str]) -> Dict[str, Any]:
+    return {
+        "external_id": post.external_id,
+        "permalink": post.permalink,
+        "published_at": post.published_at,
+        "publish_status": post.publish_status,
+        "publish_error": post.publish_error,
+        "scheduled_for": post.scheduled_for,
+        "is_approved": post.is_approved,
+        "is_test": post.is_test,
+        "card_status": card_status,
+    }
+
+
+def _append_scheduler_audit(
+    post_id: str,
+    action: str,
+    before_state: Dict[str, Any],
+    changed_fields: List[str],
+    db_path: Path | str,
+) -> None:
+    """Best-effort scheduler audit write; audit persistence must never change publish outcome."""
+    try:
+        final_post = get_post(post_id, db_path=db_path)
+        after_card = get_card(final_post.kanban_card_id, db_path=db_path) if final_post else None
+        if final_post:
+            append_post_audit_event(
+                final_post.id,
+                "system",
+                action,
+                card_id=final_post.kanban_card_id,
+                changed_fields=changed_fields,
+                before_state=before_state,
+                after_state=_scheduler_audit_snapshot(final_post, after_card.status if after_card else None),
+                db_path=db_path,
+            )
+    except Exception as audit_error:
+        logger.warning(f"Scheduler audit write failed for {post_id} ({action}, non-fatal): {audit_error}")
 
 
 def build_publish_media(post: Post) -> Tuple[Optional[str], bool, bool]:
@@ -414,6 +455,8 @@ class PublishScheduler:
                     logger.info(f"Skipping scheduled post {post.id}: not approved (gate)")
                     release_publish_claim(post.id, db_path=self.db_path)
                     return None
+                before_card = get_card(post.kanban_card_id, db_path=self.db_path)
+                before_state = _scheduler_audit_snapshot(post, before_card.status if before_card else None)
                 if self._is_over_grace(post):
                     msg = (
                         f"Post pominięty — zaplanowany na {post.scheduled_for}, "
@@ -422,10 +465,24 @@ class PublishScheduler:
                     )
                     logger.warning(f"Scheduled post {post.id} missed its window.")
                     set_post_publish_error(post.id, msg, db_path=self.db_path)
+                    _append_scheduler_audit(
+                        post.id,
+                        "publish_failed",
+                        before_state,
+                        ["publish_status", "publish_error", "scheduled_for"],
+                        self.db_path,
+                    )
                     await send_alert(f"⚠️ Insta Manager: {msg}")
                     return None
                 try:
                     await self._publish_one(post)
+                    _append_scheduler_audit(
+                        post.id,
+                        "publish",
+                        before_state,
+                        ["external_id", "permalink", "published_at", "publish_status", "scheduled_for", "card_status"],
+                        self.db_path,
+                    )
                 except MetaPublishRateLimitError as e:
                     # Transient: keep the post armed — the rolling window frees
                     # itself and the next tick will publish it automatically.
@@ -465,6 +522,13 @@ class PublishScheduler:
                         return None
                     logger.warning(f"Scheduled publish of {post.id} failed: {e}")
                     set_post_publish_error(post.id, str(e), db_path=self.db_path)
+                    _append_scheduler_audit(
+                        post.id,
+                        "publish_failed",
+                        before_state,
+                        ["publish_status", "publish_error", "scheduled_for"],
+                        self.db_path,
+                    )
                     await send_alert(
                         f"❌ Insta Manager: publikacja {post.id} nie powiodła — {e}"
                     )

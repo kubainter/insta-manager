@@ -516,9 +516,9 @@ def create_post(post_in: PostCreate, db_path: Path | str = DEFAULT_DB_PATH) -> P
         INSERT INTO posts (
             id, kanban_card_id, platform, publish_targets, caption, draft_notes, generated_caption,
             hook_type, media_paths, thumbnail_url, is_approved, published_at,
-            bgg_hotness_rank, created_at, updated_at
+            bgg_hotness_rank, is_test, created_at, updated_at
         ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?
         )
         """, (
             post_id,
@@ -533,6 +533,7 @@ def create_post(post_in: PostCreate, db_path: Path | str = DEFAULT_DB_PATH) -> P
             post_in.thumbnail_url,
             1 if post_in.is_approved else 0,
             post_in.bgg_hotness_rank,
+            1 if post_in.is_test else 0,
             now,
             now,
         ))
