@@ -44,6 +44,10 @@ def test_public_mode_refuses_startup_without_valid_operator_token(monkeypatch):
     with pytest.raises(RuntimeError, match="OPERATOR_API_TOKEN"):
         validate_auth_startup_config()
 
+    # Human operator passwords with >= 12 chars and special characters are accepted
+    monkeypatch.setenv("OPERATOR_API_TOKEN", "Str0ng!Pass#9")
+    validate_auth_startup_config()
+
     monkeypatch.setenv("OPERATOR_API_TOKEN", OP_TOKEN)
     monkeypatch.setenv("AGENT_API_TOKEN", OP_TOKEN)
     with pytest.raises(RuntimeError, match="must not equal"):
