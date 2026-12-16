@@ -988,11 +988,17 @@ class LLMCopywriter(LLMCopywriterContract):
     def _threads_fallback(cls, caption: str) -> str:
         """Drops the hashtag block, then trims to the last sentence ≤500 chars."""
         body = (caption or "").strip()
-        while True:
-            trimmed = re.sub(r"(?:^|\s+)#[\wąćęłńóśźż]+$", "", body).rstrip()
-            if trimmed == body:
+        while body:
+            idx = body.rfind("#")
+            if idx < 0:
                 break
-            body = trimmed
+            if idx > 0 and not body[idx - 1].isspace():
+                break
+            tail = body[idx + 1 :]
+            if tail and all(ch.isalnum() or ch == "_" for ch in tail):
+                body = body[:idx].rstrip()
+            else:
+                break
         if len(body) <= cls.THREADS_LIMIT:
             return body
         cut = body[: cls.THREADS_LIMIT - 1]

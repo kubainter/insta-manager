@@ -3076,9 +3076,10 @@ def api_render_copy_mockup(payload: MockupPreviewPayload):
     feed_pil = None
     if payload.image_path:
         safe_image_path = _safe_media_path_or_400(payload.image_path)
-        if os.path.isfile(str(safe_image_path)):
+        norm_img = os.path.normpath(str(safe_image_path))
+        if norm_img.startswith(os.path.normpath(os.getcwd()) + os.sep) and os.path.isfile(norm_img):
             try:
-                feed_pil = Image.open(safe_image_path)
+                feed_pil = Image.open(norm_img)
             except Exception:
                 pass
     if feed_pil is None and game and game.image_local_path and Path(game.image_local_path).exists():
@@ -3132,9 +3133,10 @@ def api_export_post(
     feed_pil = None
     if payload.feed_image_path:
         safe_feed_path = _safe_media_path_or_400(payload.feed_image_path)
-        if os.path.isfile(str(safe_feed_path)):
+        norm_feed = os.path.normpath(str(safe_feed_path))
+        if norm_feed.startswith(os.path.normpath(os.getcwd()) + os.sep) and os.path.isfile(norm_feed):
             try:
-                feed_pil = Image.open(safe_feed_path)
+                feed_pil = Image.open(norm_feed)
             except Exception:
                 pass
     elif post.thumbnail_url:
@@ -3157,9 +3159,10 @@ def api_export_post(
     story_pil = None
     if payload.story_image_path:
         safe_story_path = _safe_media_path_or_400(payload.story_image_path)
-        if os.path.isfile(str(safe_story_path)):
+        norm_story = os.path.normpath(str(safe_story_path))
+        if norm_story.startswith(os.path.normpath(os.getcwd()) + os.sep) and os.path.isfile(norm_story):
             try:
-                story_pil = Image.open(safe_story_path)
+                story_pil = Image.open(norm_story)
             except Exception:
                 pass
 
