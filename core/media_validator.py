@@ -100,14 +100,25 @@ def resolve_safe_media_path(raw_path: str) -> Path:
     if not candidate.is_absolute():
         candidate = Path.cwd() / candidate
 
-    try:
-        resolved = candidate.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"Media path cannot be resolved safely: {exc}") from exc
-
+    norm_str = os.path.normpath(str(candidate))
+    matched_root: Optional[Path] = None
     for root in allowed_media_roots():
-        if resolved.is_relative_to(root):
-            return resolved
+        root_str = os.path.normpath(str(root))
+        if norm_str == root_str or norm_str.startswith(root_str + os.sep):
+            matched_root = root
+            break
+    if matched_root is None:
+        raise ValueError("Media path is outside allowed media roots")
+
+    try:
+        resolved = Path(os.path.realpath(norm_str))
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Media path cannot be resolved safely") from exc
+
+    resolved_root_str = os.path.realpath(str(matched_root))
+    resolved_str = str(resolved)
+    if resolved_str == resolved_root_str or resolved_str.startswith(resolved_root_str + os.sep):
+        return resolved
     raise ValueError("Media path is outside allowed media roots")
 
 

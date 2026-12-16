@@ -72,9 +72,10 @@ def sanitize_llm_artifacts(text: str) -> Tuple[str, List[str]]:
         out = cleaned
 
     # Dashes: em-dash (—), en-dash (–), and double/triple hyphens (--)
-    cleaned = re.sub(r"\s*(?:--+|—|–)\s*", " - ", out)
+    cleaned = re.sub(r"--+|—|–", " - ", out)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     # Avoid clumsy ', - ' or '. - ' constructs
-    cleaned = re.sub(r"([,.;:!?])\s*-\s*", r"\1 ", cleaned)
+    cleaned = re.sub(r"([,.;:!?])[ \t]*-[ \t]*", r"\1 ", cleaned)
     if cleaned != out:
         applied.append("dashes")
         out = cleaned

@@ -3076,7 +3076,7 @@ def api_render_copy_mockup(payload: MockupPreviewPayload):
     feed_pil = None
     if payload.image_path:
         safe_image_path = _safe_media_path_or_400(payload.image_path)
-        if safe_image_path.exists():
+        if os.path.isfile(str(safe_image_path)):
             try:
                 feed_pil = Image.open(safe_image_path)
             except Exception:
@@ -3130,11 +3130,13 @@ def api_export_post(
 
     # Load images if provided
     feed_pil = None
-    if payload.feed_image_path and Path(payload.feed_image_path).exists():
-        try:
-            feed_pil = Image.open(payload.feed_image_path)
-        except Exception:
-            pass
+    if payload.feed_image_path:
+        safe_feed_path = _safe_media_path_or_400(payload.feed_image_path)
+        if os.path.isfile(str(safe_feed_path)):
+            try:
+                feed_pil = Image.open(safe_feed_path)
+            except Exception:
+                pass
     elif post.thumbnail_url:
         local_p = Path(post.thumbnail_url.lstrip("/"))
         if local_p.exists():
@@ -3153,11 +3155,13 @@ def api_export_post(
                     pass
 
     story_pil = None
-    if payload.story_image_path and Path(payload.story_image_path).exists():
-        try:
-            story_pil = Image.open(payload.story_image_path)
-        except Exception:
-            pass
+    if payload.story_image_path:
+        safe_story_path = _safe_media_path_or_400(payload.story_image_path)
+        if os.path.isfile(str(safe_story_path)):
+            try:
+                story_pil = Image.open(safe_story_path)
+            except Exception:
+                pass
 
     export_res = export_pipeline.export_post_package(
         post=post,
