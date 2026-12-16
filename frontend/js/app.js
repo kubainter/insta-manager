@@ -100,35 +100,48 @@ const app = createApp({
       { key: 'studio', label: 'Studio' },
     ];
     const getStageLabel = (status) => STAGE_LABELS[status] || status || 'Nieznany';
-    const getPrevStage = (status) => {
+    const AGENT_STAGES = ['ideas', 'preparing', 'studio'];
+    const canEditCard = (card) => {
+      if (!card || card.status === 'published' || card.post?.publish_status === 'published') return false;
+      if (isAgent.value) {
+        return AGENT_STAGES.includes(card.status) && !card.post?.is_approved && !card.post?.scheduled_for && !card.scheduled_for;
+      }
+      return true;
+    };
+    const getPrevStage = (status, card = null) => {
+      if (card && !canEditCard(card)) return null;
       if (status === 'published') return null;
+      if (isAgent.value && !AGENT_STAGES.includes(status)) return null;
       const idx = kanbanColumns.findIndex((c) => c.key === status);
       return idx > 0 ? kanbanColumns[idx - 1].key : null;
     };
-    const getNextStage = (status) => {
+    const getNextStage = (status, card = null) => {
+      if (card && !canEditCard(card)) return null;
       if (status === 'published') return null;
+      if (isAgent.value && !AGENT_STAGES.includes(status)) return null;
+      if (isAgent.value && status === 'studio') return null;
       const idx = kanbanColumns.findIndex((c) => c.key === status);
       return idx >= 0 && idx < kanbanColumns.length - 1 ? kanbanColumns[idx + 1].key : null;
     };
     const stepCardStage = async (card, direction) => {
-      if (!card || card.status === 'published') return;
-      const target = direction < 0 ? getPrevStage(card.status) : getNextStage(card.status);
+      if (!card || !canEditCard(card)) return;
+      const target = direction < 0 ? getPrevStage(card.status, card) : getNextStage(card.status, card);
       if (!target) return;
       await moveCard(card.id, target);
     };
+    const HANDOFF_META = {
+      ready_for_review: { label: 'Gotowe do przeglądu', shortLabel: 'Do przeglądu', cls: 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' },
+      blocked_needs_decision: { label: 'Zablokowane — potrzebuję decyzji', shortLabel: 'Potrzebuję decyzji', cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' },
+      needs_decision: { label: 'Zablokowane — potrzebuję decyzji', shortLabel: 'Potrzebuję decyzji', cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' },
+      propose_discard: { label: 'Do odrzucenia', shortLabel: 'Do odrzucenia', cls: 'bg-rose-500/15 text-rose-400 border border-rose-500/30' },
+      reject: { label: 'Do odrzucenia', shortLabel: 'Do odrzucenia', cls: 'bg-rose-500/15 text-rose-400 border border-rose-500/30' },
+    };
     const getHandoffBadge = (card) => {
       const state = card?.handoff_state || card?.post?.handoff_state || null;
-      if (state === 'ready_for_review') {
-        return { label: 'Do przeglądu', cls: 'bg-ig-faint text-ig-bright' };
-      }
-      if (state === 'needs_decision') {
-        return { label: 'Potrzebuję decyzji', cls: 'bg-amber-500/15 text-amber-300' };
-      }
-      if (state === 'reject') {
-        return { label: 'Do odrzucenia', cls: 'bg-rose-500/15 text-rose-400' };
-      }
-      return null;
+      const hit = state ? HANDOFF_META[state] : null;
+      return hit ? { label: hit.shortLabel, fullLabel: hit.label, cls: hit.cls } : null;
     };
+    const getHandoffLabel = (state) => (state && HANDOFF_META[state] ? HANDOFF_META[state].label : 'Brak statusu (szkic w toku)');
 
     // Plan 017: Inbound Instagram comments (detail view + Kanban unread counts)
     const postComments = ref([]);
@@ -160,7 +173,9 @@ const app = createApp({
           const data = await res.json();
           postComments.value = data.comments || [];
         }
-        await apiFetch(`/api/posts/${postId}/comments/mark-read`, { method: 'POST' });
+        if (!isAgent.value) {
+          await apiFetch(`/api/posts/${postId}/comments/mark-read`, { method: 'POST' });
+        }
         if (cardUnread.value[postId]) {
           const next = { ...cardUnread.value };
           delete next[postId];
@@ -253,6 +268,7 @@ const app = createApp({
     const newCardTitle = ref('');
     const newCardGameId = ref('');
     const newCardDraftNotes = ref('');
+    const newCardIsTest = ref(false);
 
     const findCardById = (cardId) => {
       for (const key of Object.keys(boardColumns.value)) {
@@ -307,19 +323,26 @@ const app = createApp({
         kanbanColumns.forEach(col => {
           const el = document.getElementById('kanban-col-' + col.key);
           if (!el) return;
+          const agentColumnLocked = isAgent.value && !AGENT_STAGES.includes(col.key);
           const s = new Sortable(el, {
-            group: 'kanban-pipeline',
-            filter: 'button, select, input, textarea',
+            group: agentColumnLocked
+              ? { name: 'kanban-pipeline', pull: false, put: false }
+              : 'kanban-pipeline',
+            sort: !agentColumnLocked,
+            filter: 'button, select, input, textarea, .kanban-card-locked',
             preventOnFilter: false,
             animation: 150,
             ghostClass: 'opacity-40',
             chosenClass: 'border-brand-gold',
             dragClass: 'shadow-2xl',
-            draggable: '.kanban-card',
+            draggable: '.kanban-card:not(.kanban-card-locked)',
             onMove: (evt) => {
               const targetCol = evt.to.getAttribute('data-col');
               const cardId = evt.dragged.getAttribute('data-card-id');
-              const msg = moveGateMessage(findCardById(cardId), targetCol);
+              const card = findCardById(cardId);
+              if (card && !canEditCard(card)) return false;
+              if (isAgent.value && (!AGENT_STAGES.includes(targetCol) || (card && !AGENT_STAGES.includes(card.status)))) return false;
+              const msg = moveGateMessage(card, targetCol);
               if (msg) {
                 gateToast(`Nie można: ${msg}`);
                 return false;
@@ -387,6 +410,7 @@ const app = createApp({
       newCardTitle.value = '';
       newCardGameId.value = '';
       newCardDraftNotes.value = '';
+      newCardIsTest.value = false;
       showNewCardModal.value = true;
     };
 
@@ -401,6 +425,7 @@ const app = createApp({
             board_game_id: newCardGameId.value || null,
             status: 'ideas',
             draft_notes: newCardDraftNotes.value.trim() || null,
+            is_test: !!newCardIsTest.value,
           }),
         });
         const createdCard = await res.json();
@@ -543,6 +568,19 @@ const app = createApp({
       try {
         const d = new Date(isoStr);
         return d.toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      } catch {
+        return isoStr;
+      }
+    };
+    const formatDateTimeWithSeconds = (isoStr) => {
+      if (!isoStr) return '';
+      try {
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return isoStr;
+        return d.toLocaleString('pl-PL', {
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit',
+        });
       } catch {
         return isoStr;
       }
@@ -897,6 +935,47 @@ const app = createApp({
       }
     };
 
+    const AUDIT_ACTION_LABELS = {
+      card_created: 'Utworzono kartę',
+      card_updated: 'Zaktualizowano kartę',
+      post_updated: 'Zaktualizowano post',
+      stage_moved: 'Zmieniono etap',
+      dry_run: 'Symulacja (Dry-run)',
+      approved: 'Zatwierdzono post',
+      unapproved: 'Cofnięto zatwierdzenie',
+      auto_unapproved_on_edit: 'Auto-cofnięcie zatwierdzenia po edycji',
+      scheduled: 'Zaplanowano publikację',
+      unscheduled: 'Anulowano harmonogram',
+      publish_started: 'Rozpoczęto publikację',
+      publish: 'Opublikowano post',
+      publish_failed: 'Błąd publikacji',
+      reverted: 'Przywrócono wersję',
+    };
+    const getAuditActionLabel = (action) => AUDIT_ACTION_LABELS[action] || action || 'Nieznane zdarzenie';
+    const formatAuditEventDetail = (ev) => {
+      const before = ev?.before_state || {};
+      const after = ev?.after_state || {};
+      const parts = [];
+      if ((before.card_status || after.card_status) && before.card_status !== after.card_status) {
+        const from = before.card_status ? getStageLabel(before.card_status) : '—';
+        const to = after.card_status ? getStageLabel(after.card_status) : '—';
+        parts.push(`Etap: ${from} → ${to}`);
+      }
+      if (after.handoff_state && before.handoff_state !== after.handoff_state) {
+        parts.push(`Handoff: ${getHandoffLabel(after.handoff_state)}`);
+      }
+      if (ev?.action === 'dry_run' && after.last_dry_run) {
+        parts.push(`Dry-run: ${after.last_dry_run.ok ? 'OK' : 'wykryto problemy'}`);
+      }
+      if (ev?.action === 'publish_failed' && after.publish_error) {
+        parts.push(`Błąd: ${after.publish_error}`);
+      }
+      if (ev?.action === 'publish' && after.permalink) {
+        parts.push('Permalink zapisany po publikacji');
+      }
+      return parts.join(' · ');
+    };
+
     const loadAuditLog = async (postId) => {
       const id = postId || activeKanbanCard.value?.post?.id;
       if (!id) { auditEvents.value = []; return; }
@@ -1197,6 +1276,8 @@ const app = createApp({
       } catch (err) {
         console.error('Upload error:', err);
         showToast('Błąd podczas wgrywania zdjęcia');
+      } finally {
+        await refreshAuthQuotas();
       }
     };
 
@@ -1879,6 +1960,7 @@ const app = createApp({
         console.error('Error generating hooks:', err);
       } finally {
         isGeneratingHooks.value = false;
+        await refreshAuthQuotas();
       }
     };
 
@@ -1949,6 +2031,8 @@ const app = createApp({
         }
       } catch (err) {
         console.error('Error composing caption:', err);
+      } finally {
+        await refreshAuthQuotas();
       }
     };
 
@@ -2194,6 +2278,8 @@ const app = createApp({
       } catch (err) {
         console.error('Błąd syntezy AI:', err);
         showToast('Błąd połączenia z modułem syntezy AI.');
+      } finally {
+        await refreshAuthQuotas();
       }
     };
 
@@ -2474,6 +2560,7 @@ const app = createApp({
         showToast('Błąd podczas dodawania pomysłów');
       } finally {
         isPopulatingIdeas.value = false;
+        await refreshAuthQuotas();
       }
     };
 
@@ -2943,13 +3030,22 @@ const app = createApp({
     // Plan 010 Phase B: Cookie-based auth state (zero localStorage secrets)
     const authState = ref({
       checked: false,
-      authenticated: true,
-      role: 'admin',
+      authenticated: false,
+      role: null,
       auth_required: false,
       expires_at: null,
       agent_access_enabled: false,
       agent_configured: false,
+      quotas: null,
     });
+    const isAgent = computed(() => authState.value.role === 'agent');
+    const visibleMoveColumns = computed(() => isAgent.value ? kanbanColumns.filter(c => AGENT_STAGES.includes(c.key)) : kanbanColumns);
+    const moveColumnsForCard = (card) => {
+      const base = visibleMoveColumns.value;
+      if (!isAgent.value || !card || AGENT_STAGES.includes(card.status)) return base;
+      const current = kanbanColumns.find(c => c.key === card.status);
+      return current && !base.some(c => c.key === current.key) ? [current, ...base] : base;
+    };
     const loginUsername = ref('');
     const loginPassword = ref('');
     const loginError = ref('');
@@ -2978,6 +3074,7 @@ const app = createApp({
             expires_at: data.expires_at || null,
             agent_access_enabled: !!data.agent_access_enabled,
             agent_configured: !!data.agent_configured,
+            quotas: data.quotas || null,
           };
           return !!data.authenticated;
         }
@@ -2992,13 +3089,21 @@ const app = createApp({
       return false;
     };
 
+    const refreshAuthQuotas = async () => {
+      if (isAgent.value) {
+        await checkAuthMe();
+      }
+    };
+
     const loadInitialData = async () => {
       await fetchKanban();
       await fetchGames();
       await fetchHotness();
       await fetchForumThreads();
-      await fetchPublishers();
-      await fetchSignatures();
+      if (!isAgent.value) {
+        await fetchPublishers();
+        await fetchSignatures();
+      }
       await fetchExports();
       if (authState.value.role !== 'agent') {
         await fetchMetaStatus();
@@ -3037,6 +3142,7 @@ const app = createApp({
           expires_at: data.expires_at || null,
           agent_access_enabled: !!data.agent_access_enabled,
           agent_configured: !!data.agent_configured,
+          quotas: data.quotas || null,
         };
         await loadInitialData();
       } catch (err) {
@@ -3055,7 +3161,26 @@ const app = createApp({
         checked: true,
         authenticated: false,
         role: null,
+        quotas: null,
       };
+      boardColumns.value = { ideas: [], preparing: [], studio: [], approved: [], scheduled: [], published: [] };
+      activeKanbanCard.value = null;
+      games.value = [];
+      publishers.value = [];
+      signatures.value = [];
+      forumThreads.value = [];
+      exportedPackages.value = [];
+      showNewCardModal.value = false;
+      showEditCardModal.value = false;
+      showHealthModal.value = false;
+      auditEvents.value = [];
+      auditLogOpen.value = false;
+      auditStatusText.value = '';
+      postComments.value = [];
+      preflightData.value = null;
+      dryRunResult.value = null;
+      handoffNoteInput.value = '';
+      handoffStatusText.value = '';
       loginPassword.value = '';
       loginError.value = '';
     };
@@ -3147,6 +3272,7 @@ const app = createApp({
       newCardTitle,
       newCardGameId,
       newCardDraftNotes,
+      newCardIsTest,
       openNewCardModal,
       submitNewCard,
       showEditCardModal,
@@ -3351,7 +3477,16 @@ const app = createApp({
       getPrevStage,
       getNextStage,
       stepCardStage,
+      isAgent,
+      canEditCard,
+      visibleMoveColumns,
+      moveColumnsForCard,
+      refreshAuthQuotas,
       getHandoffBadge,
+      getHandoffLabel,
+      formatDateTimeWithSeconds,
+      getAuditActionLabel,
+      formatAuditEventDetail,
 
       // Plan 017: Inbound IG comments
       postComments,

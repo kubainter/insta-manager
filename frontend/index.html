@@ -124,6 +124,13 @@
 
   <div id="app" v-cloak class="flex-1 flex flex-col">
 
+    <div
+      v-if="!authState.checked"
+      class="fixed inset-0 z-[100] bg-canvas flex items-center justify-center text-xs text-neutral-400"
+      role="status"
+      data-testid="auth-checking"
+    >Weryfikacja sesji…</div>
+
     <!-- Plan 010 Phase B: Standard DOM Login Gate (no Basic Auth popup, Secure Vault compatible) -->
     <div
       v-if="authState.checked && !authState.authenticated"
@@ -186,6 +193,7 @@
       </div>
     </div>
 
+    <template v-if="authState.checked && authState.authenticated">
     <!-- Top Navigation Header -->
     <header class="border-b border-subtle bg-canvas/95 backdrop-blur-md sticky top-0 z-50">
       <div class="max-w-[1600px] 2xl:max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 lg:h-16 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
@@ -269,7 +277,10 @@
                 : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
             ]"
           >
-            {{ authState.role === 'agent' ? 'TRYB ASYSTENTA — edycja szkiców do etapu Studio' : 'ADMIN' }}
+            {{ authState.role === 'agent' ? 'TRYB ASYSTENTA — edycja szkiców do etapu Studio' : 'ADMIN' }}<span
+              v-if="isAgent && authState.quotas"
+              data-testid="agent-quota-readout"
+            > · LLM: {{ authState.quotas.llm.remaining }}/{{ authState.quotas.llm.limit }} · Upload: {{ authState.quotas.upload.remaining }}/{{ authState.quotas.upload.limit }}</span>
           </span>
           <button
             v-if="authState.role === 'admin' && authState.agent_configured"
@@ -323,6 +334,7 @@
             <span v-else class="text-xs text-neutral-400 italic">
               (brak przypisanej gry)
             </span>
+            <span v-if="activeKanbanCard.post && activeKanbanCard.post.is_test" data-testid="card-test-badge" class="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">TEST</span>
           </div>
         </div>
 
@@ -369,7 +381,7 @@
             Pipeline
           </button>
           <button 
-            v-if="activeKanbanCard.post && !activeKanbanCard.post.is_approved"
+            v-if="!isAgent && activeKanbanCard.post && !activeKanbanCard.post.is_approved"
             @click="approveActiveCard"
             class="px-3.5 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 font-semibold text-xs transition"
             title="Zatwierdź post do publikacji"
@@ -377,7 +389,7 @@
             Zatwierdź
           </button>
           <button 
-            v-if="activeKanbanCard.post && activeKanbanCard.post.is_approved"
+            v-if="!isAgent && activeKanbanCard.post && activeKanbanCard.post.is_approved"
             @click="exportActiveCard"
             class="px-3.5 py-1.5 rounded-full bg-ig hover:bg-ig-hover text-white font-semibold text-xs transition"
             title="Wygeneruj pakiet publikacyjny dla tego posta"
@@ -462,7 +474,8 @@
                 :key="card.id"
                 :data-card-id="card.id"
                 :class="[
-                  'kanban-card cursor-grab active:cursor-grabbing bg-elevated rounded-xl p-3.5 transition group relative flex flex-col justify-between',
+                  'kanban-card bg-elevated rounded-xl p-3.5 transition group relative flex flex-col justify-between',
+                  canEditCard(card) ? 'cursor-grab active:cursor-grabbing' : 'cursor-default kanban-card-locked',
                   (activeKanbanCard && activeKanbanCard.id === card.id) 
                     ? 'ig-ring' 
                     : 'border border-subtle hover:border-neutral-600'
@@ -483,6 +496,7 @@
                     <h3 class="text-xs font-semibold text-neutral-100 line-clamp-2 leading-snug">{{ card.title }}</h3>
                     <div class="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 group-focus-within:opacity-100 transition">
                       <button 
+                        v-if="canEditCard(card)"
                         @click="openEditCardModal(card)" 
                         class="text-neutral-400 hover:text-ig-bright p-1.5 rounded-lg transition"
                         title="Edytuj pomysł (Notatki, Tytuł, Gra)" aria-label="Edytuj pomysł"
@@ -498,6 +512,7 @@
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
                       </button>
                       <button 
+                        v-if="!isAgent"
                         @click="deleteCard(card.id)" 
                         class="text-neutral-400 hover:text-rose-400 p-1.5 rounded-lg transition"
                         title="Usuń kartę" aria-label="Usuń kartę"
@@ -536,6 +551,7 @@
 
                   <!-- Compact Status Strip (scan state only) -->
                   <div class="flex flex-wrap items-center gap-1.5 mb-2.5 text-xs">
+                    <span v-if="card.post && card.post.is_test" data-testid="card-test-badge" class="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">TEST</span>
                     <span
                       :title="(card.post && card.post.draft_notes) ? 'Notatki zapisane' : 'Brak notatek'"
                       :class="['inline-flex items-center gap-1 px-2 py-0.5 rounded-full', (card.post && card.post.draft_notes) ? 'bg-emerald-500/10 text-emerald-400' : 'bg-subtle text-neutral-400']"
@@ -634,7 +650,7 @@
                     </div>
 
                     <!-- Approve button if ready -->
-                    <div v-if="card.post && !card.post.is_approved && (card.post.thumbnail_url || card.post.generated_caption)">
+                    <div v-if="!isAgent && card.post && !card.post.is_approved && (card.post.thumbnail_url || card.post.generated_caption)">
                       <button
                         type="button"
                         @click="approveCard(card)"
@@ -645,7 +661,7 @@
                     </div>
 
                     <!-- Export button if approved -->
-                    <div v-if="card.status === 'approved' || (card.post && card.post.is_approved)">
+                    <div v-if="!isAgent && (card.status === 'approved' || (card.post && card.post.is_approved))">
                       <button
                         type="button"
                         @click="exportCard(card)"
@@ -656,7 +672,7 @@
                     </div>
 
                     <!-- Publish targets + manual publish (human-approved gate) -->
-                    <div v-if="card.status !== 'published' && card.post && card.post.is_approved" class="space-y-1.5">
+                    <div v-if="!isAgent && card.status !== 'published' && card.post && card.post.is_approved" class="space-y-1.5">
                       <div class="text-xs font-semibold text-neutral-400">Publikuj na</div>
                       <div class="grid grid-cols-3 gap-1 text-xs">
                         <label v-for="target in [{id:'instagram', label:'Instagram'}, {id:'facebook', label:'Facebook'}, {id:'threads', label:'Threads'}]" :key="target.id" class="flex items-center gap-1.5 rounded-lg bg-canvas border border-subtle px-2 py-1.5 cursor-pointer hover:border-neutral-500">
@@ -676,7 +692,7 @@
                     </div>
 
                     <!-- Auto-publish scheduling (local scheduler — fires when due + approved) -->
-                    <div v-if="card.status !== 'published' && card.post && card.post.is_approved">
+                    <div v-if="!isAgent && card.status !== 'published' && card.post && card.post.is_approved">
                       <div
                         v-if="card.post.scheduled_for"
                         class="flex items-center justify-between gap-1.5 text-xs text-ig-bright bg-ig-faint rounded-lg px-2 py-1.5"
@@ -771,8 +787,8 @@
                       type="button"
                       data-testid="card-step-prev"
                       @click="stepCardStage(card, -1)"
-                      :disabled="!getPrevStage(card.status)"
-                      :aria-label="getPrevStage(card.status) ? ('Przenieś kartę ' + card.title + ' do etapu ' + getStageLabel(getPrevStage(card.status))) : ('Nie można cofnąć karty ' + card.title)"
+                      :disabled="!getPrevStage(card.status, card)"
+                      :aria-label="getPrevStage(card.status, card) ? ('Przenieś kartę ' + card.title + ' do etapu ' + getStageLabel(getPrevStage(card.status, card))) : ('Nie można cofnąć karty ' + card.title)"
                       class="px-2 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed truncate"
                     >
                       ← Cofnij etap
@@ -781,8 +797,8 @@
                       type="button"
                       data-testid="card-step-next"
                       @click="stepCardStage(card, 1)"
-                      :disabled="!getNextStage(card.status)"
-                      :aria-label="getNextStage(card.status) ? ('Przenieś kartę ' + card.title + ' do etapu ' + getStageLabel(getNextStage(card.status))) : ('Nie można przekazać dalej karty ' + card.title)"
+                      :disabled="!getNextStage(card.status, card)"
+                      :aria-label="getNextStage(card.status, card) ? ('Przenieś kartę ' + card.title + ' do etapu ' + getStageLabel(getNextStage(card.status, card))) : ('Nie można przekazać dalej karty ' + card.title)"
                       class="px-2 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed truncate"
                     >
                       Przekaż dalej →
@@ -794,15 +810,17 @@
                       aria-label="Przenieś kartę do innej kolumny"
                       :value="card.status"
                       @change="moveCard(card.id, $event.target.value)"
-                      :disabled="card.status === 'published'"
-                      :title="card.status === 'published' ? 'Opublikowanej karty nie można cofnąć' : ''"
+                      :disabled="!canEditCard(card)"
+                      :title="!canEditCard(card) ? 'Karta jest poza strefą edycji' : ''"
                       class="flex-1 min-w-0 bg-canvas text-xs text-neutral-300 rounded-lg border border-subtle px-2 py-1.5 focus:outline-none focus:border-ig-bright disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      <option v-for="c in kanbanColumns" :value="c.key">{{ c.title }}</option>
+                      <option v-for="c in moveColumnsForCard(card)" :key="c.key" :value="c.key">{{ c.title }}</option>
                     </select>
 
                     <button
                       type="button"
+                      v-if="!isAgent"
+                      :disabled="card.status === 'published'"
                       @click="postponeCard(card.id)"
                       title="Przesuń zaplanowaną datę o 24 godziny"
                       aria-label="Przesuń zaplanowaną datę o 24 godziny"
@@ -878,7 +896,7 @@
           </div>
 
           <!-- Explicit Non-DnD Stage Controls in Studio Header -->
-          <div v-if="activeKanbanCard.status !== 'published'" class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-subtle">
+          <div v-if="canEditCard(activeKanbanCard)" class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-subtle">
             <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Etapy pracy w Studio">
               <button
                 v-for="pill in studioStagePills"
@@ -902,8 +920,8 @@
                 type="button"
                 data-testid="studio-step-prev"
                 @click="stepCardStage(activeKanbanCard, -1)"
-                :disabled="!getPrevStage(activeKanbanCard.status)"
-                :aria-label="getPrevStage(activeKanbanCard.status) ? ('Przenieś kartę ' + activeKanbanCard.title + ' do etapu ' + getStageLabel(getPrevStage(activeKanbanCard.status))) : ('Nie można cofnąć karty ' + activeKanbanCard.title)"
+                :disabled="!getPrevStage(activeKanbanCard.status, activeKanbanCard)"
+                :aria-label="getPrevStage(activeKanbanCard.status, activeKanbanCard) ? ('Przenieś kartę ' + activeKanbanCard.title + ' do etapu ' + getStageLabel(getPrevStage(activeKanbanCard.status, activeKanbanCard))) : ('Nie można cofnąć karty ' + activeKanbanCard.title)"
                 class="px-2.5 py-1.5 rounded-lg bg-elevated hover:bg-subtle text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 ← Cofnij etap
@@ -912,8 +930,8 @@
                 type="button"
                 data-testid="studio-step-next"
                 @click="stepCardStage(activeKanbanCard, 1)"
-                :disabled="!getNextStage(activeKanbanCard.status)"
-                :aria-label="getNextStage(activeKanbanCard.status) ? ('Przenieś kartę ' + activeKanbanCard.title + ' do etapu ' + getStageLabel(getNextStage(activeKanbanCard.status))) : ('Nie można przekazać dalej karty ' + activeKanbanCard.title)"
+                :disabled="!getNextStage(activeKanbanCard.status, activeKanbanCard)"
+                :aria-label="getNextStage(activeKanbanCard.status, activeKanbanCard) ? ('Przenieś kartę ' + activeKanbanCard.title + ' do etapu ' + getStageLabel(getNextStage(activeKanbanCard.status, activeKanbanCard))) : ('Nie można przekazać dalej karty ' + activeKanbanCard.title)"
                 class="px-2.5 py-1.5 rounded-lg bg-elevated hover:bg-subtle text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 Przekaż dalej →
@@ -959,7 +977,7 @@
                 </div>
               </div>
               <p class="text-xs text-neutral-200 whitespace-pre-line">{{ c.text }}</p>
-              <div class="flex items-center gap-2">
+              <div v-if="!isAgent" class="flex items-center gap-2">
                 <input
                   type="text"
                   v-model="replyDrafts[c.comment_id]"
@@ -1307,28 +1325,31 @@
                   Ostatni wpis: {{ String(activeKanbanCard.post.operator_note_author).toUpperCase() }} · {{ (activeKanbanCard.post.operator_note_at || '').slice(0, 16).replace('T', ' ') }}
                 </span>
               </div>
-              <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
-              <textarea
-                id="studio-operator-note"
-                v-model="handoffNoteInput"
-                rows="3"
-                maxlength="1000"
-                placeholder="Co sprawdzono, dlaczego szkic jest gotowy lub jakiej decyzji operatora brakuje..."
-                class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none"
-              ></textarea>
-              <div class="flex flex-wrap gap-2">
-                <button type="button" @click="saveHandoff('ready_for_review')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25">
-                  Gotowe do przeglądu
-                </button>
-                <button type="button" @click="saveHandoff('blocked_needs_decision')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25">
-                  Zablokowane — potrzebuję decyzji
-                </button>
-                <button type="button" @click="saveHandoff('propose_discard')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25">
-                  Do odrzucenia
-                </button>
-              </div>
-              <div v-if="activeKanbanCard.post.handoff_state" role="status" class="text-xs text-neutral-300">
-                Status handoff: <strong class="text-white">{{ activeKanbanCard.post.handoff_state }}</strong>
+              <fieldset :disabled="!canEditCard(activeKanbanCard)" class="border-0 p-0 m-0 space-y-3 disabled:opacity-50">
+                <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
+                <textarea
+                  id="studio-operator-note"
+                  v-model="handoffNoteInput"
+                  rows="3"
+                  maxlength="1000"
+                  placeholder="Co sprawdzono, dlaczego szkic jest gotowy lub jakiej decyzji operatora brakuje..."
+                  class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none"
+                ></textarea>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" @click="saveHandoff('ready_for_review')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25">
+                    Gotowe do przeglądu
+                  </button>
+                  <button type="button" @click="saveHandoff('blocked_needs_decision')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25">
+                    Zablokowane — potrzebuję decyzji
+                  </button>
+                  <button type="button" @click="saveHandoff('propose_discard')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25">
+                    Do odrzucenia
+                  </button>
+                </div>
+              </fieldset>
+              <p v-if="!canEditCard(activeKanbanCard)" class="text-xs text-neutral-400">Karta poza strefą edycji — handoff i flaga testowa są tylko do odczytu.</p>
+              <div role="status" data-testid="studio-handoff-state" class="text-xs text-neutral-300">
+                Status handoff: <strong class="text-white">{{ getHandoffLabel(activeKanbanCard.post.handoff_state) }}</strong>
               </div>
               <div v-if="handoffStatusText" role="status" class="text-xs text-emerald-400">{{ handoffStatusText }}</div>
             </div>
@@ -1341,18 +1362,21 @@
                   <button type="button" @click="loadPreflight()" :disabled="preflightLoading" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
                     {{ preflightLoading ? 'Sprawdzam...' : 'Odśwież preflight' }}
                   </button>
-                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white">
+                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading || !canEditCard(activeKanbanCard)" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white disabled:opacity-50">
                     {{ dryRunLoading ? 'Symulacja...' : 'Symuluj publikację (Dry-run)' }}
                   </button>
                 </div>
               </div>
               <label class="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
-                <input type="checkbox" :checked="!!activeKanbanCard.post.is_test" @change="toggleIsTestCard($event.target.checked)" class="rounded border-subtle bg-elevated">
+                <input type="checkbox" :checked="!!activeKanbanCard.post.is_test" @change="toggleIsTestCard($event.target.checked)" :disabled="!canEditCard(activeKanbanCard)" class="rounded border-subtle bg-elevated">
                 Karta testowa (nie publikuj na żywo)
               </label>
               <div v-if="preflightData" role="status" class="space-y-1.5 text-xs">
                 <div :class="preflightData.ok ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'">
                   {{ preflightData.ok ? '✓ Preflight zaliczony — gotowe do zatwierdzenia' : '✕ Preflight zablokowany — popraw błędy poniżej' }}
+                </div>
+                <div v-if="preflightData.checked_at" data-testid="preflight-checked-at" class="text-[11px] font-mono text-neutral-400">
+                  Sprawdzono: {{ formatDateTimeWithSeconds(preflightData.checked_at) }} · IG: {{ preflightData.ig_char_count ?? 0 }}/{{ preflightData.limits?.instagram_caption_max ?? 2200 }} zn. · Tagi: {{ preflightData.hashtag_count ?? 0 }}/{{ preflightData.limits?.hashtag_max ?? 5 }}
                 </div>
                 <ul v-if="(preflightData.blocking_issues || []).length" class="list-disc pl-5 text-red-300 space-y-0.5">
                   <li v-for="(issue, idx) in preflightData.blocking_issues" :key="'blk-' + idx">{{ issue }}</li>
@@ -1382,20 +1406,23 @@
               <div v-if="auditStatusText" role="status" class="text-xs text-emerald-400">{{ auditStatusText }}</div>
               <div v-if="auditLogOpen" class="space-y-2 max-h-72 overflow-y-auto">
                 <div v-if="auditLoading" class="text-xs text-neutral-400">Ładowanie historii...</div>
-                <div v-else-if="!auditEvents.length" class="text-xs text-neutral-400">Brak zapisanych zdarzeń dla tego posta.</div>
+                <div v-else-if="!auditEvents.length" class="text-xs text-neutral-400">{{ activeKanbanCard.status === 'published' ? 'Brak zapisanych zdarzeń (post opublikowany przed włączeniem dziennika audytu).' : 'Brak zapisanych zdarzeń dla tego posta.' }}</div>
                 <div v-for="ev in auditEvents" :key="ev.id" class="p-2.5 rounded-lg bg-elevated/60 border border-subtle text-xs flex items-start justify-between gap-3">
                   <div class="space-y-0.5 min-w-0">
                     <div class="flex items-center gap-2">
                       <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-canvas text-neutral-300">{{ String(ev.actor_role || '').toUpperCase() }}</span>
-                      <span class="font-semibold text-neutral-200">{{ ev.action }}</span>
-                      <span class="text-neutral-500 font-mono text-[10px]">{{ (ev.created_at || '').slice(0, 19).replace('T', ' ') }}</span>
+                      <span class="font-semibold text-neutral-200" :title="ev.action" :data-audit-action="ev.action">{{ getAuditActionLabel(ev.action) }}</span>
+                      <span class="text-neutral-500 font-mono text-[10px]">{{ formatDateTimeWithSeconds(ev.created_at) }}</span>
                     </div>
-                    <div v-if="(ev.changed_fields || []).length" class="text-neutral-400 truncate">
-                      Pola: {{ ev.changed_fields.join(', ') }}
+                    <div v-if="(ev.changed_fields || []).length" class="text-neutral-400 break-words">
+                      Zmienione pola: {{ ev.changed_fields.join(', ') }}
+                    </div>
+                    <div v-if="formatAuditEventDetail(ev)" class="text-neutral-300 break-words">
+                      {{ formatAuditEventDetail(ev) }}
                     </div>
                   </div>
                   <button
-                    v-if="authState.role === 'admin'"
+                    v-if="authState.role === 'admin' && !['publish', 'publish_failed'].includes(ev.action)"
                     type="button"
                     @click="revertAuditEvent(ev.id)"
                     class="shrink-0 px-2 py-1 text-[11px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25"
@@ -1473,7 +1500,7 @@
               ></span>
 
               <!-- selector only when we know which providers are healthy -->
-              <template v-if="availableProviders.length > 1">
+              <template v-if="!isAgent && availableProviders.length > 1">
                 <select
                   :value="selectedProvider"
                   @change="setProvider($event.target.value)"
@@ -1522,6 +1549,7 @@
         <!-- Creator persona (mined from own IG captions) -->
         <div class="bg-surface rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 border border-subtle border-l-2 border-l-violet-400/60">
           <button 
+            v-if="!isAgent"
             @click="refreshPersona" 
             :disabled="personaLoading"
             class="px-3.5 py-1.5 bg-ig hover:bg-ig-hover text-white text-xs font-semibold rounded-full transition disabled:opacity-50"
@@ -1640,7 +1668,7 @@
               <div class="flex items-center justify-between mb-2">
                 <label class="text-[13px] font-semibold text-neutral-300" for="creator-notes">Surowe notatki z partii (autozapis do karty)</label>
                 <span :class="['text-xs font-semibold px-2.5 py-0.5 rounded-full', notesWordCount >= 5 ? 'bg-emerald-500/10 text-emerald-400' : 'bg-amber-500/10 text-amber-400']">
-                  {{ notesWordCount }} / 5 słów
+                  {{ notesWordCount }} słów (min. 5)
                 </span>
               </div>
               <textarea 
@@ -1836,28 +1864,31 @@
                   Ostatni wpis: {{ String(activeKanbanCard.post.operator_note_author).toUpperCase() }} · {{ (activeKanbanCard.post.operator_note_at || '').slice(0, 16).replace('T', ' ') }}
                 </span>
               </div>
-              <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
-              <textarea
-                id="studio-operator-note"
-                v-model="handoffNoteInput"
-                rows="3"
-                maxlength="1000"
-                placeholder="Co sprawdzono, dlaczego szkic jest gotowy lub jakiej decyzji operatora brakuje..."
-                class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none"
-              ></textarea>
-              <div class="flex flex-wrap gap-2">
-                <button type="button" @click="saveHandoff('ready_for_review')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25">
-                  Gotowe do przeglądu
-                </button>
-                <button type="button" @click="saveHandoff('blocked_needs_decision')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25">
-                  Zablokowane — potrzebuję decyzji
-                </button>
-                <button type="button" @click="saveHandoff('propose_discard')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25">
-                  Do odrzucenia
-                </button>
-              </div>
-              <div v-if="activeKanbanCard.post.handoff_state" role="status" class="text-xs text-neutral-300">
-                Status handoff: <strong class="text-white">{{ activeKanbanCard.post.handoff_state }}</strong>
+              <fieldset :disabled="!canEditCard(activeKanbanCard)" class="border-0 p-0 m-0 space-y-3 disabled:opacity-50">
+                <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
+                <textarea
+                  id="studio-operator-note"
+                  v-model="handoffNoteInput"
+                  rows="3"
+                  maxlength="1000"
+                  placeholder="Co sprawdzono, dlaczego szkic jest gotowy lub jakiej decyzji operatora brakuje..."
+                  class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none"
+                ></textarea>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" @click="saveHandoff('ready_for_review')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25">
+                    Gotowe do przeglądu
+                  </button>
+                  <button type="button" @click="saveHandoff('blocked_needs_decision')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25">
+                    Zablokowane — potrzebuję decyzji
+                  </button>
+                  <button type="button" @click="saveHandoff('propose_discard')" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25">
+                    Do odrzucenia
+                  </button>
+                </div>
+              </fieldset>
+              <p v-if="!canEditCard(activeKanbanCard)" class="text-xs text-neutral-400">Karta poza strefą edycji — handoff i flaga testowa są tylko do odczytu.</p>
+              <div role="status" data-testid="studio-handoff-state" class="text-xs text-neutral-300">
+                Status handoff: <strong class="text-white">{{ getHandoffLabel(activeKanbanCard.post.handoff_state) }}</strong>
               </div>
               <div v-if="handoffStatusText" role="status" class="text-xs text-emerald-400">{{ handoffStatusText }}</div>
             </div>
@@ -1870,18 +1901,21 @@
                   <button type="button" @click="loadPreflight()" :disabled="preflightLoading" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
                     {{ preflightLoading ? 'Sprawdzam...' : 'Odśwież preflight' }}
                   </button>
-                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white">
+                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading || !canEditCard(activeKanbanCard)" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white disabled:opacity-50">
                     {{ dryRunLoading ? 'Symulacja...' : 'Symuluj publikację (Dry-run)' }}
                   </button>
                 </div>
               </div>
               <label class="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
-                <input type="checkbox" :checked="!!activeKanbanCard.post.is_test" @change="toggleIsTestCard($event.target.checked)" class="rounded border-subtle bg-elevated">
+                <input type="checkbox" :checked="!!activeKanbanCard.post.is_test" @change="toggleIsTestCard($event.target.checked)" :disabled="!canEditCard(activeKanbanCard)" class="rounded border-subtle bg-elevated">
                 Karta testowa (nie publikuj na żywo)
               </label>
               <div v-if="preflightData" role="status" class="space-y-1.5 text-xs">
                 <div :class="preflightData.ok ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'">
                   {{ preflightData.ok ? '✓ Preflight zaliczony — gotowe do zatwierdzenia' : '✕ Preflight zablokowany — popraw błędy poniżej' }}
+                </div>
+                <div v-if="preflightData.checked_at" data-testid="preflight-checked-at" class="text-[11px] font-mono text-neutral-400">
+                  Sprawdzono: {{ formatDateTimeWithSeconds(preflightData.checked_at) }} · IG: {{ preflightData.ig_char_count ?? 0 }}/{{ preflightData.limits?.instagram_caption_max ?? 2200 }} zn. · Tagi: {{ preflightData.hashtag_count ?? 0 }}/{{ preflightData.limits?.hashtag_max ?? 5 }}
                 </div>
                 <ul v-if="(preflightData.blocking_issues || []).length" class="list-disc pl-5 text-red-300 space-y-0.5">
                   <li v-for="(issue, idx) in preflightData.blocking_issues" :key="'blk-' + idx">{{ issue }}</li>
@@ -1911,20 +1945,23 @@
               <div v-if="auditStatusText" role="status" class="text-xs text-emerald-400">{{ auditStatusText }}</div>
               <div v-if="auditLogOpen" class="space-y-2 max-h-72 overflow-y-auto">
                 <div v-if="auditLoading" class="text-xs text-neutral-400">Ładowanie historii...</div>
-                <div v-else-if="!auditEvents.length" class="text-xs text-neutral-400">Brak zapisanych zdarzeń dla tego posta.</div>
+                <div v-else-if="!auditEvents.length" class="text-xs text-neutral-400">{{ activeKanbanCard.status === 'published' ? 'Brak zapisanych zdarzeń (post opublikowany przed włączeniem dziennika audytu).' : 'Brak zapisanych zdarzeń dla tego posta.' }}</div>
                 <div v-for="ev in auditEvents" :key="ev.id" class="p-2.5 rounded-lg bg-elevated/60 border border-subtle text-xs flex items-start justify-between gap-3">
                   <div class="space-y-0.5 min-w-0">
                     <div class="flex items-center gap-2">
                       <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-canvas text-neutral-300">{{ String(ev.actor_role || '').toUpperCase() }}</span>
-                      <span class="font-semibold text-neutral-200">{{ ev.action }}</span>
-                      <span class="text-neutral-500 font-mono text-[10px]">{{ (ev.created_at || '').slice(0, 19).replace('T', ' ') }}</span>
+                      <span class="font-semibold text-neutral-200" :title="ev.action" :data-audit-action="ev.action">{{ getAuditActionLabel(ev.action) }}</span>
+                      <span class="text-neutral-500 font-mono text-[10px]">{{ formatDateTimeWithSeconds(ev.created_at) }}</span>
                     </div>
-                    <div v-if="(ev.changed_fields || []).length" class="text-neutral-400 truncate">
-                      Pola: {{ ev.changed_fields.join(', ') }}
+                    <div v-if="(ev.changed_fields || []).length" class="text-neutral-400 break-words">
+                      Zmienione pola: {{ ev.changed_fields.join(', ') }}
+                    </div>
+                    <div v-if="formatAuditEventDetail(ev)" class="text-neutral-300 break-words">
+                      {{ formatAuditEventDetail(ev) }}
                     </div>
                   </div>
                   <button
-                    v-if="authState.role === 'admin'"
+                    v-if="authState.role === 'admin' && !['publish', 'publish_failed'].includes(ev.action)"
                     type="button"
                     @click="revertAuditEvent(ev.id)"
                     class="shrink-0 px-2 py-1 text-[11px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25"
@@ -1991,7 +2028,7 @@
         </div>
 
         <!-- BGG Import Methods Container -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-5 bg-surface p-5 rounded-2xl border border-subtle">
+        <div v-if="!isAgent" class="grid grid-cols-1 md:grid-cols-2 gap-5 bg-surface p-5 rounded-2xl border border-subtle">
           <!-- Option A: CSV Import (Recommended) -->
           <div class="space-y-2 border-b md:border-b-0 md:border-r border-subtle pb-4 md:pb-0 md:pr-5">
             <div class="flex items-center justify-between">
@@ -2263,7 +2300,7 @@
             </div>
 
             <!-- Publishers Verification -->
-            <div class="bg-surface p-4 rounded-2xl border border-subtle border-l-2 border-l-emerald-400/60 space-y-3">
+            <div v-if="!isAgent" class="bg-surface p-4 rounded-2xl border border-subtle border-l-2 border-l-emerald-400/60 space-y-3">
               <h3 class="text-[13px] font-semibold text-neutral-200 flex items-center gap-2">
                 <span class="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/></svg>
@@ -2327,7 +2364,7 @@
             </div>
 
             <!-- Content Signatures -->
-            <div data-testid="signatures-card" class="bg-surface p-4 rounded-2xl border border-subtle border-l-2 border-l-ig-bright/60 space-y-3">
+            <div v-if="!isAgent" data-testid="signatures-card" class="bg-surface p-4 rounded-2xl border border-subtle border-l-2 border-l-ig-bright/60 space-y-3">
               <h3 class="text-[13px] font-semibold text-neutral-200 flex items-center gap-2">
                 <span class="w-6 h-6 rounded-lg bg-ig-faint text-ig-bright flex items-center justify-center">
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -2471,7 +2508,7 @@
         </div>
 
         <!-- Cards ready for export from Kanban -->
-        <div v-if="approvedCards.length > 0" class="space-y-3 bg-surface p-5 rounded-2xl ig-ring">
+        <div v-if="!isAgent && approvedCards.length > 0" class="space-y-3 bg-surface p-5 rounded-2xl ig-ring">
           <div class="flex items-center justify-between">
             <h3 class="text-[13px] font-semibold text-neutral-200 flex items-center gap-2">
               <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
@@ -2553,6 +2590,7 @@
       </section>
 
     </main>
+    </template>
 
     <!-- New Idea Modal -->
     <div v-if="showNewCardModal" class="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4" @click.self="showNewCardModal = false">
@@ -2589,6 +2627,10 @@
               class="w-full bg-canvas text-xs text-white border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"
             ></textarea>
           </div>
+          <label class="flex items-center gap-2 text-xs text-neutral-200 cursor-pointer pt-1">
+            <input type="checkbox" data-testid="new-card-is-test" v-model="newCardIsTest" class="rounded border-subtle bg-canvas accent-ig">
+            <span>Karta testowa (<code>is_test</code> — twarda blokada publikacji na żywo)</span>
+          </label>
         </div>
 
         <div class="flex justify-end gap-2.5 pt-3 border-t border-subtle">

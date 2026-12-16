@@ -479,6 +479,19 @@ class SlidingQuotaLimiter:
                 "window_s": self.window_s,
             }
 
+    def peek(self, key: str, now: Optional[float] = None) -> dict:
+        """Reads quota state without consuming a slot."""
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            q = self._prune(key, t)
+            limit = self._effective_limit()
+            return {
+                "limit": limit,
+                "used": len(q),
+                "remaining": max(0, limit - len(q)),
+                "window_s": self.window_s,
+            }
+
     def reset(self) -> None:
         with self._lock:
             self._events.clear()
@@ -512,6 +525,16 @@ def check_agent_llm_quota(actor: ActorContext) -> dict:
 def check_agent_upload_quota(actor: ActorContext) -> dict:
     """Consumes one upload quota slot for the untrusted agent role."""
     return _check_agent_quota(actor, agent_upload_quota_limiter)
+
+
+def get_agent_quota_status(actor: ActorContext) -> Optional[dict]:
+    """Returns non-consuming hourly quota telemetry for the agent role."""
+    if actor.role != "agent":
+        return None
+    return {
+        "llm": agent_llm_quota_limiter.peek("agent"),
+        "upload": agent_upload_quota_limiter.peek("agent"),
+    }
 
 
 def reset_agent_quotas() -> None:

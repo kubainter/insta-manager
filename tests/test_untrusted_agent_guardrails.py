@@ -454,3 +454,312 @@ def test_audit_log_records_agent_edits_and_admin_can_revert(agent_client, admin_
     assert current.status_code == 200
     assert current.json()["caption"] == original_caption
     assert current.json()["is_approved"] is False
+
+
+def test_auth_me_exposes_non_consuming_agent_quotas(agent_client):
+    first = agent_client.get("/api/auth/me")
+    assert first.status_code == 200
+    quotas = first.json()["quotas"]
+    assert quotas["llm"]["remaining"] == 30
+    assert quotas["upload"]["remaining"] == 40
+
+    second = agent_client.get("/api/auth/me")
+    assert second.status_code == 200
+    assert second.json()["quotas"]["llm"]["remaining"] == 30
+    assert second.json()["quotas"]["upload"]["remaining"] == 40
+
+    hooks = agent_client.post("/api/copy/hooks", json={"notes": "za mało słów"})
+    assert hooks.status_code in (200, 400)
+
+    after = agent_client.get("/api/auth/me")
+    assert after.status_code == 200
+    assert after.json()["quotas"]["llm"]["remaining"] == 29
+    assert after.json()["quotas"]["upload"]["remaining"] == 40
+
+
+def test_dry_run_blocked_for_agent_on_approved_and_for_all_on_published(
+    agent_client, admin_client, media_factory, card_cleanup
+):
+    from core.db import move_card, update_post
+    from core.models import PostUpdate
+
+    card = _create_card(agent_client, "Dry-run approval lock target")
+    card_cleanup.append(card["id"])
+    post_id = card["post"]["id"]
+    image = media_factory()
+
+    update = agent_client.put(f"/api/posts/{post_id}", json={
+        "caption": "Roboczy opis gotowy do zatwierdzenia. #planszowki",
+        "media_paths": [_media_path(image)],
+    })
+    assert update.status_code == 200
+
+    approved = admin_client.put(f"/api/posts/{post_id}/approve", json={"is_approved": True})
+    assert approved.status_code == 200
+
+    agent_dry_run = agent_client.post(f"/api/posts/{post_id}/dry-run")
+    assert agent_dry_run.status_code == 403
+
+    updated = update_post(post_id, PostUpdate(publish_status="published"))
+    assert updated is not None
+    admin_card_update_post_published = admin_client.put(
+        f"/api/kanban/{card['id']}", json={"title": "Zmiana po opublikowaniu posta"}
+    )
+    assert admin_card_update_post_published.status_code == 409
+    moved = move_card(card["id"], "published", 0)
+    assert moved is not None
+
+    agent_published_dry_run = agent_client.post(f"/api/posts/{post_id}/dry-run")
+    assert agent_published_dry_run.status_code == 403
+    admin_published_dry_run = admin_client.post(f"/api/posts/{post_id}/dry-run")
+    assert admin_published_dry_run.status_code == 409
+
+    admin_update = admin_client.put(f"/api/posts/{post_id}", json={"caption": "Zmiana po publikacji"})
+    assert admin_update.status_code == 409
+    agent_update = agent_client.put(f"/api/posts/{post_id}", json={"caption": "Agent po publikacji"})
+    assert agent_update.status_code == 403
+
+    admin_card_update = admin_client.put(f"/api/kanban/{card['id']}", json={"title": "Zmiana po publikacji"})
+    assert admin_card_update.status_code == 409
+
+
+def test_agent_can_read_bgg_resolve(agent_client, monkeypatch):
+    async def fake_resolve(bgg_id):
+        return {"bgg_id": bgg_id, "name": "Feed the Kraken", "year_published": 2022}
+
+    monkeypatch.setattr(main.bgg_client, "resolve_game_geekdo", fake_resolve)
+    res = agent_client.get("/api/bgg/resolve", params={"bgg_id": "12345"})
+    assert res.status_code == 200
+    assert res.json()["name"] == "Feed the Kraken"
+
+
+def test_agent_can_create_card_with_is_test_true_from_start(agent_client, card_cleanup):
+    res = agent_client.post("/api/kanban", json={
+        "title": "[TEST] Karta od startu",
+        "status": "ideas",
+        "draft_notes": "Test lifecycle — nie publikować na żywo.",
+        "is_test": True,
+    })
+
+    assert res.status_code == 200, res.text
+    card = res.json()
+    card_cleanup.append(card["id"])
+    assert card["post"] is not None
+    assert card["post"]["is_test"] is True
+
+    board = agent_client.get("/api/kanban")
+    assert board.status_code == 200
+    ideas = board.json()["columns"]["ideas"]
+    matching = [item for item in ideas if item["id"] == card["id"]]
+    assert matching and matching[0]["post"]["is_test"] is True
+
+
+@pytest.mark.asyncio
+async def test_scheduler_records_audit_event_on_scheduled_publish(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from contracts.meta_publisher import MediaUploadResult, PublishResult
+    from core.db import create_card, create_post, init_db, list_post_audit_events, set_post_schedule
+    from core.models import KanbanCardCreate, PostCreate
+    from services.meta_publisher_impl import MetaPublisher
+    from services.scheduler import PublishScheduler
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("services.scheduler.PublishScheduler._daily_token_check", _noop)
+    monkeypatch.setattr("services.scheduler.send_alert", _noop)
+
+    class FakePublisher(MetaPublisher):
+        def __init__(self):
+            super().__init__(access_token="t", ig_user_id="ig")
+
+        async def upload_media_container(self, media, caption, is_carousel=False, media_type=None):
+            return MediaUploadResult(media_id="cnt_1", container_id="cnt_1")
+
+        async def publish_post(self, container_id, is_approved, scheduled_publish_time=None, is_video=False):
+            return PublishResult(
+                external_id="media_audit_1",
+                permalink="https://instagram.com/p/audit1",
+                published_at="2026-09-20T12:00:00+00:00",
+            )
+
+    db_file = tmp_path / "scheduler_audit.db"
+    init_db(db_file)
+    card = create_card(KanbanCardCreate(title="Sched audit"), db_path=db_file)
+    post = create_post(
+        PostCreate(kanban_card_id=card.id, media_paths=["a.png"], is_approved=True),
+        db_path=db_file,
+    )
+    due_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    set_post_schedule(post.id, due_iso, db_path=db_file)
+
+    scheduler = PublishScheduler(FakePublisher(), db_path=db_file, interval_s=999)
+    published = await scheduler.tick()
+
+    assert published == [post.id]
+    events = list_post_audit_events(post.id, db_path=db_file)
+    publish_events = [event for event in events if event.action == "publish"]
+    assert len(publish_events) == 1
+    event = publish_events[0]
+    assert event.actor_role == "system"
+    assert event.card_id == card.id
+    assert event.after_state["publish_status"] == "published"
+    assert event.after_state["external_id"] == "media_audit_1"
+    assert event.after_state["card_status"] == "published"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_records_publish_failed_audit_event(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from core.db import create_card, create_post, init_db, list_post_audit_events, set_post_schedule
+    from core.models import KanbanCardCreate, PostCreate
+    from services.meta_publisher_impl import MetaPublisher, MetaPublisherError
+    from services.scheduler import PublishScheduler
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("services.scheduler.PublishScheduler._daily_token_check", _noop)
+    monkeypatch.setattr("services.scheduler.send_alert", _noop)
+
+    class FailPublisher(MetaPublisher):
+        def __init__(self):
+            super().__init__(access_token="t", ig_user_id="ig")
+
+        async def upload_media_container(self, media, caption, is_carousel=False, media_type=None):
+            raise MetaPublisherError("brak tokenu")
+
+    db_file = tmp_path / "scheduler_audit_failed.db"
+    init_db(db_file)
+    card = create_card(KanbanCardCreate(title="Sched audit fail"), db_path=db_file)
+    post = create_post(
+        PostCreate(kanban_card_id=card.id, media_paths=["a.png"], is_approved=True),
+        db_path=db_file,
+    )
+    due_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    set_post_schedule(post.id, due_iso, db_path=db_file)
+
+    scheduler = PublishScheduler(FailPublisher(), db_path=db_file, interval_s=999)
+    published = await scheduler.tick()
+
+    assert published == []
+    events = list_post_audit_events(post.id, db_path=db_file)
+    failure_events = [event for event in events if event.action == "publish_failed"]
+    assert len(failure_events) == 1
+    event = failure_events[0]
+    assert event.actor_role == "system"
+    assert event.card_id == card.id
+    assert event.after_state["publish_status"] == "failed"
+    assert event.after_state["publish_error"] == "brak tokenu"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_audit_write_failure_does_not_corrupt_published_post(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from contracts.meta_publisher import MediaUploadResult, PublishResult
+    from core.db import create_card, create_post, init_db, set_post_schedule
+    from core.models import KanbanCardCreate, PostCreate
+    from services.meta_publisher_impl import MetaPublisher
+    from services.scheduler import PublishScheduler
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    def _broken_audit(*args, **kwargs):
+        raise RuntimeError("audit db locked")
+
+    monkeypatch.setattr("services.scheduler.PublishScheduler._daily_token_check", _noop)
+    monkeypatch.setattr("services.scheduler.send_alert", _noop)
+    monkeypatch.setattr("services.scheduler.append_post_audit_event", _broken_audit)
+
+    class FakePublisher(MetaPublisher):
+        def __init__(self):
+            super().__init__(access_token="t", ig_user_id="ig")
+
+        async def upload_media_container(self, media, caption, is_carousel=False, media_type=None):
+            return MediaUploadResult(media_id="cnt_audit_failure", container_id="cnt_audit_failure")
+
+        async def publish_post(self, container_id, is_approved, scheduled_publish_time=None, is_video=False):
+            return PublishResult(
+                external_id="media_audit_failure",
+                permalink="https://instagram.com/p/auditfailure",
+                published_at="2026-09-20T12:00:00+00:00",
+            )
+
+    db_file = tmp_path / "scheduler_audit_write_failure.db"
+    init_db(db_file)
+    card = create_card(KanbanCardCreate(title="Sched audit write failure"), db_path=db_file)
+    post = create_post(
+        PostCreate(kanban_card_id=card.id, media_paths=["a.png"], is_approved=True),
+        db_path=db_file,
+    )
+    due_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    set_post_schedule(post.id, due_iso, db_path=db_file)
+
+    scheduler = PublishScheduler(FakePublisher(), db_path=db_file, interval_s=999)
+    published = await scheduler.tick()
+
+    assert published == [post.id]
+    refreshed = get_post(post.id, db_path=db_file)
+    assert refreshed.publish_status == "published"
+    assert refreshed.publish_error is None
+    assert refreshed.external_id == "media_audit_failure"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_records_publish_failed_audit_for_missed_grace(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from core.db import create_card, create_post, init_db, list_post_audit_events, set_post_schedule
+    from core.models import KanbanCardCreate, PostCreate
+    from services.meta_publisher_impl import MetaPublisher
+    from services.scheduler import PublishScheduler
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("services.scheduler.PublishScheduler._daily_token_check", _noop)
+    monkeypatch.setattr("services.scheduler.send_alert", _noop)
+
+    db_file = tmp_path / "scheduler_missed_grace.db"
+    init_db(db_file)
+    card = create_card(KanbanCardCreate(title="Sched missed grace"), db_path=db_file)
+    post = create_post(
+        PostCreate(kanban_card_id=card.id, media_paths=["a.png"], is_approved=True),
+        db_path=db_file,
+    )
+    due_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    set_post_schedule(post.id, due_iso, db_path=db_file)
+
+    scheduler = PublishScheduler(MetaPublisher(), db_path=db_file, interval_s=999)
+    scheduler.missed_grace_s = 60
+    published = await scheduler.tick()
+
+    assert published == []
+    refreshed = get_post(post.id, db_path=db_file)
+    assert refreshed.publish_status == "failed"
+    assert "Post pominięty" in refreshed.publish_error
+    events = list_post_audit_events(post.id, db_path=db_file)
+    failure_events = [event for event in events if event.action == "publish_failed"]
+    assert len(failure_events) == 1
+    assert failure_events[0].actor_role == "system"
+    assert failure_events[0].after_state["publish_status"] == "failed"
+
+
+def test_dry_run_blocked_for_agent_on_card_level_schedule(agent_client, card_cleanup):
+    from core.db import update_card
+    from core.models import KanbanCardUpdate
+
+    card = _create_card(agent_client, "Dry-run card schedule lock target")
+    card_cleanup.append(card["id"])
+    updated = update_card(
+        card["id"],
+        KanbanCardUpdate(scheduled_for="2099-01-01T12:00:00+00:00"),
+    )
+    assert updated is not None
+
+    res = agent_client.post(f"/api/posts/{card['post']['id']}/dry-run")
+    assert res.status_code == 403

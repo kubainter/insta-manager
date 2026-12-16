@@ -107,6 +107,7 @@ class KanbanCardCreate(BaseModel):
     angle_ref: Optional[str] = None
     scheduled_for: Optional[str] = None
     draft_notes: Optional[str] = None
+    is_test: bool = False
 
     @field_validator("angle_ref")
     @classmethod
@@ -230,6 +231,7 @@ class PostCreate(BaseModel):
     thumbnail_url: Optional[str] = None
     is_approved: bool = False
     bgg_hotness_rank: Optional[int] = None
+    is_test: bool = False
 
 
 class PostUpdate(BaseModel):
