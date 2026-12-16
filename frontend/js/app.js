@@ -720,7 +720,7 @@ const app = createApp({
     const studioMode = ref('feed');
     // Hero-box aspect inside each canvas size (from Composer4K geometry:
     // hero_w = 0.84w, hero_h = 0.52h for 4:5 and 0.48h otherwise)
-    const HERO_ASPECTS = { '4:5': 1.2923, '1:1': 1.75, '9:16': 0.9844 };
+    const HERO_ASPECTS = { '4:5': 1.2923, '1:1': 1.75, '1.91:1': 1.91, '9:16': 0.9844 };
     const cropAspectStr = computed(() =>
       studioMode.value === 'feed'
         ? photoSettings.value.aspectRatio
@@ -744,6 +744,203 @@ const app = createApp({
     let previewTimer = null;
 
     const isDraggingPhoto = ref(false);
+    const uploadStatusText = ref('');
+    const uploadErrorText = ref('');
+
+    // Plan 021: Deterministic cropper helpers & pixel readout
+    const setAutoCropPreset = (ratio) => {
+      photoSettings.value.aspectRatio = ratio;
+      cropCx.value = 0.5;
+      cropCy.value = 0.5;
+      cropZoom.value = 1;
+      cropTouched.value = false;
+      nextTick(() => {
+        measureCropFrame();
+        schedulePhotoPreview();
+      });
+    };
+
+    const centerCrop = () => {
+      cropCx.value = 0.5;
+      cropCy.value = 0.5;
+      cropTouched.value = true;
+      schedulePhotoPreview();
+    };
+
+    const nudgeCrop = (dx, dy) => {
+      cropCx.value = Math.min(1, Math.max(0, +(cropCx.value + dx).toFixed(3)));
+      cropCy.value = Math.min(1, Math.max(0, +(cropCy.value + dy).toFixed(3)));
+      cropTouched.value = true;
+      schedulePhotoPreview();
+    };
+
+    const stepCropZoom = (delta) => {
+      cropZoom.value = Math.min(4, Math.max(1, +(cropZoom.value + delta).toFixed(2)));
+      cropTouched.value = true;
+      schedulePhotoPreview();
+    };
+
+    const onNumericCropInput = () => {
+      cropCx.value = Math.min(1, Math.max(0, Number(cropCx.value) || 0.5));
+      cropCy.value = Math.min(1, Math.max(0, Number(cropCy.value) || 0.5));
+      cropZoom.value = Math.min(4, Math.max(1, Number(cropZoom.value) || 1));
+      cropTouched.value = true;
+      schedulePhotoPreview();
+    };
+
+    const cropReadoutText = computed(() => {
+      const { w, h } = cropImgNatural.value;
+      const dims = w && h ? `${w}×${h} px` : 'brak wymiarów';
+      return `Wymiary źródła: ${dims} · X=${(cropCx.value * 100).toFixed(0)}%, Y=${(cropCy.value * 100).toFixed(0)}%, Zoom=${cropZoom.value.toFixed(2)}x`;
+    });
+
+    // Plan 021: Handoff, Preflight, Dry-run, 1:1 Preview & Audit Log
+    const handoffNoteInput = ref('');
+    const handoffStatusText = ref('');
+    const preflightData = ref(null);
+    const preflightLoading = ref(false);
+    const dryRunResult = ref(null);
+    const dryRunLoading = ref(false);
+    const previewPlatform = ref('instagram');
+    const previewCaptionExpanded = ref(false);
+    const auditLogOpen = ref(false);
+    const auditEvents = ref([]);
+    const auditLoading = ref(false);
+    const auditStatusText = ref('');
+
+    const activePreviewCaption = computed(() => {
+      const p = activeKanbanCard.value?.post;
+      return (p?.caption || p?.generated_caption || '').trim();
+    });
+
+    const activePreviewThreads = computed(() => {
+      const p = activeKanbanCard.value?.post;
+      return (p?.threads_caption || '').trim();
+    });
+
+    const activePreviewHashtagCount = computed(() => {
+      const m = activePreviewCaption.value.match(/#[A-Za-z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g);
+      return m ? m.length : 0;
+    });
+
+    const loadPreflight = async (postId) => {
+      const id = postId || activeKanbanCard.value?.post?.id;
+      if (!id) { preflightData.value = null; return; }
+      preflightLoading.value = true;
+      try {
+        const res = await apiFetch(`/api/posts/${id}/preflight`);
+        if (res.ok) preflightData.value = await res.json();
+      } catch (e) {
+        console.warn('Preflight load failed', e);
+      } finally {
+        preflightLoading.value = false;
+      }
+    };
+
+    const runDryRun = async () => {
+      const postId = await getActivePostId();
+      if (!postId) return;
+      dryRunLoading.value = true;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/dry-run`, { method: 'POST' });
+        const data = await res.json();
+        dryRunResult.value = res.ok ? data : { ok: false, blocking_issues: [data.detail || 'Błąd dry-run'], warnings: [] };
+        await loadPreflight(postId);
+        if (auditLogOpen.value) await loadAuditLog(postId);
+      } catch (e) {
+        dryRunResult.value = { ok: false, blocking_issues: [String(e)], warnings: [] };
+      } finally {
+        dryRunLoading.value = false;
+      }
+    };
+
+    const toggleIsTestCard = async (checked) => {
+      const postId = await getActivePostId();
+      if (!postId) return;
+      const res = await apiFetch(`/api/posts/${postId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_test: !!checked }),
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        if (activeKanbanCard.value?.post) activeKanbanCard.value.post.is_test = updated.is_test;
+        handoffStatusText.value = updated.is_test
+          ? 'Oznaczono jako kartę testową (dry-run) — blokada publikacji na żywo aktywna.'
+          : 'Zdjęto oznaczenie karty testowej.';
+      }
+    };
+
+    const saveHandoff = async (nextState) => {
+      const postId = await getActivePostId();
+      if (!postId) return;
+      const payload = { operator_note: handoffNoteInput.value };
+      if (nextState !== undefined) payload.handoff_state = nextState;
+      const res = await apiFetch(`/api/posts/${postId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        if (activeKanbanCard.value?.post) {
+          activeKanbanCard.value.post.handoff_state = updated.handoff_state;
+          activeKanbanCard.value.post.operator_note = updated.operator_note;
+          activeKanbanCard.value.post.operator_note_author = updated.operator_note_author;
+          activeKanbanCard.value.post.operator_note_at = updated.operator_note_at;
+        }
+        handoffStatusText.value = `Zapisano handoff (${updated.handoff_state || 'notatka'}).`;
+        if (auditLogOpen.value) await loadAuditLog(postId);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        handoffStatusText.value = `Błąd zapisu handoff: ${err.detail || res.status}`;
+      }
+    };
+
+    const loadAuditLog = async (postId) => {
+      const id = postId || activeKanbanCard.value?.post?.id;
+      if (!id) { auditEvents.value = []; return; }
+      auditLoading.value = true;
+      try {
+        const res = await apiFetch(`/api/posts/${id}/audit-log`);
+        if (res.ok) {
+          const data = await res.json();
+          auditEvents.value = Array.isArray(data) ? data : (data.events || []);
+        }
+      } catch (e) {
+        console.warn('Audit log load failed', e);
+      } finally {
+        auditLoading.value = false;
+      }
+    };
+
+    const toggleAuditLog = async () => {
+      auditLogOpen.value = !auditLogOpen.value;
+      if (auditLogOpen.value) await loadAuditLog();
+    };
+
+    const revertAuditEvent = async (eventId) => {
+      const postId = activeKanbanCard.value?.post?.id;
+      if (!postId || !eventId) return;
+      const res = await apiFetch(`/api/posts/${postId}/revert/${eventId}`, { method: 'POST' });
+      if (res.ok) {
+        auditStatusText.value = 'Przywrócono stan sprzed zmiany (wymaga ponownego zatwierdzenia).';
+        await fetchKanban();
+        await loadAuditLog(postId);
+        await loadPreflight(postId);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        auditStatusText.value = `Błąd cofania: ${err.detail || res.status}`;
+      }
+    };
+
+    watch(() => activeKanbanCard.value?.post?.id, (newId) => {
+      handoffNoteInput.value = activeKanbanCard.value?.post?.operator_note || '';
+      handoffStatusText.value = '';
+      dryRunResult.value = activeKanbanCard.value?.post?.insights?.last_dry_run || null;
+      auditEvents.value = [];
+      if (newId) loadPreflight(newId);
+    });
 
     const measureCropFrame = () => {
       if (cropFrameRef.value) {
@@ -934,6 +1131,8 @@ const app = createApp({
       const formData = new FormData();
       formData.append('file', file);
 
+      uploadStatusText.value = 'Wgrywanie pliku...';
+      uploadErrorText.value = '';
       try {
         const res = await apiFetch('/api/photo/upload', {
           method: 'POST',
@@ -941,11 +1140,14 @@ const app = createApp({
         });
         const data = await res.json();
         if (!res.ok) {
-          showToast(`Błąd uploadu: ${data.detail || 'nieznany'}`);
+          uploadStatusText.value = '';
+          uploadErrorText.value = `Błąd uploadu: ${data.detail || 'nieznany'}`;
+          showToast(uploadErrorText.value);
           return;
         }
         uploadedImagePath.value = data.file_path;
         uploadedImageName.value = data.filename;
+        uploadStatusText.value = `Wgrano: ${data.filename}${data.width ? ` (${data.width}×${data.height}px)` : ''}`;
         if (data.media_kind === 'video') {
           uploadedImageUrl.value = '';
           showToast(`Wgrano klip wideo${data.duration_s ? ` (${data.duration_s}s)` : ''} — publikacja jako Reel`);
@@ -3177,6 +3379,38 @@ const app = createApp({
       submitLogin,
       logout,
       toggleAgentAccess,
+
+      // Plan 021: Untrusted agent guardrails, deterministic cropper, handoff, preflight, dry-run & audit
+      uploadStatusText,
+      uploadErrorText,
+      setAutoCropPreset,
+      centerCrop,
+      nudgeCrop,
+      stepCropZoom,
+      onNumericCropInput,
+      cropReadoutText,
+      handoffNoteInput,
+      handoffStatusText,
+      preflightData,
+      preflightLoading,
+      dryRunResult,
+      dryRunLoading,
+      previewPlatform,
+      previewCaptionExpanded,
+      auditLogOpen,
+      auditEvents,
+      auditLoading,
+      auditStatusText,
+      activePreviewCaption,
+      activePreviewThreads,
+      activePreviewHashtagCount,
+      loadPreflight,
+      runDryRun,
+      toggleIsTestCard,
+      saveHandoff,
+      loadAuditLog,
+      toggleAuditLog,
+      revertAuditEvent,
     };
   },
 });

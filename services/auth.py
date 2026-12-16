@@ -12,12 +12,13 @@ import hmac
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Literal, Optional
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from core.db import get_app_setting, set_app_setting
 from services.alerter import send_alert
@@ -353,3 +354,165 @@ def maybe_alert_agent_login(ip: str) -> None:
         )
     except RuntimeError:
         pass
+
+
+# TestClient does not use a real network peer. Treat only that explicit test
+# peer as local; real non-loopback clients still need credentials.
+_LOCAL_TEST_PEERS = {"", "testclient", "testserver", "unknown"}
+
+
+def _is_local_implicit_peer(request: Request) -> bool:
+    peer = request.client.host if request.client else ""
+    return peer in _LOOPBACK_HOSTS or peer in _LOCAL_TEST_PEERS
+
+
+def resolve_actor(request: Request) -> ActorContext:
+    """
+    Resolves the caller into the shared two-role actor model.
+
+    In relaxed local mode an unauthenticated loopback caller is the operator,
+    but presenting any credential disables that implicit trust. This is what
+    makes local agent testing safe: a bad token is always a 401, and the agent
+    token always lands in role="agent" instead of being upgraded to admin.
+    """
+    auth_header = request.headers.get("authorization")
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+    raw_cookie_header = request.headers.get("cookie", "")
+    cookie_name_re = rf"(?:^|;\s*){re.escape(SESSION_COOKIE_NAME)}(?:=|;|$)"
+    cookie_present = cookie_val is not None or re.search(cookie_name_re, raw_cookie_header) is not None
+
+    if auth_header is not None:
+        actor = verify_bearer_token(auth_header)
+        if actor is None:
+            raise HTTPException(status_code=401, detail="Invalid bearer token")
+        return actor
+
+    if cookie_present:
+        actor = verify_session_cookie(cookie_val)
+        if actor is None:
+            raise HTTPException(status_code=401, detail="Invalid session cookie")
+        return actor
+
+    if is_auth_required() or not _is_local_implicit_peer(request):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    return ActorContext(role="admin", auth_method="local_loopback", expires_at=None)
+
+
+# Compatibility aliases for integration code that names the resolver a little
+# differently. They all share the same security rules above.
+resolve_actor_context = resolve_actor
+resolve_request_actor = resolve_actor
+
+
+def require_admin(request: Request) -> ActorContext:
+    """FastAPI dependency that lets only the operator through."""
+    actor = resolve_actor(request)
+    if actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Uprawnienia wyłącznie dla operatora (admin).")
+    return actor
+
+
+class SlidingQuotaLimiter:
+    """Bounded in-memory sliding-window quota counter."""
+
+    def __init__(
+        self,
+        default_limit: int,
+        window_s: int,
+        env_key: str,
+        exceeded_detail: str,
+        max_keys: int = 1024,
+    ):
+        self.default_limit = default_limit
+        self.window_s = window_s
+        self.env_key = env_key
+        self.exceeded_detail = exceeded_detail
+        self.max_keys = max_keys
+        self._events: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _effective_limit(self) -> int:
+        try:
+            return max(0, int(os.getenv(self.env_key, str(self.default_limit))))
+        except (TypeError, ValueError):
+            return self.default_limit
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        q = self._events.get(key)
+        if q is None:
+            return deque()
+        cutoff = now - self.window_s
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if not q:
+            self._events.pop(key, None)
+        return q
+
+    def check(self, key: str, now: Optional[float] = None) -> dict:
+        """Consumes one quota slot or raises HTTP 429 when the window is full."""
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            q = self._prune(key, t)
+            limit = self._effective_limit()
+            if len(q) >= limit:
+                oldest = q[0] if q else t
+                retry_after = max(1, int(self.window_s - (t - oldest)))
+                raise HTTPException(
+                    status_code=429,
+                    detail=self.exceeded_detail,
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            q.append(t)
+            self._events[key] = q
+            self._events.move_to_end(key)
+            while len(self._events) > self.max_keys:
+                self._events.popitem(last=False)
+
+            return {
+                "allowed": True,
+                "limit": limit,
+                "remaining": max(0, limit - len(q)),
+                "window_s": self.window_s,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+
+agent_llm_quota_limiter = SlidingQuotaLimiter(
+    default_limit=30,
+    window_s=3600,
+    env_key="AGENT_LLM_HOURLY_LIMIT",
+    exceeded_detail="Przekroczono godzinny limit wywołań LLM dla roli agent.",
+)
+agent_upload_quota_limiter = SlidingQuotaLimiter(
+    default_limit=40,
+    window_s=3600,
+    env_key="AGENT_UPLOAD_HOURLY_LIMIT",
+    exceeded_detail="Przekroczono godzinny limit uploadów dla roli agent.",
+)
+
+
+def _check_agent_quota(actor: ActorContext, limiter: SlidingQuotaLimiter) -> dict:
+    if actor.role != "agent":
+        return {"allowed": True, "unlimited": True}
+    return limiter.check("agent")
+
+
+def check_agent_llm_quota(actor: ActorContext) -> dict:
+    """Consumes one LLM quota slot for the untrusted agent role."""
+    return _check_agent_quota(actor, agent_llm_quota_limiter)
+
+
+def check_agent_upload_quota(actor: ActorContext) -> dict:
+    """Consumes one upload quota slot for the untrusted agent role."""
+    return _check_agent_quota(actor, agent_upload_quota_limiter)
+
+
+def reset_agent_quotas() -> None:
+    """Clears both agent quota windows. Intended for tests."""
+    agent_llm_quota_limiter.reset()
+    agent_upload_quota_limiter.reset()

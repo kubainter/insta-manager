@@ -184,6 +184,14 @@ sequenceDiagram
 
 ---
 
+## 8b. Collaboration Guardrails, Preflight & Audit Log
+
+- **RBAC & quotas (`services/auth.py`)**: `role="agent"` is confined to `ideas` / `preparing` / `studio` drafts, blocked from `/approve`, `/publish`, `/schedule`, `DELETE`, and admin routes, and rate-limited via `AGENT_LLM_HOURLY_LIMIT` (default `30`) and `AGENT_UPLOAD_HOURLY_LIMIT` (default `40`). Editing an approved post resets `is_approved=False` and returns the card to `studio`.
+- **Media validation (`core/media_validator.py`)**: `resolve_safe_media_path` enforces containment to `assets/uploads`, `assets/covers`, and `exports`; `validate_uploaded_bytes` blocks script uploads (`.svg`/`.html`); `GET /api/posts/{id}/preflight` and `PUT /api/posts/{id}/approve` enforce Instagram `4:5`–`1.91:1` aspect ratio and container rules (`422` on blocking issues).
+- **Dry-run & audit (`core/db.py`, `services/scheduler.py`)**: `POST /api/posts/{id}/dry-run` validates media and local one-shot links with zero Meta calls; `is_test=True` cards are excluded from `claim_due_scheduled_posts` and rejected by `execute_publish_pipeline`. `post_audit_log` powers `GET /api/posts/{id}/audit-log` and admin `POST /api/posts/{id}/revert/{event_id}`.
+
+---
+
 ## 9. Running & Testing
 
 ```bash

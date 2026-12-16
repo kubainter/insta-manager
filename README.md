@@ -25,11 +25,21 @@ Personal social media publishing workbench (Instagram, Facebook Page, Threads) w
    ```
    For public exposure via Cloudflare Tunnel, see `run_public_cf.py`.
 
-## Tests
+## Tests & CI
 
 ```powershell
 .venv\Scripts\pytest.exe tests -v
+node --check frontend\js\app.js
+npm run build:css
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs both backend (`py_compile` + `pytest`) and frontend (`node --check` + `npm run build:css`) checks on every push and pull request to `main`.
+
+## Assistant Collaboration & Guardrails
+
+- **Two-role access (`admin` / `agent`)**: `services/auth.py` restricts `role="agent"` to working drafts (`ideas`, `preparing`, `studio`) with hourly LLM (`AGENT_LLM_HOURLY_LIMIT`, default `30`) and upload (`AGENT_UPLOAD_HOURLY_LIMIT`, default `40`) quotas. Approve, publish, schedule, delete, and settings routes are admin-only.
+- **Media preflight & dry-run**: `core/media_validator.py` enforces path containment, binary upload checks (rejecting `.svg`/`.html`), and Instagram aspect-ratio rules (`4:5`–`1.91:1`) via `GET /api/posts/{id}/preflight` and `POST /api/posts/{id}/dry-run` (`is_test` cards can never publish live).
+- **Audit log & revert**: `GET /api/posts/{id}/audit-log` tracks draft changes and handoff notes; admins can roll back any revision via `POST /api/posts/{id}/revert/{event_id}`.
 
 ## Production Deployment
 

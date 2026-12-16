@@ -143,6 +143,8 @@ async def execute_publish_pipeline(
     succeeded, or MetaPublishRateLimitError before any Meta call when the
     rolling 24 h API publish cap is exhausted.
     """
+    if getattr(post, "is_test", False):
+        raise RuntimeError("Karta testowa (dry-run) nie może zostać opublikowana na żywo.")
     targets = set(post.publish_targets or ["instagram"])
     if not targets:
         raise ValueError("Nie wybrano żadnej platformy publikacji.")

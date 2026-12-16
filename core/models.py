@@ -170,6 +170,11 @@ class Post(BaseModel):
     publish_status: Optional[PublishStatus] = None
     publish_attempts: int = 0
     last_container_id: Optional[str] = None
+    is_test: bool = False
+    handoff_state: Optional[Literal["ready_for_review", "blocked_needs_decision", "propose_discard"]] = None
+    operator_note: Optional[str] = Field(default=None, max_length=1000)
+    operator_note_author: Optional[str] = None
+    operator_note_at: Optional[str] = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -249,6 +254,24 @@ class PostUpdate(BaseModel):
     publish_status: Optional[PublishStatus] = None
     publish_attempts: int = 0
     last_container_id: Optional[str] = None
+    is_test: Optional[bool] = None
+    handoff_state: Optional[Literal["ready_for_review", "blocked_needs_decision", "propose_discard"]] = None
+    operator_note: Optional[str] = Field(default=None, max_length=1000)
+    operator_note_author: Optional[str] = None
+    operator_note_at: Optional[str] = None
+
+
+class PostAuditEvent(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    post_id: str
+    card_id: Optional[str] = None
+    actor_role: Literal["admin", "agent", "system"]
+    action: str
+    changed_fields: List[str] = Field(default_factory=list)
+    before_state: Dict[str, Any] = Field(default_factory=dict)
+    after_state: Dict[str, Any] = Field(default_factory=dict)
+    client_ip: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
 
 
 class PostComment(BaseModel):

@@ -1,9 +1,11 @@
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import main
 from main import app
@@ -20,6 +22,23 @@ def client():
 @pytest.fixture
 def untrusted_client():
     return TestClient(app)
+
+
+@pytest.fixture
+def valid_upload_image():
+    """Creates one real feed-legal JPEG in the upload root and cleans it up."""
+    uploads = Path("assets/uploads")
+    uploads.mkdir(parents=True, exist_ok=True)
+    path = uploads / f"test_valid_{uuid4().hex}.jpg"
+    Image.new("RGB", (1080, 1350), (70, 110, 150)).save(path, format="JPEG", quality=90)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _uploads_api_path(path: Path) -> str:
+    return path.as_posix()
 
 
 def test_mutating_api_requires_local_client_header(untrusted_client, client):
@@ -271,7 +290,7 @@ def test_api_copy_render_mockup(client):
     assert data["mockup_url"].endswith(".png")
 
 
-def test_api_kanban_post_integration_and_export(client):
+def test_api_kanban_post_integration_and_export(client, valid_upload_image):
     # 1. Create card with draft_notes and board_game_id
     res = client.post("/api/kanban", json={
         "title": "Integrated Post Workflow",
@@ -294,15 +313,16 @@ def test_api_kanban_post_integration_and_export(client):
     post_id = post["id"]
 
     # 3. Simulate Studio / Copywriter saving thumbnail and generated caption
+    thumb_path = _uploads_api_path(valid_upload_image)
     update_res = client.put(f"/api/posts/{post_id}", json={
-        "thumbnail_url": "/assets/uploads/test_thumb.png",
+        "thumbnail_url": thumb_path,
         "generated_caption": "Czy warto grać w Nemesis solo? Moje wrażenia! #nemesis #gryplanszowe",
         "caption": "Czy warto grać w Nemesis solo? Moje wrażenia! #nemesis #gryplanszowe",
         "hook_type": "situational"
     })
     assert update_res.status_code == 200
     updated_post = update_res.json()
-    assert updated_post["thumbnail_url"] == "/assets/uploads/test_thumb.png"
+    assert updated_post["thumbnail_url"] == thumb_path
     assert updated_post["hook_type"] == "situational"
 
     # 4. Approve post -> Card status moves to 'approved'
@@ -374,16 +394,17 @@ def test_api_card_returns_full_dict_with_post_and_draft_notes_update(client):
 # Kanban state-machine gates + publish pre-flight (PR-1/PR-2)
 # ============================================================
 
-def _make_publishable_post(client):
+def _make_publishable_post(client, image_path: Path):
     """Creates a card + post ready for publish; returns (card_id, post_id)."""
     create_res = client.post("/api/kanban", json={"title": "Publishable post"})
     card_id = create_res.json()["id"]
     post_id = create_res.json()["post"]["id"]
-    client.put(f"/api/posts/{post_id}", json={
+    update_res = client.put(f"/api/posts/{post_id}", json={
         "caption": "Solidna partia solo! #botangrasam",
-        "media_paths": ["https://cdn.example.com/x.jpg"],
+        "media_paths": [_uploads_api_path(image_path)],
         "is_approved": True,
     })
+    assert update_res.status_code == 200
     return card_id, post_id
 
 
@@ -441,8 +462,8 @@ def test_api_schedule_requires_publishable_post(client):
     client.delete(f"/api/kanban/{card_id}")
 
 
-def test_api_schedule_accepts_publishable_post(client):
-    card_id, post_id = _make_publishable_post(client)
+def test_api_schedule_accepts_publishable_post(client, valid_upload_image):
+    card_id, post_id = _make_publishable_post(client, valid_upload_image)
     res = client.post(f"/api/posts/{post_id}/schedule", json={"scheduled_for": "2030-01-01T12:00:00"})
     assert res.status_code == 200
     assert res.json()["scheduled_for"].startswith("2030-01-01")
@@ -451,8 +472,8 @@ def test_api_schedule_accepts_publishable_post(client):
     client.delete(f"/api/kanban/{card_id}")
 
 
-def test_api_schedule_rejects_overlong_caption(client):
-    card_id, post_id = _make_publishable_post(client)
+def test_api_schedule_rejects_overlong_caption(client, valid_upload_image):
+    card_id, post_id = _make_publishable_post(client, valid_upload_image)
     client.put(f"/api/posts/{post_id}", json={"caption": "x" * 2300})
     res = client.post(f"/api/posts/{post_id}/schedule", json={"scheduled_for": "2030-01-01T12:00:00"})
     assert res.status_code == 422
@@ -460,10 +481,11 @@ def test_api_schedule_rejects_overlong_caption(client):
     client.delete(f"/api/kanban/{card_id}")
 
 
-def test_api_publish_returns_202_and_finishes_in_background(client, monkeypatch):
+def test_api_publish_returns_202_and_finishes_in_background(client, monkeypatch, valid_upload_image):
     monkeypatch.setattr(main.meta_publisher, "access_token", "tok")
     monkeypatch.setattr(main.meta_publisher, "ig_user_id", "ig1")
     monkeypatch.setattr(main.meta_publisher, "poll_interval", 0)
+    monkeypatch.setattr(main.meta_publisher, "public_base_url", "https://media.example.test")
     # Keep the test hermetic — real crosspost credentials may live in .env
     monkeypatch.delenv("FB_PAGE_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("FB_PAGE_ID", raising=False)
@@ -480,7 +502,7 @@ def test_api_publish_returns_202_and_finishes_in_background(client, monkeypatch)
 
     monkeypatch.setattr(main.meta_publisher, "_graph_request", fake_request)
 
-    card_id, post_id = _make_publishable_post(client)
+    card_id, post_id = _make_publishable_post(client, valid_upload_image)
     res = client.post(f"/api/posts/{post_id}/publish", json={})
     assert res.status_code == 202
     assert res.json()["publish_status"] == "processing"
@@ -620,7 +642,7 @@ def test_api_signatures_endpoints(client):
     assert client.delete(f"/api/signatures/{sig['id']}").status_code == 404
 
 
-def test_duplicate_card_copies_draft(client):
+def test_duplicate_card_copies_draft(client, valid_upload_image):
     c_res = client.post("/api/kanban", json={
         "title": "Top 3 gry solo",
         "status": "approved",
@@ -637,7 +659,7 @@ def test_duplicate_card_copies_draft(client):
         "threads_caption": "Krótki opis Threads",
         "first_comment": "Link w komentarzu",
         "hook_type": "situational",
-        "media_paths": ["/assets/photo1.jpg"],
+        "media_paths": [_uploads_api_path(valid_upload_image)],
         "is_approved": True,
         "external_id": "ig_999",
     })

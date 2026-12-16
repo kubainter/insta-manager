@@ -125,6 +125,7 @@ def _clear_llm_env(monkeypatch):
 async def test_llm_copywriter_agy_provider_mocked(monkeypatch):
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("AGY_ENABLED", "1")
+    monkeypatch.setenv("AGY_MCP_SCRIPT", __file__)
 
     async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
         if tool_name == "check_health":
@@ -146,7 +147,9 @@ async def test_llm_copywriter_agy_provider_mocked(monkeypatch):
 async def test_llm_copywriter_devin_provider_mocked(monkeypatch):
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
+    monkeypatch.setenv("DEVIN_MCP_SCRIPT", __file__)
     monkeypatch.setenv("AGY_ENABLED", "1")  # Devin wins when both local agents are healthy
+    monkeypatch.setenv("AGY_MCP_SCRIPT", __file__)
     captured = {}
 
     async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
@@ -186,6 +189,7 @@ async def test_provider_chain_default_prefers_devin_over_cloud(monkeypatch):
     """Default chain: devin first, then ollama, then keyed cloud providers."""
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
+    monkeypatch.setenv("DEVIN_MCP_SCRIPT", __file__)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
     monkeypatch.delenv("LLM_PROVIDER_CHAIN", raising=False)
 
@@ -262,7 +266,9 @@ async def test_llm_copywriter_devin_failure_uses_template_fallback(monkeypatch):
 async def test_llm_copywriter_devin_unhealthy_uses_agy_fallback(monkeypatch):
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
+    monkeypatch.setenv("DEVIN_MCP_SCRIPT", __file__)
     monkeypatch.setenv("AGY_ENABLED", "1")
+    monkeypatch.setenv("AGY_MCP_SCRIPT", __file__)
 
     async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
         if tool_name == "devin_auth_status":
@@ -286,6 +292,7 @@ async def test_llm_copywriter_botex_provider_mocked(monkeypatch, tmp_path):
     _clear_llm_env(monkeypatch)
     monkeypatch.delenv("AGY_ENABLED", raising=False)
     monkeypatch.setenv("BOTEX_ENABLED", "1")
+    monkeypatch.setenv("BOTEX_MCP_SCRIPT", __file__)
     monkeypatch.setenv("BOTEX_OUT_DIR", str(tmp_path))
 
     async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
