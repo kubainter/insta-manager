@@ -646,7 +646,7 @@ def _local_media_token_check(media_inputs: List[str]) -> Dict[str, Any]:
         try:
             resolved = resolve_safe_media_path(raw_path)
         except ValueError as exc:
-            item["error"] = str(exc)
+            item["error"] = "one-shot media token check failed"
             continue
         if not resolved.exists() or not resolved.is_file():
             item["error"] = "media file does not exist"

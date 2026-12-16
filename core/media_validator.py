@@ -345,7 +345,7 @@ def _validate_image_file(path: Path, item: Dict[str, Any], blocking_issues: List
     try:
         metadata = _inspect_image_bytes(path.read_bytes())
     except (OSError, ValueError) as exc:
-        _add_issue(item, blocking_issues, f"image cannot be decoded safely: {exc}")
+        _add_issue(item, blocking_issues, "image cannot be decoded safely")
         return
 
     item.update(metadata)
@@ -380,7 +380,7 @@ def _validate_video_file(path: Path, item: Dict[str, Any], blocking_issues: List
     try:
         probe = _probe_video_file(path)
     except OSError as exc:
-        _add_issue(item, blocking_issues, f"video cannot be read: {exc}")
+        _add_issue(item, blocking_issues, "video cannot be read")
         return
 
     item.update({k: v for k, v in probe.items() if v is not None})
@@ -447,7 +447,7 @@ def validate_media_for_instagram(
         try:
             resolved = resolve_safe_media_path(raw_path)
         except ValueError as exc:
-            _add_issue(item, blocking_issues, str(exc))
+            _add_issue(item, blocking_issues, "invalid or disallowed media path")
             continue
         item["resolved_path"] = str(resolved)
 
@@ -461,7 +461,7 @@ def validate_media_for_instagram(
         try:
             size_bytes = resolved.stat().st_size
         except OSError as exc:
-            _add_issue(item, blocking_issues, f"media file cannot be stat'ed: {exc}")
+            _add_issue(item, blocking_issues, "media file cannot be accessed")
             continue
         item["size_bytes"] = size_bytes
 
