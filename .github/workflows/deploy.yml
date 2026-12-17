@@ -76,7 +76,11 @@ jobs:
           host="$(printf '%s' "$DEPLOY_HOST" | tr -d '[:space:]')"
           user="$(printf '%s' "$DEPLOY_USER" | tr -d '[:space:]')"
           port="$(printf '%s' "${DEPLOY_PORT:-22}" | tr -d '[:space:]')"
+          # Run the deploy script AS OF the target commit, not the stale copy
+          # sitting on the server — otherwise fixes to deploy.sh itself could
+          # never propagate through the run that carries them (the re-exec
+          # guard intentionally executes the pre-pull copy).
           ssh -i ~/.ssh/deploy_key -p "$port" \
             -o BatchMode=yes -o ConnectTimeout=15 \
             "$user@$host" \
-            'bash /opt/insta-manager/deploy/deploy.sh'
+            'set -e; cd /opt/insta-manager && git fetch -q origin main && git show origin/main:deploy/deploy.sh > /tmp/insta-deploy-latest.sh && bash /tmp/insta-deploy-latest.sh'

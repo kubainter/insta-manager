@@ -194,11 +194,18 @@ sudo chown -R insta:insta /opt/insta-manager/assets/uploads /opt/insta-manager/a
 sudo chgrp <deployuser> /var/backups/insta-manager
 sudo chmod g+w /var/backups/insta-manager
 
-# e) Scoped passwordless sudo for the service restart ONLY.
-#    Verify the systemctl path first: `which systemctl` (Debian 12: /usr/bin/systemctl).
-echo '<deployuser> ALL=(root) NOPASSWD: /usr/bin/systemctl restart insta-manager' \
-  | sudo tee /etc/sudoers.d/insta-deploy
+# e) Scoped passwordless sudo — exactly two commands.
+#    Verify paths first: `which systemctl sqlite3` (Debian 12: /usr/bin/...).
+#    The sqlite3-as-insta rule exists because publisher.db is a WAL database:
+#    even reading it requires write access to the -wal/-shm sidecars, which
+#    only the insta user has. This does not widen the effective blast radius —
+#    anyone who can edit the application code already controls what insta runs.
+sudo tee /etc/sudoers.d/insta-deploy <<'EOF'
+<deployuser> ALL=(root) NOPASSWD: /usr/bin/systemctl restart insta-manager
+<deployuser> ALL=(insta) NOPASSWD: /usr/bin/sqlite3
+EOF
 sudo chmod 0440 /etc/sudoers.d/insta-deploy
+sudo visudo -c -f /etc/sudoers.d/insta-deploy
 ```
 
 ### 9.2 Two separate keypairs — do not confuse them
