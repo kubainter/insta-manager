@@ -276,6 +276,20 @@ class PostAuditEvent(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class PersonaVersion(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    version_no: int
+    status: Literal["candidate", "active", "superseded", "rejected"]
+    profile: Dict[str, Any] = Field(default_factory=dict)
+    sha256: str
+    parent_version_no: Optional[int] = None
+    source_type: Literal["import", "refresh", "suggestion", "manual", "rollback"]
+    created_by: Literal["admin", "agent", "system"] = "system"
+    note: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    activated_at: Optional[str] = None
+
+
 class PostComment(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     post_id: str

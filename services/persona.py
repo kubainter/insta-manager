@@ -20,6 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.db import (
+    activate_persona_version,
+    create_persona_version,
+    get_active_persona_version,
+)
 from services.persona_schema import validate_persona_profile
 
 logger = logging.getLogger(__name__)
@@ -81,12 +86,40 @@ def _chunk_captions(captions: List[str], max_chars: int = _CORPUS_CHUNK_CHARS) -
     return chunks
 
 
-def load_persona(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
-    """Loads the persisted persona profile, or None if never generated."""
+def load_legacy_persona_file(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
+    """Reads the legacy persona.json file verbatim (no DB involvement)."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def load_persona(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
+    """
+    Loads the active persona version from the DB (authoritative), falling back
+    to the legacy persona.json file while no versions exist. Returned profiles
+    carry `persona_version`/`persona_version_sha` provenance keys.
+    """
+    try:
+        active = get_active_persona_version()
+    except Exception:
+        logger.warning("persona_versions lookup failed; falling back to file", exc_info=True)
+        active = None
+    if active is not None:
+        try:
+            file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            created_at = datetime.fromisoformat(str(active.created_at).replace("Z", "+00:00"))
+            if file_mtime > created_at:
+                logger.warning(
+                    "persona.json is newer than active DB persona version — DB wins"
+                )
+        except Exception:
+            pass
+        profile = dict(active.profile)
+        profile["persona_version"] = active.version_no
+        profile["persona_version_sha"] = active.sha256[:12]
+        return profile
+    return load_legacy_persona_file(path)
 
 
 class PersonaService:
@@ -135,8 +168,22 @@ class PersonaService:
         cleaned["validation_flags"] = flags
         profile = cleaned
 
+        # Legacy mirror is written BEFORE the version row so its mtime stays
+        # older than created_at and load_persona's drift warning stays quiet.
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        try:
+            version = create_persona_version(
+                profile,
+                source_type="refresh",
+                created_by="admin",
+                status="candidate",
+            )
+            activate_persona_version(version.version_no)
+            profile["persona_version"] = version.version_no
+        except Exception as e:
+            logger.warning("Persona version bookkeeping failed (%s); file mirror kept", e)
         return profile
 
     async def _analyze_corpus(self, captions: List[str]) -> Dict[str, Any]:
