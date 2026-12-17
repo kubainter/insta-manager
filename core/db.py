@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -15,6 +16,7 @@ from core.models import (
     KanbanCardCreate,
     KanbanCardUpdate,
     KanbanStatus,
+    PersonaVersion,
     Post,
     PostAuditEvent,
     PostCreate,
@@ -272,6 +274,30 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audit_post_created "
             "ON post_audit_log(post_id, created_at DESC);"
+        )
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS persona_versions (
+            id TEXT PRIMARY KEY,
+            version_no INTEGER NOT NULL UNIQUE,
+            status TEXT NOT NULL CHECK (status IN ('candidate','active','superseded','rejected')),
+            profile_json TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            parent_version_no INTEGER,
+            source_type TEXT NOT NULL,
+            created_by TEXT NOT NULL DEFAULT 'system',
+            note TEXT,
+            created_at TEXT NOT NULL,
+            activated_at TEXT
+        );
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_persona_versions_status "
+            "ON persona_versions(status);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_persona_versions_version_no "
+            "ON persona_versions(version_no);"
         )
 
 
@@ -1767,3 +1793,178 @@ def get_post_audit_event(
     if not row:
         return None
     return _row_to_post_audit_event(row)
+
+
+# ==========================================
+# Persona Versions (immutable history)
+# ==========================================
+
+def _canonical_profile_json(profile: Dict[str, Any]) -> str:
+    """Canonical JSON used for storage and the version sha256."""
+    return json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _persona_version_from_row(row: sqlite3.Row) -> PersonaVersion:
+    return PersonaVersion(
+        id=row["id"],
+        version_no=row["version_no"],
+        status=row["status"],
+        profile=json.loads(row["profile_json"]),
+        sha256=row["sha256"],
+        parent_version_no=row["parent_version_no"],
+        source_type=row["source_type"],
+        created_by=row["created_by"],
+        note=row["note"],
+        created_at=row["created_at"],
+        activated_at=row["activated_at"],
+    )
+
+
+def create_persona_version(
+    profile: Dict[str, Any],
+    source_type: str,
+    created_by: str = "system",
+    status: str = "candidate",
+    parent_version_no: Optional[int] = None,
+    note: Optional[str] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> PersonaVersion:
+    """
+    Append a new immutable persona version. version_no is allocated inside the
+    same transaction as the insert (single-worker WAL deployment invariant).
+    profile_json is never UPDATEd afterwards — only status/activated_at mutate.
+    """
+    profile_json = _canonical_profile_json(profile)
+    sha = hashlib.sha256(profile_json.encode("utf-8")).hexdigest()
+    now = utc_now_iso()
+    activated_at = now if status == "active" else None
+
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version_no), 0) + 1 AS next_no FROM persona_versions"
+        ).fetchone()
+        version_no = int(row["next_no"])
+        version_id = uuid4().hex
+        conn.execute(
+            """
+            INSERT INTO persona_versions (
+                id, version_no, status, profile_json, sha256, parent_version_no,
+                source_type, created_by, note, created_at, activated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                version_id, version_no, status, profile_json, sha,
+                parent_version_no, source_type, created_by, note, now, activated_at,
+            ),
+        )
+
+    return PersonaVersion(
+        id=version_id,
+        version_no=version_no,
+        status=status,  # type: ignore[arg-type]
+        profile=profile,
+        sha256=sha,
+        parent_version_no=parent_version_no,
+        source_type=source_type,  # type: ignore[arg-type]
+        created_by=created_by,  # type: ignore[arg-type]
+        note=note,
+        created_at=now,
+        activated_at=activated_at,
+    )
+
+
+def get_persona_version(
+    version_no: int,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaVersion]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_versions WHERE version_no = ?", (version_no,)
+        ).fetchone()
+    return _persona_version_from_row(row) if row else None
+
+
+def get_active_persona_version(
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaVersion]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_versions WHERE status = 'active' "
+            "ORDER BY version_no DESC LIMIT 1"
+        ).fetchone()
+    return _persona_version_from_row(row) if row else None
+
+
+def list_persona_versions(
+    limit: int = 50,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> List[PersonaVersion]:
+    """Newest first."""
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM persona_versions ORDER BY version_no DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [_persona_version_from_row(r) for r in rows]
+
+
+def persona_version_count(db_path: Path | str = DEFAULT_DB_PATH) -> int:
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS c FROM persona_versions").fetchone()
+    return int(row["c"]) if row else 0
+
+
+def activate_persona_version(
+    version_no: int,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaVersion]:
+    """
+    Atomically supersede the current active row(s) and activate the target.
+    Returns the activated version, None when missing, raises ValueError on
+    a rejected target.
+    """
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        target = conn.execute(
+            "SELECT status FROM persona_versions WHERE version_no = ?", (version_no,)
+        ).fetchone()
+        if not target:
+            return None
+        if target["status"] == "rejected":
+            raise ValueError("cannot activate a rejected persona version")
+        conn.execute(
+            "UPDATE persona_versions SET status = 'superseded' WHERE status = 'active'"
+        )
+        conn.execute(
+            "UPDATE persona_versions SET status = 'active', activated_at = ? "
+            "WHERE version_no = ?",
+            (now, version_no),
+        )
+    return get_persona_version(version_no, db_path=db_path)
+
+
+def rollback_persona_to(
+    version_no: int,
+    created_by: str = "admin",
+    note: Optional[str] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaVersion]:
+    """
+    Create a NEW version copying the target's profile (source_type='rollback',
+    parent_version_no=target) and activate it. The target row is never mutated.
+    """
+    target = get_persona_version(version_no, db_path=db_path)
+    if not target:
+        return None
+    if target.status == "rejected":
+        raise ValueError("cannot rollback to a rejected persona version")
+    new_version = create_persona_version(
+        profile=target.profile,
+        source_type="rollback",
+        created_by=created_by,
+        status="candidate",
+        parent_version_no=target.version_no,
+        note=note,
+        db_path=db_path,
+    )
+    return activate_persona_version(new_version.version_no, db_path=db_path)

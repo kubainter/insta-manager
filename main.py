@@ -40,10 +40,12 @@ from core.bgg_csv_parser import parse_bgg_csv
 from core.copy_engine import CopyEngine, sanitize_llm_artifacts
 from core.db import (
     DEFAULT_DB_PATH,
+    activate_persona_version,
     append_post_audit_event,
     claim_post_for_publish,
     count_recent_publishes,
     create_card,
+    create_persona_version,
     create_post,
     create_signature,
     delete_card,
@@ -52,6 +54,7 @@ from core.db import (
     get_board_game,
     get_card,
     get_game_memory,
+    get_persona_version,
     get_post,
     get_post_audit_event,
     get_post_by_card_id,
@@ -60,14 +63,17 @@ from core.db import (
     init_db,
     list_board_games,
     list_cards,
+    list_persona_versions,
     list_populated_idea_refs,
     list_post_audit_events,
     list_publishers,
     list_shelf_summaries,
     list_signatures,
     move_card,
+    persona_version_count,
     postpone_card,
     record_idea_suggestion,
+    rollback_persona_to,
     search_board_games,
     set_post_publish_error,
     set_post_schedule,
@@ -146,7 +152,7 @@ from services.kickstarter_impl import KickstarterRadar
 from services.llm_copywriter_impl import LLMCopywriter
 from services.media_links import media_links
 from services.meta_publisher_impl import MetaPublisher, MetaPublisherError, REQUIRED_UNIFIED_SCOPES
-from services.persona import PersonaService, load_persona
+from services.persona import PersonaService, load_legacy_persona_file, load_persona
 from services.proactive_radar_impl import URGENCY_ORDER, ProactiveRadar, _normalize_name
 from services.rss_radar import PublisherNewsRadar
 from services.scheduler import PublishScheduler, build_publish_media, execute_publish_pipeline
@@ -2184,6 +2190,97 @@ def api_persona(_admin_actor: ActorContext = Depends(require_admin)):
     if not profile:
         return {"exists": False}
     return {"exists": True, **profile}
+
+
+def _persona_version_meta(version) -> dict:
+    return {
+        "version_no": version.version_no,
+        "status": version.status,
+        "sha256": version.sha256[:12],
+        "source_type": version.source_type,
+        "created_by": version.created_by,
+        "note": version.note,
+        "created_at": version.created_at,
+        "activated_at": version.activated_at,
+        "parent_version_no": version.parent_version_no,
+    }
+
+
+@app.get("/api/persona/versions")
+def api_persona_versions(
+    limit: int = 50,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
+    """Lists persona versions, newest first (metadata only, no profiles)."""
+    return {"versions": [_persona_version_meta(v) for v in list_persona_versions(limit=limit)]}
+
+
+@app.get("/api/persona/versions/{version_no}")
+def api_persona_version(version_no: int, _admin_actor: ActorContext = Depends(require_admin)):
+    """Returns the full stored profile of one persona version."""
+    version = get_persona_version(version_no)
+    if not version:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    return version.model_dump()
+
+
+@app.post("/api/persona/versions/{version_no}/activate")
+def api_persona_version_activate(
+    version_no: int,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
+    """Activates a candidate/superseded version; the previous active becomes superseded."""
+    existing = get_persona_version(version_no)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    if existing.status == "rejected":
+        raise HTTPException(status_code=409, detail="Cannot activate a rejected persona version")
+    activated = activate_persona_version(version_no)
+    return {"version_no": activated.version_no, "status": activated.status}
+
+
+@app.post("/api/persona/versions/{version_no}/rollback")
+def api_persona_version_rollback(
+    version_no: int,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
+    """Creates and activates a NEW version copying the target's profile."""
+    existing = get_persona_version(version_no)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    if existing.status == "rejected":
+        raise HTTPException(status_code=409, detail="Cannot rollback to a rejected persona version")
+    try:
+        rolled = rollback_persona_to(version_no, created_by="admin")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    if not rolled:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    return {
+        "version_no": rolled.version_no,
+        "status": rolled.status,
+        "rolled_back_from": version_no,
+    }
+
+
+@app.post("/api/persona/import-legacy")
+def api_persona_import_legacy(_admin_actor: ActorContext = Depends(require_admin)):
+    """
+    One-time migration: imports data/persona.json verbatim as version 1
+    (source_type='import', status='active'). 409 once any version exists.
+    """
+    if persona_version_count() > 0:
+        raise HTTPException(status_code=409, detail="Persona versions already exist")
+    profile = load_legacy_persona_file()
+    if not profile:
+        raise HTTPException(status_code=404, detail="No legacy persona file to import")
+    version = create_persona_version(
+        profile,
+        source_type="import",
+        created_by="admin",
+        status="active",
+    )
+    return {"version_no": version.version_no, "status": version.status}
 
 
 @app.post("/api/persona/refresh")
