@@ -273,9 +273,6 @@ async def run_matrix() -> int:
         "PUBLISHER_DB": str(test_db),
         "PUBLISHER_EXPORT_DIR": tmp_export_dir,
         "RADAR_AUTOPOPULATE_ENABLED": "0",
-        "AGY_ENABLED": "0",
-        "BOTEX_ENABLED": "0",
-        "DEVIN_LOCAL_ENABLED": "0",
         "PUBLISHER_DISABLE_DOTENV": "1",
     }
 

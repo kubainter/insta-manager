@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field
 
 
-LLMProvider = Literal["openrouter", "openai", "anthropic", "ollama", "devin", "agy", "botex", "custom_mcp"]
+LLMProvider = Literal["openrouter", "openai", "anthropic", "ollama"]
 ToneStyle = Literal["authentic_player", "tactical_deep_dive", "dramatic_story", "honest_critique"]
 
 
@@ -67,8 +67,7 @@ class LLMCopywriterContract(ABC):
     Real LLM Copywriting Assistant for @botan_gra_sam.
     
     Transforms raw player notes into engaging, anti-slop Instagram captions.
-    Supports OpenRouter, OpenAI, Anthropic, local Ollama, and local MCP agents
-    (Devin first, with Agy/BoteX as opt-in fallbacks).
+    Supports OpenRouter, OpenAI, Anthropic, and local Ollama.
     """
 
     @abstractmethod

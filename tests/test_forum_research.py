@@ -11,8 +11,6 @@ from services.bgg_forum_impl import (
     classify_thread,
 )
 from services.forum_researcher import ForumResearcher, BotexResearcher
-from services.llm_copywriter_impl import LLMCopywriter
-from contracts.llm_copywriter import BoardGameContext
 import main
 
 
@@ -219,8 +217,6 @@ async def test_forum_researcher_openrouter_direct(monkeypatch):
 async def test_forum_researcher_offline_fallback(monkeypatch):
     monkeypatch.delenv("OPENROUTER_RESEARCH_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.delenv("CUSTOM_MCP_ENABLED", raising=False)
-    monkeypatch.delenv("BOTEX_ENABLED", raising=False)
 
     researcher = ForumResearcher()
     notes, angle = await researcher.synthesize_thread(
@@ -230,46 +226,6 @@ async def test_forum_researcher_offline_fallback(monkeypatch):
 
     assert "Ark Nova vs Terraforming Mars" in notes
     assert angle == "VERSUS"
-
-
-@pytest.mark.asyncio
-async def test_llm_copywriter_custom_mcp_provider_mocked(monkeypatch, tmp_path):
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("AGY_ENABLED", raising=False)
-    monkeypatch.setenv("CUSTOM_MCP_ENABLED", "1")
-    monkeypatch.setenv("CUSTOM_MCP_SCRIPT", __file__)
-    monkeypatch.setenv("CUSTOM_MCP_OUT_DIR", str(tmp_path))
-
-    async def no_ollama(self):
-        return False
-
-    monkeypatch.setattr(LLMCopywriter, "_ollama_available", no_ollama)
-
-    import re
-    from pathlib import Path
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        if tool_name == "check_health":
-            return "[SUCCESS] Custom agent engine is fully ready"
-        assert tool_name == "run_subagent"
-        m = re.search(r'DOKŁADNIE do pliku "([^"]+)"', arguments["task"])
-        Path(m.group(1)).write_text(
-            '{"caption": "Wpis wygenerowany przez zewnętrzny harness MCP.", "hashtags": ["#planszowki", "#gry", "#boardgames"]}',
-            encoding="utf-8",
-        )
-        return "[SUCCESS] Custom agent finished task"
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
-    writer = LLMCopywriter()
-    res = await writer.compose_caption(
-        notes="Ciężka partia solo, automa wygrała dwoma punktami w ostatniej turze.",
-        chosen_hook="Czy Nemesis to najlepszy survival?",
-        game=BoardGameContext(id="244114", name="Nemesis"),
-    )
-    assert res.body == "Wpis wygenerowany przez zewnętrzny harness MCP."
-    assert 3 <= len(res.hashtags) <= 5
 
 
 def test_api_forum_endpoints_with_curation(monkeypatch):
@@ -403,9 +359,6 @@ def test_forum_researcher_json_parsing_resilience():
 async def test_forum_researcher_zdr_403_warning_and_fallback(monkeypatch):
     monkeypatch.setenv("OPENROUTER_RESEARCH_API_KEY", "sk-or-v1-zdr-key")
     monkeypatch.setenv("OPENROUTER_RESEARCH_MODEL", "google/gemini-2.0-flash-lite-preview-02-05:free")
-    monkeypatch.delenv("BOTEX_ENABLED", raising=False)
-    monkeypatch.delenv("AGY_ENABLED", raising=False)
-    monkeypatch.delenv("CUSTOM_MCP_ENABLED", raising=False)
 
     researcher = ForumResearcher()
 
@@ -479,8 +432,6 @@ async def test_forum_researcher_retries_transient_then_next_model(monkeypatch):
     monkeypatch.setenv("OPENROUTER_RESEARCH_MODEL", "model-a")
     monkeypatch.setenv("OPENROUTER_RESEARCH_FALLBACK_MODELS", "model-b")
     monkeypatch.setenv("OPENROUTER_RESEARCH_RETRIES", "2")
-    monkeypatch.delenv("CUSTOM_MCP_ENABLED", raising=False)
-    monkeypatch.delenv("BOTEX_ENABLED", raising=False)
 
     researcher = ForumResearcher()
 
@@ -505,8 +456,6 @@ async def test_forum_researcher_hard_4xx_skips_to_next_model(monkeypatch):
     monkeypatch.setenv("OPENROUTER_RESEARCH_MODEL", "model-a")
     monkeypatch.setenv("OPENROUTER_RESEARCH_FALLBACK_MODELS", "model-b")
     monkeypatch.setenv("OPENROUTER_RESEARCH_RETRIES", "3")
-    monkeypatch.delenv("CUSTOM_MCP_ENABLED", raising=False)
-    monkeypatch.delenv("BOTEX_ENABLED", raising=False)
 
     researcher = ForumResearcher()
 
@@ -539,10 +488,9 @@ def test_api_health_llm_reports_both_openrouter_tiers(monkeypatch):
     assert "openrouter" in data
     assert data["openrouter"]["configured"] is True
 
-    assert "devin" in data
-    assert data["devin"]["configured"] is False  # tests force DEVIN_LOCAL_ENABLED=0 in conftest
-    assert "custom_mcp" in data
-    assert "botex" in data
+    # Removed local-agent providers must not appear in the health report
+    for removed in ("devin", "agy", "botex", "custom_mcp"):
+        assert removed not in data
 
 
 def test_kanban_card_creation_with_synthesized_data(monkeypatch):

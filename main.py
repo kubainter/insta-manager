@@ -1980,33 +1980,6 @@ async def api_health_llm(_admin_actor: ActorContext = Depends(require_admin)):
         ollama_detail = str(e)[:80]
     results["ollama"] = {"configured": True, "ok": ollama_ok, "detail": ollama_detail}
 
-    # --- Local agent providers (Devin / Agy / Custom MCP) ---
-    for kind, env_var in (
-        ("devin", "DEVIN_LOCAL_ENABLED"),
-        ("agy", "AGY_ENABLED"),
-        ("custom_mcp", "CUSTOM_MCP_ENABLED"),
-    ):
-        enabled = llm_copywriter._agent_enabled(kind)
-        if not enabled:
-            results[kind] = {
-                "configured": False, "ok": False,
-                "detail": f"{env_var}=0 — wyłączony",
-            }
-            continue
-        cfg = llm_copywriter._agent_config(kind)
-        if not os.path.exists(cfg["script"]):
-            results[kind] = {
-                "configured": True, "ok": False,
-                "detail": f"skrypt MCP nie znaleziony: {cfg['script']}",
-            }
-            continue
-        ok = await llm_copywriter._agent_health_ok(kind)
-        detail = llm_copywriter._agent_health_detail.get(kind, "OK" if ok else "probe nieudany")
-        results[kind] = {"configured": True, "ok": ok, "detail": detail}
-
-    # Backward compatibility alias
-    results["botex"] = results["custom_mcp"]
-
     return results
 
 
@@ -3222,7 +3195,7 @@ class SetProviderPayload(BaseModel):
     provider: Optional[str] = None  # None / "" → clear override (auto-detect)
 
 
-VALID_PROVIDERS = {"openrouter", "openai", "anthropic", "ollama", "devin", "agy", "botex", "custom_mcp"}
+VALID_PROVIDERS = {"openrouter", "openai", "anthropic", "ollama"}
 
 
 @app.put("/api/copy/provider")

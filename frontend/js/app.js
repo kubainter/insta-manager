@@ -2924,9 +2924,6 @@ const app = createApp({
         openai: 'OpenAI',
         anthropic: 'Anthropic',
         ollama: 'Ollama (local)',
-        devin: 'Devin (local MCP)',
-        agy: 'Agy (Antigravity MCP)',
-        custom_mcp: 'Custom Agent (MCP)',
       };
       const data = llmStatus.value || {};
       return Object.keys(labels).map((key) => {

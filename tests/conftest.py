@@ -1,12 +1,10 @@
-# Test isolation: never spawn real agent runtimes (Agy/BoteX) during the suite.
-# .env may enable them for production use; unit tests must stay deterministic.
+# Test isolation: the copywriter provider chain must stay deterministic —
+# .env may carry real keys for production use; unit tests must not resolve
+# real providers. Individual tests opt in via monkeypatch.
 import os
 import tempfile
 from pathlib import Path
 
-os.environ["AGY_ENABLED"] = "0"
-os.environ["BOTEX_ENABLED"] = "0"
-os.environ["DEVIN_LOCAL_ENABLED"] = "0"
 os.environ["PUBLISHER_DISABLE_DOTENV"] = "1"
 # Provider chain order must stay deterministic regardless of the operator env.
 os.environ.pop("LLM_PROVIDER_CHAIN", None)
