@@ -1380,7 +1380,7 @@ def api_get_game(game_id: str):
 
 
 @app.get("/api/games/{game_id}/memory")
-def api_get_game_memory(game_id: str):
+def api_get_game_memory(game_id: str, _admin_actor: ActorContext = Depends(require_admin)):
     record = get_game_memory(game_id)
     if not record:
         raise HTTPException(status_code=404, detail="Game memory not found")
@@ -2178,7 +2178,7 @@ async def api_publish_post(
 
 
 @app.get("/api/persona")
-def api_persona():
+def api_persona(_admin_actor: ActorContext = Depends(require_admin)):
     """Returns the mined creator persona (writing-style profile), if generated."""
     profile = load_persona()
     if not profile:

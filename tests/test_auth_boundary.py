@@ -215,6 +215,40 @@ def test_agent_role_permissions_bearer_hybrid_and_kill_switch(monkeypatch):
     set_agent_access_enabled(True)
 
 
+def test_persona_and_game_memory_are_admin_only(monkeypatch):
+    monkeypatch.setenv("DEPLOYMENT_MODE", "public")
+    monkeypatch.setenv("OPERATOR_API_TOKEN", OP_TOKEN)
+    monkeypatch.setenv("AGENT_API_TOKEN", AG_TOKEN)
+    set_agent_access_enabled(True)
+
+    anon = TestClient(app)
+    assert anon.get("/api/persona").status_code == 401
+    assert anon.get("/api/games/x/memory").status_code == 401
+
+    c_bearer = TestClient(app)
+    bearer_hdr = {"Authorization": f"Bearer {AG_TOKEN}"}
+    assert c_bearer.get("/api/persona", headers=bearer_hdr).status_code == 403
+    assert c_bearer.get("/api/games/x/memory", headers=bearer_hdr).status_code == 403
+
+    c_admin = TestClient(app, base_url="https://testserver")
+    login = c_admin.post("/api/auth/login", json={"username": "operator", "password": OP_TOKEN})
+    assert login.status_code == 200
+    persona_res = c_admin.get("/api/persona")
+    assert persona_res.status_code == 200
+    assert "exists" in persona_res.json()
+    assert c_admin.get("/api/games/nonexistent/memory").status_code == 404
+
+    try:
+        set_agent_access_enabled(False)
+        assert c_bearer.get("/api/persona", headers=bearer_hdr).status_code == 401
+        assert c_bearer.get("/api/games/x/memory", headers=bearer_hdr).status_code == 401
+    finally:
+        set_agent_access_enabled(True)
+
+    assert c_bearer.get("/api/persona", headers=bearer_hdr).status_code == 403
+    assert c_bearer.get("/api/games/x/memory", headers=bearer_hdr).status_code == 403
+
+
 def test_login_rate_limiter_returns_429_on_6th_attempt(monkeypatch):
     monkeypatch.setenv("DEPLOYMENT_MODE", "public")
     monkeypatch.setenv("OPERATOR_API_TOKEN", OP_TOKEN)
