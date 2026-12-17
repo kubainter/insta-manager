@@ -7,6 +7,7 @@ Plan 010 Phase B — shared with Plan 021 (ActorContext).
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import logging
@@ -537,7 +538,67 @@ def get_agent_quota_status(actor: ActorContext) -> Optional[dict]:
     }
 
 
+class IdempotencyStore:
+    """Bounded, thread-safe in-memory idempotency cache for mutating agent REST calls.
+
+    Keyed by (actor_role, method_and_path, idempotency_key) storing
+    (payload_sha256, response_body, created_at). Entries expire after `ttl_s`
+    seconds and the oldest are evicted beyond `max_entries`.
+    """
+
+    def __init__(self, ttl_s: int = 900, max_entries: int = 512) -> None:
+        self._ttl_s = ttl_s
+        self._max_entries = max_entries
+        self._entries: OrderedDict[tuple[str, str, str], tuple[str, dict, float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [
+            key for key, (_h, _b, created_at) in self._entries.items()
+            if now - created_at >= self._ttl_s
+        ]
+        for key in expired:
+            del self._entries[key]
+
+    def lookup(self, scope_key: tuple[str, str, str], payload_hash: str) -> Optional[dict]:
+        """Returns a deep copy of the cached response body for a replayed request.
+
+        Raises HTTP 409 when the same key was already used with a different payload.
+        """
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._entries.get(scope_key)
+            if entry is None:
+                return None
+            stored_hash, response_body, _created_at = entry
+            if stored_hash != payload_hash:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency-Key został już użyty z innym payloadem.",
+                )
+            self._entries.move_to_end(scope_key)
+            return copy.deepcopy(response_body)
+
+    def store(self, scope_key: tuple[str, str, str], payload_hash: str, response_body: dict) -> None:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            self._entries[scope_key] = (payload_hash, copy.deepcopy(response_body), now)
+            self._entries.move_to_end(scope_key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+idempotency_store = IdempotencyStore()
+
+
 def reset_agent_quotas() -> None:
-    """Clears both agent quota windows. Intended for tests."""
+    """Clears both agent quota windows and the idempotency cache. Intended for tests."""
     agent_llm_quota_limiter.reset()
     agent_upload_quota_limiter.reset()
+    idempotency_store.reset()
