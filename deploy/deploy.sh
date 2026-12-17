@@ -65,10 +65,13 @@ fi
 
 echo "[deploy] updating ${OLD_SHA:0:12} -> ${NEW_SHA:0:12}"
 
-# Pre-deploy DB snapshot. sqlite3 .backup is safe on a live WAL database.
+# Pre-deploy DB snapshot. sqlite3 .backup is safe on a live WAL database, but
+# WAL requires write access to the -wal/-shm sidecars even for reading, so the
+# deploy user cannot open publisher.db directly. Run it as the insta service
+# user through the scoped sudoers rule instead (see deploy/README.md §9).
 if [ -f "$DB_PATH" ]; then
   STAMP="$(date +%Y%m%d-%H%M%S)"
-  if sqlite3 "$DB_PATH" ".backup '$BACKUP_DIR/predeploy-$STAMP.db'"; then
+  if sudo -u insta /usr/bin/sqlite3 "$DB_PATH" ".backup '$BACKUP_DIR/predeploy-$STAMP.db'"; then
     echo "[deploy] pre-deploy snapshot: $BACKUP_DIR/predeploy-$STAMP.db"
   else
     echo "[deploy] ERROR: pre-deploy DB snapshot failed — refusing deploy" >&2
