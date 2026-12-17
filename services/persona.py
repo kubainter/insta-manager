@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from services.persona_schema import validate_persona_profile
+
 logger = logging.getLogger(__name__)
 
 PERSONA_PATH = Path(os.getenv("PERSONA_PATH", "data/persona.json"))
@@ -126,6 +128,12 @@ class PersonaService:
                 profile["analysis_engine"] = "stats-only"
         else:
             profile["analysis_engine"] = "stats-only"
+
+        cleaned, flags = validate_persona_profile(profile)
+        if flags:
+            logger.warning("Persona validation flags: %s", ",".join(flags))
+        cleaned["validation_flags"] = flags
+        profile = cleaned
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
