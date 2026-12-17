@@ -69,8 +69,14 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
-          port="${DEPLOY_PORT:-22}"
+          # Copy-pasting secrets from chat/web often drags along invisible
+          # trailing whitespace/newlines, which ssh rejects as "hostname
+          # contains invalid characters". Host/user/port never legally
+          # contain whitespace, so strip it all. Key material is untouched.
+          host="$(printf '%s' "$DEPLOY_HOST" | tr -d '[:space:]')"
+          user="$(printf '%s' "$DEPLOY_USER" | tr -d '[:space:]')"
+          port="$(printf '%s' "${DEPLOY_PORT:-22}" | tr -d '[:space:]')"
           ssh -i ~/.ssh/deploy_key -p "$port" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "$user@$host" \
             'bash /opt/insta-manager/deploy/deploy.sh'
