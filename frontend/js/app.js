@@ -1,4 +1,4 @@
-import { createApp, ref, computed, onMounted, nextTick, watch } from 'vue';
+import { createApp, ref, computed, onMounted, nextTick, watch, watchEffect } from 'vue';
 import Sortable from 'sortablejs';
 
 let _onUnauthorized = null;
@@ -47,13 +47,26 @@ const app = createApp({
     // Active Kanban Card across the entire dashboard
     const activeKanbanCard = ref(null);
 
+    // Readiness state for browser-driving agents (Plan 024):
+    // boardLoading/boardLoaded describe the Kanban fetch lifecycle; appReady
+    // flips true only after the initial data load + hash application finished.
+    const boardLoading = ref(false);
+    const boardLoaded = ref(false);
+    const appReady = ref(false);
+
     // Notification toast
     const toastMessage = ref('');
+    let toastTimer = null;
     const showToast = (msg) => {
       toastMessage.value = msg;
-      setTimeout(() => {
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
         toastMessage.value = '';
       }, 3500);
+    };
+    const dismissToast = () => {
+      clearTimeout(toastTimer);
+      toastMessage.value = '';
     };
 
     // ----------------------------------------------------
@@ -395,6 +408,7 @@ const app = createApp({
 
     const fetchKanban = async () => {
       fetchUnreadCounts();
+      boardLoading.value = true;
       try {
         const res = await apiFetch('/api/kanban');
         const data = await res.json();
@@ -403,6 +417,9 @@ const app = createApp({
         initSortable();
       } catch (err) {
         console.error('Error fetching kanban:', err);
+      } finally {
+        boardLoading.value = false;
+        boardLoaded.value = true;
       }
     };
 
@@ -753,6 +770,21 @@ const app = createApp({
       wbShift: 0,
       aspectRatio: '4:5',
     });
+    // Clamp numeric enhancement inputs (Plan 024) — browser agents type exact
+    // values into the paired number fields; keep them inside slider bounds.
+    const clampPhotoSettings = () => {
+      const s = photoSettings.value;
+      const clampNum = (v, min, max, step, fallback) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return fallback;
+        const rounded = Math.round(n / step) * step;
+        return Math.min(max, Math.max(min, Number(rounded.toFixed(2))));
+      };
+      s.claheClip = clampNum(s.claheClip, 1.0, 4.5, 0.1, 1.5);
+      s.sharpenAmount = clampNum(s.sharpenAmount, 0.0, 2.5, 0.1, 0.6);
+      s.denoiseStrength = Math.round(clampNum(s.denoiseStrength, 0, 10, 1, 0));
+      s.wbShift = Math.round(clampNum(s.wbShift, -30, 30, 1, 0));
+    };
     const customGameTitle = ref('');
     // 'feed' = processed photo straight to the post; 'spotlight' = 4K composition
     const studioMode = ref('feed');
@@ -2197,6 +2229,19 @@ const app = createApp({
       }
     };
 
+    // Shelf DOM cap (Plan 024): rendering ~200 games at once produces hundreds
+    // of interactive nodes; show 48 by default, all when searching.
+    const shelfDisplayLimit = ref(48);
+    const visibleGames = computed(() =>
+      searchQuery.value.trim() ? games.value : games.value.slice(0, shelfDisplayLimit.value)
+    );
+    const showMoreGames = () => {
+      shelfDisplayLimit.value += 48;
+    };
+    watch(searchQuery, () => {
+      shelfDisplayLimit.value = 48;
+    });
+
     let searchTimer = null;
     const debouncedSearch = () => {
       clearTimeout(searchTimer);
@@ -3095,6 +3140,62 @@ const app = createApp({
       }
     };
 
+    // ----------------------------------------------------
+    // Hash deep-links (Plan 024): #/kanban, #/photo[/<cardId>], #/copy[/<cardId>],
+    // #/shelf, #/forum, #/export — so browser agents can bookmark/restore state.
+    // ----------------------------------------------------
+    const HASH_TAB_ALIASES = { pipeline: 'kanban', studio: 'photo' };
+    const buildHash = (tab, card) => {
+      if (card && (tab === 'photo' || tab === 'copy')) return `#/${tab}/${card.id}`;
+      return `#/${tab}`;
+    };
+    let applyingHash = false;
+    const applyHashFromLocation = async () => {
+      const raw = window.location.hash.replace(/^#\/?/, '');
+      if (!raw) return;
+      const [rawTab, rawCardId] = raw.split('/');
+      const mappedTab = HASH_TAB_ALIASES[rawTab] || rawTab;
+      if (!tabs.some(t => t.id === mappedTab)) return;
+      applyingHash = true;
+      try {
+        if (rawCardId) {
+          const found = findCardById(rawCardId);
+          if (found) {
+            if (activeKanbanCard.value && activeKanbanCard.value.id === found.id) {
+              activeTab.value = mappedTab;
+            } else {
+              await setActiveCard(found, mappedTab);
+            }
+          } else {
+            // Card no longer exists — fall back to the bare tab without throwing
+            activeTab.value = mappedTab;
+          }
+        } else {
+          activeTab.value = mappedTab;
+        }
+      } finally {
+        applyingHash = false;
+      }
+    };
+    watch([activeTab, () => activeKanbanCard.value && activeKanbanCard.value.id], ([newTab, newCardId], [oldTab]) => {
+      if (newTab !== oldTab) {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      if (!appReady.value || applyingHash) return;
+      history.replaceState(null, '', buildHash(newTab, activeKanbanCard.value));
+    });
+
+    // Readiness attributes on #app (Plan 024): the mount container's own
+    // attributes are NOT part of Vue's in-DOM template compilation, so
+    // `:data-app-ready` on <div id="app"> would never render. Sync them
+    // imperatively instead — browser agents query [data-app-ready="true"].
+    watchEffect(() => {
+      const el = document.getElementById('app');
+      if (!el) return;
+      el.dataset.appReady = appReady.value ? 'true' : 'false';
+      el.dataset.authRole = (authState.value && authState.value.role) || 'unauthenticated';
+    });
+
     const loadInitialData = async () => {
       await fetchKanban();
       await fetchGames();
@@ -3114,6 +3215,8 @@ const app = createApp({
       }
       await fetchCopyEngineStatus();
       await fetchPersona();
+      await applyHashFromLocation();
+      appReady.value = true;
     };
 
     const submitLogin = async () => {
@@ -3164,6 +3267,9 @@ const app = createApp({
         quotas: null,
       };
       boardColumns.value = { ideas: [], preparing: [], studio: [], approved: [], scheduled: [], published: [] };
+      boardLoaded.value = false;
+      boardLoading.value = false;
+      appReady.value = false;
       activeKanbanCard.value = null;
       games.value = [];
       publishers.value = [];
@@ -3204,6 +3310,7 @@ const app = createApp({
     };
 
     onMounted(async () => {
+      window.addEventListener('hashchange', applyHashFromLocation);
       const ok = await checkAuthMe();
       if (ok) {
         await loadInitialData();
@@ -3256,6 +3363,14 @@ const app = createApp({
       onTabKeydown,
       toastMessage,
       showToast,
+      dismissToast,
+      boardLoading,
+      boardLoaded,
+      appReady,
+      clampPhotoSettings,
+      visibleGames,
+      shelfDisplayLimit,
+      showMoreGames,
       // Active Project
       activeKanbanCard,
       setActiveCard,

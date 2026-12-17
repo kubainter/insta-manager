@@ -194,8 +194,11 @@
     </div>
 
     <template v-if="authState.checked && authState.authenticated">
+    <!-- Unified sticky top wrapper: header + active-project bar stack naturally
+         at any viewport width instead of overlapping via hardcoded offsets -->
+    <div class="sticky top-0 z-50">
     <!-- Top Navigation Header -->
-    <header class="border-b border-subtle bg-canvas/95 backdrop-blur-md sticky top-0 z-50">
+    <header class="border-b border-subtle bg-canvas/95 backdrop-blur-md">
       <div class="max-w-[1600px] 2xl:max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 lg:h-16 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
         
         <!-- Brand Identity -->
@@ -318,7 +321,7 @@
     </header>
 
     <!-- Global Active Project Pipeline Bar (Visible when activeKanbanCard is set) -->
-    <div v-if="activeKanbanCard" class="border-b border-subtle bg-canvas/95 backdrop-blur-md px-4 sm:px-6 lg:px-8 py-2.5 z-40 sticky top-16 transition-all">
+    <div v-if="activeKanbanCard" class="border-b border-subtle bg-canvas/95 backdrop-blur-md px-4 sm:px-6 lg:px-8 py-2.5 transition-all">
       <div class="max-w-[1600px] 2xl:max-w-[2000px] mx-auto flex flex-wrap items-center justify-between gap-3">
         
         <!-- Left: Active Card Info -->
@@ -407,6 +410,7 @@
 
       </div>
     </div>
+    </div><!-- /unified sticky top wrapper -->
 
     <!-- Main Content Container -->
     <main class="flex-1 max-w-[1600px] 2xl:max-w-[2000px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
@@ -414,7 +418,7 @@
       <!-- ============================================================ -->
       <!-- TAB 1: TABLICA KANBAN -->
       <!-- ============================================================ -->
-      <section v-if="activeTab === 'kanban'" id="tabpanel-kanban" role="tabpanel" aria-labelledby="tab-kanban" class="space-y-6">
+      <section v-if="activeTab === 'kanban'" id="tabpanel-kanban" role="tabpanel" aria-labelledby="tab-kanban" class="space-y-6" :data-board-loaded="boardLoaded ? 'true' : 'false'" :aria-busy="boardLoading ? 'true' : 'false'">
         <!-- Section Bar -->
         <div class="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -494,12 +498,12 @@
                   <!-- Title & Actions -->
                   <div class="flex items-start justify-between gap-2 mb-2">
                     <h3 class="text-xs font-semibold text-neutral-100 line-clamp-2 leading-snug">{{ card.title }}</h3>
-                    <div class="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 group-focus-within:opacity-100 transition">
-                      <button 
+                    <div class="flex items-center gap-1 opacity-85 hover:opacity-100 focus-within:opacity-100 transition">
+                      <button
                         v-if="canEditCard(card)"
-                        @click="openEditCardModal(card)" 
+                        @click="openEditCardModal(card)"
                         class="text-neutral-400 hover:text-ig-bright p-1.5 rounded-lg transition"
-                        title="Edytuj pomysł (Notatki, Tytuł, Gra)" aria-label="Edytuj pomysł"
+                        title="Edytuj pomysł (Notatki, Tytuł, Gra)" :aria-label="'Edytuj pomysł: ' + card.title" :data-testid="'card-edit-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
                       </button>
@@ -507,15 +511,15 @@
                         type="button"
                         @click="duplicateCard(card.id)"
                         class="text-neutral-400 hover:text-ig-bright p-1.5 rounded-lg transition"
-                        title="Duplikuj kartę (kopia robocza bez mediów i publikacji)" aria-label="Duplikuj kartę"
+                        title="Duplikuj kartę (kopia robocza bez mediów i publikacji)" :aria-label="'Duplikuj kartę: ' + card.title" :data-testid="'card-duplicate-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
                       </button>
-                      <button 
+                      <button
                         v-if="!isAgent"
-                        @click="deleteCard(card.id)" 
+                        @click="deleteCard(card.id)"
                         class="text-neutral-400 hover:text-rose-400 p-1.5 rounded-lg transition"
-                        title="Usuń kartę" aria-label="Usuń kartę"
+                        title="Usuń kartę" :aria-label="'Usuń kartę: ' + card.title" :data-testid="'card-delete-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
                       </button>
@@ -807,7 +811,7 @@
                   <div class="flex items-center justify-between gap-1.5">
                     <select
                       data-testid="card-move-select"
-                      aria-label="Przenieś kartę do innej kolumny"
+                      :aria-label="'Przenieś kartę ' + card.title + ' do kolumny'"
                       :value="card.status"
                       @change="moveCard(card.id, $event.target.value)"
                       :disabled="!canEditCard(card)"
@@ -823,7 +827,8 @@
                       :disabled="card.status === 'published'"
                       @click="postponeCard(card.id)"
                       title="Przesuń zaplanowaną datę o 24 godziny"
-                      aria-label="Przesuń zaplanowaną datę o 24 godziny"
+                      :aria-label="'Przesuń publikację karty ' + card.title + ' o 24 godziny'"
+                      :data-testid="'card-postpone-' + card.id"
                       class="px-2.5 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-semibold text-neutral-300 transition shrink-0"
                     >
                       +24h
@@ -832,7 +837,8 @@
                 </div>
               </div>
 
-              <div v-if="!boardColumns[col.key] || boardColumns[col.key].length === 0" class="min-h-20 py-3 flex flex-col items-center justify-center gap-2 text-neutral-400 text-xs border-t border-dashed border-subtle">
+              <div v-if="!boardLoaded" role="status" data-testid="kanban-col-loading" class="min-h-20 py-4 flex items-center justify-center text-neutral-400 text-xs animate-pulse border-t border-dashed border-subtle">Ładowanie kart…</div>
+              <div v-else-if="!boardColumns[col.key] || boardColumns[col.key].length === 0" class="min-h-20 py-3 flex flex-col items-center justify-center gap-2 text-neutral-400 text-xs border-t border-dashed border-subtle">
                 <span>Pusta kolumna</span>
                 <button
                   v-if="col.key === 'ideas'"
@@ -1101,7 +1107,7 @@
             <div class="space-y-1.5">
               <div class="flex items-center justify-between">
                 <label for="clahe-clip" class="text-[13px] font-semibold text-neutral-300">3. CLAHE Mikrokontrast (L*)</label>
-                <span class="font-mono text-xs font-bold text-ig-bright bg-ig-faint px-2 py-0.5 rounded-full">{{ photoSettings.claheClip }}x</span>
+                <input type="number" min="1.0" max="4.5" step="0.1" aria-label="Wartość liczbowa CLAHE Mikrokontrast" data-testid="input-clahe-number" v-model.number="photoSettings.claheClip" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
               </div>
               <input id="clahe-clip" type="range" min="1.0" max="4.5" step="0.1" v-model.number="photoSettings.claheClip" class="w-full">
               <p class="text-xs text-neutral-400">Wydobywa fakturę kart i żetonów bez zmiany nasycenia kolorów</p>
@@ -1111,7 +1117,7 @@
             <div class="space-y-1.5">
               <div class="flex items-center justify-between">
                 <label for="sharpen-amount" class="text-[13px] font-semibold text-neutral-300">4. Unsharp Mask</label>
-                <span class="font-mono text-xs font-bold text-ig-bright bg-ig-faint px-2 py-0.5 rounded-full">{{ photoSettings.sharpenAmount }}x</span>
+                <input type="number" min="0.0" max="2.5" step="0.1" aria-label="Wartość liczbowa Unsharp Mask" data-testid="input-sharpen-number" v-model.number="photoSettings.sharpenAmount" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
               </div>
               <input id="sharpen-amount" type="range" min="0.0" max="2.5" step="0.1" v-model.number="photoSettings.sharpenAmount" class="w-full">
             </div>
@@ -1120,7 +1126,7 @@
             <div class="space-y-1.5" v-if="studioMode === 'feed'">
               <div class="flex items-center justify-between">
                 <label for="denoise-strength" class="text-[13px] font-semibold text-neutral-300">5. Odszumianie</label>
-                <span class="font-mono text-xs font-bold text-ig-bright bg-ig-faint px-2 py-0.5 rounded-full">{{ photoSettings.denoiseStrength > 0 ? photoSettings.denoiseStrength : 'wył.' }}</span>
+                <input type="number" min="0" max="10" step="1" aria-label="Wartość liczbowa Odszumianie" data-testid="input-denoise-number" v-model.number="photoSettings.denoiseStrength" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
               </div>
               <input id="denoise-strength" type="range" min="0" max="10" step="1" v-model.number="photoSettings.denoiseStrength" class="w-full">
               <p class="text-xs text-neutral-400">Szum matrycy przy słabym świetle; pełna siła liczona dopiero przy finalu</p>
@@ -1132,7 +1138,7 @@
                 <label for="wb-shift" class="text-[13px] font-semibold text-neutral-300">6. Balans bieli</label>
                 <div class="flex items-center gap-2">
                   <button @click="autoWhiteBalance" :disabled="!uploadedImagePath" class="text-xs font-semibold text-ig-bright hover:text-ig-hover disabled:opacity-40 disabled:cursor-not-allowed">auto</button>
-                  <span class="font-mono text-xs font-bold text-ig-bright bg-ig-faint px-2 py-0.5 rounded-full">{{ photoSettings.wbShift > 0 ? '+' : '' }}{{ photoSettings.wbShift }}</span>
+                  <input type="number" min="-30" max="30" step="1" aria-label="Wartość liczbowa Balans bieli" data-testid="input-wb-number" v-model.number="photoSettings.wbShift" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
                 </div>
               </div>
               <input id="wb-shift" type="range" min="-30" max="30" step="1" v-model.number="photoSettings.wbShift" class="w-full">
@@ -1865,9 +1871,9 @@
                 </span>
               </div>
               <fieldset :disabled="!canEditCard(activeKanbanCard)" class="border-0 p-0 m-0 space-y-3 disabled:opacity-50">
-                <label for="studio-operator-note" class="sr-only">Notatka dla operatora</label>
+                <label for="copy-operator-note" class="sr-only">Notatka dla operatora</label>
                 <textarea
-                  id="studio-operator-note"
+                  id="copy-operator-note"
                   v-model="handoffNoteInput"
                   rows="3"
                   maxlength="1000"
@@ -1901,7 +1907,7 @@
                   <button type="button" @click="loadPreflight()" :disabled="preflightLoading" class="px-2.5 py-1 text-xs rounded-lg bg-elevated hover:bg-subtle text-neutral-200">
                     {{ preflightLoading ? 'Sprawdzam...' : 'Odśwież preflight' }}
                   </button>
-                  <button type="button" data-testid="studio-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading || !canEditCard(activeKanbanCard)" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white disabled:opacity-50">
+                  <button type="button" data-testid="copy-dry-run-btn" @click="runDryRun" :disabled="dryRunLoading || !canEditCard(activeKanbanCard)" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-ig hover:bg-ig-hover text-white disabled:opacity-50">
                     {{ dryRunLoading ? 'Symulacja...' : 'Symuluj publikację (Dry-run)' }}
                   </button>
                 </div>
@@ -2129,7 +2135,7 @@
             <!-- Games Grid -->
             <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5">
               <div 
-                v-for="game in games" 
+                v-for="game in visibleGames"
                 :key="game.id"
                 class="bg-surface rounded-xl p-3.5 border border-subtle hover:border-neutral-600 transition flex flex-col justify-between space-y-3 group"
               >
@@ -2164,6 +2170,9 @@
                   Stwórz kartę w Pipeline
                 </button>
               </div>
+            </div>
+            <div v-if="!searchQuery.trim() && visibleGames.length < games.length" class="pt-2 text-center">
+              <button type="button" data-testid="shelf-show-more" @click="showMoreGames" class="px-4 py-2 rounded-lg bg-elevated hover:bg-subtle border border-subtle text-xs font-semibold text-neutral-200 transition">Pokaż więcej gier ({{ visibleGames.length }} z {{ games.length }})</button>
             </div>
           </div>
 
@@ -2795,10 +2804,11 @@
       v-if="toastMessage" 
       role="status"
       aria-live="polite"
-      class="fixed bottom-6 right-6 z-50 px-4 py-2.5 bg-elevated border border-subtle text-neutral-100 font-medium text-xs rounded-full transition-all flex items-center gap-2.5"
+      class="fixed bottom-4 right-4 z-50 max-w-sm px-3.5 py-2.5 bg-elevated border border-subtle text-neutral-100 font-medium text-xs rounded-2xl shadow-xl transition-all flex items-center gap-2.5"
     >
       <span class="w-4 h-4 rounded-full bg-ig text-white flex items-center justify-center text-xs font-bold">✓</span>
       <span>{{ toastMessage }}</span>
+      <button type="button" @click="dismissToast" aria-label="Zamknij powiadomienie" class="text-neutral-400 hover:text-white ml-1 px-1">✕</button>
     </div>
 
   </div>

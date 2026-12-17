@@ -66,6 +66,7 @@ async def run_e2e() -> None:
 
     card_id = None
     browser = None
+    media_file = None
     try:
         # Create a card with draft notes and game.
         # board_game_id FKs into board_games — the shelf CSV sync runs during
@@ -163,6 +164,22 @@ async def run_e2e() -> None:
             assert len(post_data["generated_caption"]) > 0
             print("[OK] Card post record in database was auto-saved with generated caption!")
 
+            # Approval is gated server-side by the media preflight (Plan 021+):
+            # a post without valid Instagram media cannot be approved, so attach
+            # a conforming 1080x1350 JPEG before clicking "Zatwierdź".
+            from PIL import Image
+            uploads = Path("assets/uploads")
+            uploads.mkdir(parents=True, exist_ok=True)
+            media_file = uploads / f"e2e_media_{card_id}.jpg"
+            Image.new("RGB", (1080, 1350), (65, 105, 145)).save(media_file, format="JPEG", quality=90)
+            media_update = httpx.put(
+                f"{base_url}/api/posts/{post_data['id']}",
+                json={"media_paths": [media_file.as_posix()]},
+                headers=MUTATING_HEADERS,
+            )
+            assert media_update.status_code == 200, media_update.text
+            print("[OK] Valid 4:5 JPEG attached to post (pre-approval media gate requirement)")
+
             # 5. Approve the card from the top banner
             approve_btn = page.locator("button:has-text('Zatwierdź')").first
             await approve_btn.click()
@@ -206,6 +223,13 @@ async def run_e2e() -> None:
         if browser is not None:
             try:
                 await browser.close()
+            except Exception:
+                pass
+
+        # Remove the generated validation media
+        if media_file is not None:
+            try:
+                media_file.unlink(missing_ok=True)
             except Exception:
                 pass
 
