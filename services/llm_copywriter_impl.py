@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -166,8 +167,8 @@ class LLMCopywriter(LLMCopywriterContract):
     Real LLM copywriting assistant for @botan_gra_sam.
 
     Provider chain (first available wins):
-      OpenRouter -> OpenAI -> Anthropic -> local Ollama
-      -> deterministic CopyEngine fallback.
+      BoteX Cloud (own gateway, free models) -> OpenRouter -> OpenAI
+      -> Anthropic -> local Ollama -> deterministic CopyEngine fallback.
     Every output passes the anti-slop audit; the deterministic CopyEngine
     remains the offline safety net per the resilience rule.
     """
@@ -180,6 +181,9 @@ class LLMCopywriter(LLMCopywriterContract):
         self._ollama_checked_at: float = 0.0
         self._last_provider: Optional[str] = None
         self._forced_provider: Optional[str] = None  # set by PUT /api/copy/provider
+        self._botex_cloud_state: Optional[bool] = None
+        self._botex_cloud_checked_at: float = 0.0
+        self._botex_cloud_detail: str = ""
 
     @property
     def provider_name(self) -> str:
@@ -228,6 +232,59 @@ class LLMCopywriter(LLMCopywriterContract):
         self._ollama_checked_at = now
         return ok
 
+    # ------------------------------------------------------------------
+    # BoteX Cloud provider (own gateway, SSE chat, free models)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _botex_cloud_configured() -> bool:
+        return bool(
+            os.getenv("BOTEX_CLOUD_URL", "").strip()
+            and os.getenv("BOTEX_CLOUD_TOKEN", "").strip()
+        )
+
+    async def _botex_cloud_health_ok(self) -> Tuple[bool, str]:
+        """
+        Cached availability probe. /api/health is agent-forbidden on the
+        gateway, so we probe GET /api/chat/sessions instead — any 200 proves
+        reachability AND that the agent-scoped token is accepted.
+        """
+        now = time.monotonic()
+        if (
+            self._botex_cloud_state is not None
+            and (now - self._botex_cloud_checked_at) < 60.0
+        ):
+            return self._botex_cloud_state, self._botex_cloud_detail
+
+        ok = False
+        detail = "niedostępny"
+        if not self._botex_cloud_configured():
+            detail = "brak BOTEX_CLOUD_URL/BOTEX_CLOUD_TOKEN"
+        else:
+            url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
+            token = os.getenv("BOTEX_CLOUD_TOKEN", "")
+            try:
+                timeout = aiohttp.ClientTimeout(total=5, connect=5)
+                async with aiohttp.ClientSession(timeout=timeout) as probe:
+                    async with probe.get(
+                        f"{url}/api/chat/sessions",
+                        params={"workspace_dir": ""},
+                        headers={"Authorization": f"Bearer {token}"},
+                    ) as resp:
+                        if resp.status == 200:
+                            ok = True
+                            detail = "OK"
+                        elif resp.status in (401, 403):
+                            detail = f"auth odrzucone (HTTP {resp.status})"
+                        else:
+                            detail = f"HTTP {resp.status}"
+            except Exception as e:
+                detail = str(e)[:80] or "błąd połączenia"
+        self._botex_cloud_state = ok
+        self._botex_cloud_checked_at = now
+        self._botex_cloud_detail = detail
+        return ok, detail
+
     async def _resolve_provider(self) -> Optional[str]:
         # Honour manual override from PUT /api/copy/provider first.
         if self._forced_provider:
@@ -239,6 +296,10 @@ class LLMCopywriter(LLMCopywriterContract):
             elif fp == "ollama":
                 if await self._ollama_available():
                     return fp
+            elif fp == "botex_cloud":
+                ok, _ = await self._botex_cloud_health_ok()
+                if ok:
+                    return fp
             # Forced provider is no longer reachable — fall through to auto-detect.
             logger.warning(f"Forced provider '{fp}' is unavailable — falling back to auto-detect")
 
@@ -249,6 +310,10 @@ class LLMCopywriter(LLMCopywriterContract):
             elif candidate == "ollama":
                 if await self._ollama_available():
                     return "ollama"
+            elif candidate == "botex_cloud":
+                ok, _ = await self._botex_cloud_health_ok()
+                if ok:
+                    return "botex_cloud"
         return None
 
     @staticmethod
@@ -257,9 +322,9 @@ class LLMCopywriter(LLMCopywriterContract):
         Provider resolution order. Configurable via LLM_PROVIDER_CHAIN
         (comma-separated) — unknown entries are ignored.
         """
-        default = "openrouter,openai,anthropic,ollama"
+        default = "botex_cloud,openrouter,openai,anthropic,ollama"
         raw = os.getenv("LLM_PROVIDER_CHAIN", default)
-        valid = {"openrouter", "openai", "anthropic", "ollama"}
+        valid = {"botex_cloud", "openrouter", "openai", "anthropic", "ollama"}
         chain: List[str] = []
         for entry in raw.split(","):
             name = entry.strip().lower()
@@ -338,6 +403,134 @@ class LLMCopywriter(LLMCopywriterContract):
                 raise LLMUnavailableError(f"Ollama HTTP {resp.status}: {body}")
             return body.get("response", "")
 
+    async def _botex_cloud_call(self, system_prompt: str, user_prompt: str) -> str:
+        url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
+        token = os.getenv("BOTEX_CLOUD_TOKEN", "")
+        session_id = f"insta_{uuid.uuid4().hex[:12]}"
+        workspace = os.getenv("BOTEX_CLOUD_WORKSPACE", "")
+        payload = {
+            "message": user_prompt,
+            "session_id": session_id,
+            "workspace_dir": workspace,
+            "model": os.getenv("BOTEX_CLOUD_MODEL", ""),
+            "provider": os.getenv("BOTEX_CLOUD_PROVIDER", "openrouter-free"),
+            "profile": os.getenv("BOTEX_CLOUD_PROFILE", "default"),
+            "system_prompt": system_prompt,
+        }
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-Agent-Id": "insta-manager",
+        }
+        # Free models are slow and the reply arrives as an SSE stream.
+        timeout = aiohttp.ClientTimeout(
+            total=float(os.getenv("BOTEX_CLOUD_TIMEOUT", "180")),
+            connect=10,
+        )
+        session = await self._get_session()
+        try:
+            async with session.post(
+                f"{url}/api/chat", json=payload, headers=headers, timeout=timeout
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise LLMUnavailableError(
+                        f"BoteX Cloud HTTP {resp.status}: {body[:200]}"
+                    )
+                return await self._consume_botex_sse(resp.content)
+        finally:
+            # Chat sessions persist transcripts server-side — delete ours
+            # (best-effort; prompts carry persona style blocks).
+            await self._botex_cloud_delete_session(url, token, session_id, workspace)
+
+    async def _botex_cloud_delete_session(
+        self, url: str, token: str, session_id: str, workspace: str
+    ) -> None:
+        try:
+            timeout = aiohttp.ClientTimeout(total=5, connect=3)
+            async with aiohttp.ClientSession(timeout=timeout) as probe:
+                await probe.delete(
+                    f"{url}/api/chat/sessions/{session_id}",
+                    params={"workspace_dir": workspace},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _handle_botex_event(event: Dict[str, Any], state: Dict[str, str]) -> Optional[str]:
+        """
+        Dispatch one parsed SSE payload. Returns the final assistant content
+        on `done`, raises on `error`/`leak_detected`, None to keep streaming.
+        """
+        etype = event.get("type")
+        if etype == "content_chunk":
+            accumulated = event.get("accumulated")
+            if isinstance(accumulated, str):
+                state["accumulated"] = accumulated
+            state["delta_text"] += str(event.get("delta") or "")
+        elif etype == "done":
+            content = event.get("content")
+            if isinstance(content, str) and content.strip():
+                logger.debug(
+                    "BoteX Cloud done: model=%s provider=%s",
+                    event.get("model"),
+                    event.get("provider"),
+                )
+                return content
+            return state["accumulated"] or state["delta_text"]
+        elif etype == "error":
+            code = event.get("code") or "unknown"
+            err_class = event.get("error_class") or "unknown"
+            message = str(event.get("error") or "unknown error")[:200]
+            raise LLMUnavailableError(
+                f"BoteX Cloud error [{code}/{err_class}]: {message}"
+            )
+        elif etype == "leak_detected":
+            raise LLMUnavailableError("BoteX Cloud prompt-leak guard triggered")
+        return None
+
+    async def _consume_botex_sse(self, stream) -> str:
+        """Consume the BoteX Cloud SSE stream; returns final assistant content."""
+        state: Dict[str, str] = {"accumulated": "", "delta_text": ""}
+        data_lines: List[str] = []
+
+        async def dispatch() -> Optional[str]:
+            nonlocal data_lines
+            if not data_lines:
+                return None
+            raw = "\n".join(data_lines).strip()
+            data_lines = []
+            if not raw:
+                return None
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("BoteX Cloud SSE: unparsable data payload skipped")
+                return None
+            return self._handle_botex_event(event, state)
+
+        async for raw in stream:
+            line = (
+                raw.decode("utf-8", errors="replace")
+                if isinstance(raw, (bytes, bytearray))
+                else str(raw)
+            ).rstrip("\r\n")
+            if line == "":
+                result = await dispatch()
+                if result is not None:
+                    return result
+            elif line.startswith(":"):
+                continue  # SSE comment / keepalive
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+            # event:/id:/retry: lines are informational — payload carries `type`
+
+        result = await dispatch()
+        if result is not None:
+            return result
+        raise LLMUnavailableError("BoteX Cloud stream ended without done event")
+
     async def _llm_call(self, system_prompt: str, user_prompt: str) -> str:
         provider = await self._resolve_provider()
         if provider is None:
@@ -368,6 +561,8 @@ class LLMCopywriter(LLMCopywriterContract):
             )
         elif provider == "anthropic":
             text = await self._anthropic_call(system_prompt, user_prompt)
+        elif provider == "botex_cloud":
+            text = await self._botex_cloud_call(system_prompt, user_prompt)
         else:
             text = await self._ollama_call(system_prompt, user_prompt)
         self._last_provider = provider

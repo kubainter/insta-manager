@@ -488,6 +488,10 @@ def test_api_health_llm_reports_both_openrouter_tiers(monkeypatch):
     assert "openrouter" in data
     assert data["openrouter"]["configured"] is True
 
+    # BoteX Cloud row is always reported (unconfigured in tests)
+    assert "botex_cloud" in data
+    assert data["botex_cloud"]["configured"] is False
+
     # Removed local-agent providers must not appear in the health report
     for removed in ("devin", "agy", "botex", "custom_mcp"):
         assert removed not in data

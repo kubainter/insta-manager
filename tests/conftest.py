@@ -35,6 +35,11 @@ for _key in _SOCIAL_ENV_KEYS:
 # it would hit real network sources (BGG/RSS/Gamefound/LLM).
 os.environ["RADAR_AUTOPOPULATE_ENABLED"] = "0"
 
+# Never let a real BoteX Cloud gateway leak into unit tests — provider
+# resolution must stay offline/deterministic (tests opt in via monkeypatch).
+os.environ.pop("BOTEX_CLOUD_URL", None)
+os.environ.pop("BOTEX_CLOUD_TOKEN", None)
+
 # Point the app at a throwaway database BEFORE any test module imports `main`
 # (conftest is imported first). API tests using TestClient would otherwise
 # write straight into the production publisher.db.

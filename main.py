@@ -1980,6 +1980,14 @@ async def api_health_llm(_admin_actor: ActorContext = Depends(require_admin)):
         ollama_detail = str(e)[:80]
     results["ollama"] = {"configured": True, "ok": ollama_ok, "detail": ollama_detail}
 
+    # --- BoteX Cloud (own gateway; live probe via /api/chat/sessions, cached 60s) ---
+    botex_ok, botex_detail = await llm_copywriter._botex_cloud_health_ok()
+    results["botex_cloud"] = {
+        "configured": llm_copywriter._botex_cloud_configured(),
+        "ok": botex_ok,
+        "detail": botex_detail,
+    }
+
     return results
 
 
@@ -3195,7 +3203,7 @@ class SetProviderPayload(BaseModel):
     provider: Optional[str] = None  # None / "" → clear override (auto-detect)
 
 
-VALID_PROVIDERS = {"openrouter", "openai", "anthropic", "ollama"}
+VALID_PROVIDERS = {"botex_cloud", "openrouter", "openai", "anthropic", "ollama"}
 
 
 @app.put("/api/copy/provider")
