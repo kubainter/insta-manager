@@ -159,3 +159,89 @@ rm -rf /tmp/restore
 - [ ] `AGENT_API_TOKEN` logs in as `TRYB ASYSTENTA`, receives `403` on approve/publish/schedule/meta/health, and is revoked immediately via `Dostęp Asystenta: Wstrzymany`.
 - [ ] `deploy/backup_encrypted.sh` produces `.age` archive excluding `vault.key` and restores cleanly per Section 7.
 - [ ] Rehearsal date: _pending operator Linux/VPS rehearsal_.
+
+---
+
+## 9. Continuous Deployment (GitHub Actions → VPS, batched 2×/day)
+
+Model: merges accumulate on `main`; a scheduled workflow (`.github/workflows/deploy.yml`, cron `05:23`/`17:23` UTC + manual `workflow_dispatch`) SSHes into the VM and runs `deploy/deploy.sh`. The script is idempotent (no-op when already current), fast-forward-only, gates on the latest green `ci.yml` run on `main`, snapshots the DB before every deploy, and auto-rolls back to the previous commit if the post-restart health check fails. Secrets stay in `/etc/insta-manager/insta.env` and are never touched.
+
+### 9.1 One-time server preparation
+
+```bash
+# a) git must exist on the VM
+sudo apt-get install -y git
+
+# b) Convert /opt/insta-manager into a git working copy.
+#    Runtime state survives because data/, exports/, assets/uploads/,
+#    assets/covers/ and *.db are gitignored — only tracked files are synced.
+cd /opt/insta-manager
+sudo git init --object-format=sha256 .
+sudo git remote add origin git@github.com:kubainter/insta-manager.git
+sudo -u <deployuser> git fetch origin main
+sudo -u <deployuser> git checkout -f main   # overwrites tracked files with origin/main, keeps ignored runtime state
+
+# c) Ownership model: the SSH deploy user owns the code tree (incl. .venv) so
+#    `git pull`/`pip install` work without root; the insta service user keeps
+#    ownership of ONLY the writable runtime dirs. The service reads code
+#    world-readable (default umask) — this also means insta cannot modify its
+#    own code, which is a hardening bonus.
+sudo chown -R <deployuser>:<deployuser> /opt/insta-manager
+sudo chown -R insta:insta /opt/insta-manager/assets/uploads /opt/insta-manager/assets/covers \
+  /opt/insta-manager/exports /opt/insta-manager/data
+
+# d) Deploy user needs write access to the backup dir for pre-deploy snapshots
+sudo chgrp <deployuser> /var/backups/insta-manager
+sudo chmod g+w /var/backups/insta-manager
+
+# e) Scoped passwordless sudo for the service restart ONLY.
+#    Verify the systemctl path first: `which systemctl` (Debian 12: /usr/bin/systemctl).
+echo '<deployuser> ALL=(root) NOPASSWD: /usr/bin/systemctl restart insta-manager' \
+  | sudo tee /etc/sudoers.d/insta-deploy
+sudo chmod 0440 /etc/sudoers.d/insta-deploy
+```
+
+### 9.2 Two separate keypairs — do not confuse them
+
+1. **Server → GitHub (repo read)**: the repo is private, so the VM needs read access. Generate a key on the VM as the deploy user (`ssh-keygen -t ed25519 -f ~/.ssh/insta_repo_key -N ''`), add the **public** key in GitHub → repo *Settings → Deploy keys* (read-only), and point the repo remote at it:
+   ```bash
+   printf 'Host github.com-insta\n  HostName github.com\n  IdentityFile ~/.ssh/insta_repo_key\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+   cd /opt/insta-manager && git remote set-url origin git@github.com-insta:kubainter/insta-manager.git
+   ```
+2. **GitHub Actions → server (SSH deploy auth)**: generate a fresh keypair **locally** (`ssh-keygen -t ed25519 -f insta_deploy_gh -N ''`), append the **public** key to `/home/<deployuser>/.ssh/authorized_keys` on the VM, and store the **private** key in the `DEPLOY_SSH_KEY` GitHub secret. Never reuse your personal SSH key.
+
+### 9.3 GitHub repository secrets (Settings → Secrets and variables → Actions)
+
+| Secret | Value |
+|---|---|
+| `DEPLOY_HOST` | VM external IP or DNS name |
+| `DEPLOY_USER` | SSH deploy user on the VM |
+| `DEPLOY_SSH_KEY` | private key from keypair (2) above |
+| `DEPLOY_KNOWN_HOSTS` | output of `ssh-keyscan -p 22 <host>` (pinned host keys — no TOFU) |
+| `DEPLOY_PORT` | optional, defaults to `22` |
+
+### 9.4 Firewall / SSH exposure decision
+
+The VPC rule from Section 1 restricts TCP 22 to your IP — GitHub-hosted runners use broad, rotating IP ranges, so pick one:
+
+- **Pragmatic (recommended here)**: allow TCP 22 from `0.0.0.0/0`, enforce key-only auth (`PasswordAuthentication no`, `PermitRootLogin no` in `/etc/ssh/sshd_config`), keep fail2ban enabled. This is the standard exposure for small VPSes.
+- **Stricter**: GCP IAP TCP forwarding — runners can't use it without a GCP service account and extra wiring; only worth it if the threat model changes.
+
+### 9.5 First activation & testing
+
+```bash
+# On the VM — dry test of the script itself (should print "already up to date" or deploy):
+bash /opt/insta-manager/deploy/deploy.sh
+
+# Then in GitHub: Actions → Deploy → Run workflow (workflow_dispatch).
+# Watch the job log; it prints OLD -> NEW SHAs and the health gate result.
+```
+
+### 9.6 Operational notes
+
+- **Windows are batched on purpose**: several merges ship in one deploy. Use *Run workflow* manually when you don't want to wait for the next window.
+- **CI gate**: if the latest `ci.yml` run on `main` is still in progress, the window skips quietly (next window picks it up); if it failed, the deploy refuses loudly.
+- **Rollback semantics**: rollback is code-only (`git reset --hard` to the pre-deploy SHA + restart). Schema migrations are additive-only, so old code keeps working against the newer DB. Never drop/retype columns without a dedicated migration plan — that rule is what keeps rollback safe. The `predeploy-*.db` snapshot is the manual escape hatch.
+- **Failure notifications**: GitHub emails the workflow actor on failed scheduled runs. For push-style alerts, wire a failure step into `ALERT_WEBHOOK_URL` later.
+- **GitHub cron caveats**: scheduled runs can start minutes late under load, and GitHub auto-disables schedules in repos with 60 days of inactivity (irrelevant while the repo is active).
+- **Changing cadence**: edit the single `cron:` line in `.github/workflows/deploy.yml`.

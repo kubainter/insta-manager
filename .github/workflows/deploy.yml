@@ -1,0 +1,76 @@
+name: Deploy
+
+on:
+  schedule:
+    # Twice-daily batch windows (05:23 / 17:23 UTC). Merges accumulate on
+    # main and ship at the next window; a window with nothing new is a
+    # server-side no-op. GitHub cron may start a few minutes late.
+    - cron: '23 5,17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy production (GCP e2-micro)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Gate — latest CI run on main must be green
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          run_json="$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&per_page=1")"
+          count="$(echo "$run_json" | jq '.workflow_runs | length')"
+          if [ "$count" = "0" ]; then
+            echo "::error::No ci.yml runs found on main — refusing to deploy"
+            exit 1
+          fi
+          status="$(echo "$run_json" | jq -r '.workflow_runs[0].status')"
+          conclusion="$(echo "$run_json" | jq -r '.workflow_runs[0].conclusion')"
+          sha="$(echo "$run_json" | jq -r '.workflow_runs[0].head_sha[0:12]')"
+          full_sha="$(echo "$run_json" | jq -r '.workflow_runs[0].head_sha')"
+          main_sha="$(gh api "repos/${{ github.repository }}/commits/main" --jq '.sha')"
+          echo "latest ci.yml on main ($sha): status=$status conclusion=$conclusion"
+          if [ "$full_sha" != "$main_sha" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::CI for current main HEAD (${main_sha:0:12}) has not run yet — skipping this window"
+          elif [ "$status" != "completed" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::CI still running — skipping this deploy window; the next one picks it up"
+          elif [ "$conclusion" != "success" ]; then
+            echo "::error::Latest CI on main is '$conclusion' — refusing to deploy"
+            exit 1
+          fi
+
+      - name: Deploy over SSH
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "::error::Deploy secrets are not configured (DEPLOY_SSH_KEY / DEPLOY_HOST / DEPLOY_USER / DEPLOY_KNOWN_HOSTS) — see deploy/README.md"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          port="${DEPLOY_PORT:-22}"
+          ssh -i ~/.ssh/deploy_key -p "$port" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            'bash /opt/insta-manager/deploy/deploy.sh'
