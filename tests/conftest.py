@@ -1,12 +1,10 @@
-# Test isolation: never spawn real agent runtimes (Agy/BoteX) during the suite.
-# .env may enable them for production use; unit tests must stay deterministic.
+# Test isolation: the copywriter provider chain must stay deterministic —
+# .env may carry real keys for production use; unit tests must not resolve
+# real providers. Individual tests opt in via monkeypatch.
 import os
 import tempfile
 from pathlib import Path
 
-os.environ["AGY_ENABLED"] = "0"
-os.environ["BOTEX_ENABLED"] = "0"
-os.environ["DEVIN_LOCAL_ENABLED"] = "0"
 os.environ["PUBLISHER_DISABLE_DOTENV"] = "1"
 # Provider chain order must stay deterministic regardless of the operator env.
 os.environ.pop("LLM_PROVIDER_CHAIN", None)
@@ -36,6 +34,11 @@ for _key in _SOCIAL_ENV_KEYS:
 # Never let the scheduler's background radar populate run during tests —
 # it would hit real network sources (BGG/RSS/Gamefound/LLM).
 os.environ["RADAR_AUTOPOPULATE_ENABLED"] = "0"
+
+# Never let a real BoteX Cloud gateway leak into unit tests — provider
+# resolution must stay offline/deterministic (tests opt in via monkeypatch).
+os.environ.pop("BOTEX_CLOUD_URL", None)
+os.environ.pop("BOTEX_CLOUD_TOKEN", None)
 
 # Point the app at a throwaway database BEFORE any test module imports `main`
 # (conftest is imported first). API tests using TestClient would otherwise

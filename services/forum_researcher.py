@@ -5,8 +5,6 @@ import json
 import logging
 import os
 import re
-import time
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import aiohttp
@@ -144,20 +142,7 @@ class ForumResearcher:
                         return res
                     break
 
-        # 2. Secondary fallback: Custom MCP Agent if explicitly enabled
-        mcp_enabled = (os.getenv("CUSTOM_MCP_ENABLED") or os.getenv("BOTEX_ENABLED", "0")).strip().lower() in (
-            "1", "true", "yes", "on",
-        )
-        if mcp_enabled:
-            try:
-                res = await self._call_custom_mcp(clean_title, clean_snippet, timeout)
-                if res:
-                    self._cache[cache_key] = res
-                    return res
-            except Exception as e:
-                logger.warning(f"Custom MCP forum synthesis fallback failed: {e}")
-
-        # 3. Safe fallback: Deterministic offline synthesis
+        # 2. Safe fallback: Deterministic offline synthesis
         res = self._fallback_synthesis(clean_title, clean_snippet)
         self._cache[cache_key] = res
         return res
@@ -221,58 +206,6 @@ class ForumResearcher:
             if parsed is None:
                 raise _TransientResearchError(f"unparsable output from model '{model}'")
             return parsed
-
-    async def _call_custom_mcp(
-        self,
-        title: str,
-        snippet: str,
-        timeout: float,
-    ) -> Optional[Tuple[str, str]]:
-        from services.mcp_agent_client import call_tool as mcp_call_tool
-
-        default_py = r"C:\Users\kubai\AppData\Local\Python\bin\python.exe"
-        command = os.getenv("CUSTOM_MCP_COMMAND") or os.getenv("BOTEX_MCP_COMMAND", default_py)
-        script = os.getenv("CUSTOM_MCP_SCRIPT") or os.getenv("BOTEX_MCP_SCRIPT", r"C:\Users\kubai\.ai\harness\server.py")
-        if not os.path.exists(script):
-            return None
-
-        out_dir = Path(os.getenv("CUSTOM_MCP_OUT_DIR") or os.getenv("BOTEX_OUT_DIR", ".agent_tmp"))
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / f"mcp_research_{time.time_ns()}.json"
-
-        task = (
-            FORUM_ANALYSIS_PROMPT
-            .replace("{title}", title)
-            .replace("{snippet}", snippet or "Brak opisu, wnioskuj z tytułu.")
-            + f"\nZapisz wynik jako czysty JSON do pliku: {out_file.absolute()}"
-        )
-
-        try:
-            await mcp_call_tool(
-                command,
-                ["-u", script],
-                "run_subagent",
-                {
-                    "task": task,
-                    "workspace_dir": os.getcwd(),
-                    "model": os.getenv("CUSTOM_MCP_MODEL") or os.getenv("BOTEX_RESEARCH_MODEL", ""),
-                    "profile": os.getenv("CUSTOM_MCP_PROFILE") or os.getenv("BOTEX_RESEARCH_PROFILE", "fast"),
-                    "mode": "edit",
-                    "max_turns": 4,
-                    "max_duration_s": int(timeout),
-                },
-                timeout + 15,
-            )
-            if not out_file.exists():
-                return None
-            content = out_file.read_text(encoding="utf-8").strip()
-            return self._parse_json_result(content, title)
-        finally:
-            if out_file.exists():
-                try:
-                    out_file.unlink()
-                except OSError:
-                    pass
 
     def _normalize_angle(self, raw_angle: str) -> str:
         angle_upper = (raw_angle or "").strip().upper()

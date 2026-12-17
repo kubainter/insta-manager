@@ -22,7 +22,7 @@ from core.models import KanbanCardCreate, PostCreate
 from contracts.llm_copywriter import BoardGameContext, HookGenerationRequest
 from contracts.meta_publisher import PostNotApprovedError
 from contracts.proactive_radar import HotnessGame, ShelfGameSummary
-from services.llm_copywriter_impl import LLMCopywriter
+from services.llm_copywriter_impl import LLMCopywriter, LLMUnavailableError
 from services.meta_publisher_impl import MetaPublisher, MetaPublisherError, REQUIRED_UNIFIED_SCOPES
 from services.proactive_radar_impl import ProactiveRadar
 
@@ -108,120 +108,44 @@ def test_llm_copywriter_audit_anti_slop():
     assert violations2 == []
 
 
-# --- Local agent providers (Agy / BoteX via MCP) ---
+# --- Provider chain resolution ---
 
 async def _no_ollama(self):
     return False
 
 
 def _clear_llm_env(monkeypatch):
-    for var in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AGY_ENABLED", "BOTEX_ENABLED", "CUSTOM_MCP_ENABLED"):
+    for var in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "BOTEX_CLOUD_URL", "BOTEX_CLOUD_TOKEN"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "0")
     monkeypatch.setattr(LLMCopywriter, "_ollama_available", _no_ollama)
 
 
 @pytest.mark.asyncio
-async def test_llm_copywriter_agy_provider_mocked(monkeypatch):
+async def test_provider_chain_default_order(monkeypatch):
+    """Default chain: botex_cloud first (when configured), then keyed cloud providers, ollama last; no keys -> None."""
     _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("AGY_ENABLED", "1")
-    monkeypatch.setenv("AGY_MCP_SCRIPT", __file__)
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        if tool_name == "check_health":
-            return "=== HEALTH ===\n[SUCCESS] IDE connected"
-        assert tool_name == "run_subagent_task"
-        return '{"situational": "Nocna sesja solo przy stole.", "dilemma": "Dwie akcje, jeden ruch.", "mechanic": "Kombo z silnikiem kart.", "community": "Jak wy gracie solo?"}'
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
-    writer = LLMCopywriter()
-    res = await writer.generate_hooks(
-        HookGenerationRequest(raw_notes="Automa weszła w korytarz w piątej rundzie.")
-    )
-    assert writer.provider_name == "agy"
-    assert res.hooks["situational"] == "Nocna sesja solo przy stole."
-    assert res.hooks["community"] == "Jak wy gracie solo?"
-
-
-@pytest.mark.asyncio
-async def test_llm_copywriter_devin_provider_mocked(monkeypatch):
-    _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
-    monkeypatch.setenv("DEVIN_MCP_SCRIPT", __file__)
-    monkeypatch.setenv("AGY_ENABLED", "1")  # Devin wins when both local agents are healthy
-    monkeypatch.setenv("AGY_MCP_SCRIPT", __file__)
-    captured = {}
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        if tool_name == "devin_auth_status":
-            return "Devin credential resolved from credentials.toml (value hidden)."
-        if tool_name == "check_health":
-            return "=== HEALTH ===\n[SUCCESS] IDE connected"
-        assert tool_name == "devin_delegate"
-        captured.update(arguments)
-        inner = '{"situational": "Nocna sesja solo przy stole.", "dilemma": "Dwie akcje, jeden ruch.", "mechanic": "Kombo z silnikiem kart.", "community": "Jak wy gracie solo?"}'
-        return json.dumps({
-            "protocol": "swarm/1.1",
-            "status": "DONE",
-            "result": inner,
-        }, ensure_ascii=False)
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
-    writer = LLMCopywriter()
-    res = await writer.generate_hooks(
-        HookGenerationRequest(raw_notes="Automa weszła w korytarz w piątej rundzie.")
-    )
-    assert writer.provider_name == "devin"
-    assert captured["agent_type"] == "summarizer"
-    assert captured["mcp_servers"] == []
-    assert captured["wait"] is True
-    assert res.hooks["situational"] == "Nocna sesja solo przy stole."
-    assert res.hooks["community"] == "Jak wy gracie solo?"
-
-
-def test_devin_local_enabled_defaults_true(monkeypatch):
-    monkeypatch.delenv("DEVIN_LOCAL_ENABLED", raising=False)
-    assert LLMCopywriter._agent_enabled("devin") is True
-
-
-@pytest.mark.asyncio
-async def test_provider_chain_default_prefers_devin_over_cloud(monkeypatch):
-    """Default chain: devin first, then ollama, then keyed cloud providers."""
-    _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
-    monkeypatch.setenv("DEVIN_MCP_SCRIPT", __file__)
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
     monkeypatch.delenv("LLM_PROVIDER_CHAIN", raising=False)
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        assert tool_name == "devin_auth_status"
-        return "Devin credential resolved from credentials.toml (value hidden)."
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
     writer = LLMCopywriter()
-    assert await writer._resolve_provider() == "devin"
+    assert writer._provider_chain() == ["botex_cloud", "openrouter", "openai", "anthropic", "ollama"]
+    assert await writer._resolve_provider() is None
 
 
 @pytest.mark.asyncio
 async def test_provider_chain_env_override_reorders(monkeypatch):
-    """LLM_PROVIDER_CHAIN reorders resolution — cloud key first when listed first."""
+    """LLM_PROVIDER_CHAIN reorders resolution — first configured key wins."""
     _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
-    monkeypatch.setenv("LLM_PROVIDER_CHAIN", "openai,devin")
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        return "Devin credential resolved from credentials.toml (value hidden)."
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("LLM_PROVIDER_CHAIN", "anthropic,openai")
     writer = LLMCopywriter()
-    assert await writer._resolve_provider() == "openai"
+    assert await writer._resolve_provider() == "anthropic"
 
 
 @pytest.mark.asyncio
-async def test_provider_chain_ignores_unknown_and_duplicates(monkeypatch):
+async def test_provider_chain_ignores_unknown_and_removed_agents(monkeypatch):
+    """Unknown entries AND removed local-agent keys are filtered out."""
     _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("LLM_PROVIDER_CHAIN", "bogus,openai,openai,,OPENAI")
+    monkeypatch.setenv("LLM_PROVIDER_CHAIN", "bogus,openai,openai,,OPENAI,devin,agy,botex,custom_mcp")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
     writer = LLMCopywriter()
     assert writer._provider_chain() == ["openai"]
@@ -233,120 +157,174 @@ async def test_provider_chain_empty_falls_back_to_default(monkeypatch):
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("LLM_PROVIDER_CHAIN", "bogus,,,")
     writer = LLMCopywriter()
-    assert writer._provider_chain()[0] == "devin"
+    assert writer._provider_chain()[0] == "botex_cloud"
+
+
+def test_provider_chain_has_no_agent_keys():
+    """Regression (plan 034): local MCP agent providers stay removed."""
+    chain = LLMCopywriter._provider_chain()
+    assert not {"devin", "agy", "botex", "custom_mcp"} & set(chain)
+
+
+# --- BoteX Cloud provider (SSE chat, free models) ---
+
+
+async def _aiter_lines(lines):
+    for line in lines:
+        yield line if isinstance(line, bytes) else line.encode()
+
+
+async def _botex_health_ok(self):
+    return True, "OK"
+
+
+async def _botex_health_fail(self):
+    return False, "niedostępny"
 
 
 @pytest.mark.asyncio
-async def test_llm_copywriter_devin_failure_uses_template_fallback(monkeypatch):
-    _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        if tool_name == "devin_auth_status":
-            return "Devin credential resolved from credentials.toml (value hidden)."
-        assert tool_name == "devin_delegate"
-        return json.dumps({
-            "protocol": "swarm/1.1",
-            "status": "FAILED",
-            "summary": "Devin error: session failed",
-            "blocking_reason": "session failed",
-            "result": "",
-        }, ensure_ascii=False)
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
+async def test_botex_cloud_sse_done_returns_content():
     writer = LLMCopywriter()
-    res = await writer.generate_hooks(
-        HookGenerationRequest(raw_notes="Automa weszła w korytarz w piątej rundzie.")
-    )
-    assert writer.provider_name == "template-fallback"
-    assert len(res.hooks) == 4
+    lines = [
+        b": keepalive\n",
+        b'event: turn_start\n',
+        b'data: {"type":"turn_start","session_id":"insta_x"}\n',
+        b"\n",
+        b'data: {"type":"reasoning_chunk","delta":"thinking"}\n',
+        b"\n",
+        b'data: {"type":"content_chunk","delta":"{\\"a\\":","accumulated":"{\\"a\\":"}\n',
+        b"\n",
+        b'data: {"type":"content_chunk","delta":"1}","accumulated":"{\\"a\\":1}"}\n',
+        b"\n",
+        b'data: {"type":"tool_call","name":"ignored"}\n',
+        b"\n",
+        b'data: {"type":"done","content":"{\\"a\\":1}","model":"free-m","provider":"openrouter-free"}\n',
+        b"\n",
+    ]
+    assert await writer._consume_botex_sse(_aiter_lines(lines)) == '{"a":1}'
 
 
 @pytest.mark.asyncio
-async def test_llm_copywriter_devin_unhealthy_uses_agy_fallback(monkeypatch):
-    _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("DEVIN_LOCAL_ENABLED", "1")
-    monkeypatch.setenv("DEVIN_MCP_SCRIPT", __file__)
-    monkeypatch.setenv("AGY_ENABLED", "1")
-    monkeypatch.setenv("AGY_MCP_SCRIPT", __file__)
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        if tool_name == "devin_auth_status":
-            return "No Devin credential — run `devin auth login` once."
-        if tool_name == "check_health":
-            return "=== HEALTH ===\n[SUCCESS] IDE connected"
-        assert tool_name == "run_subagent_task"
-        return '{"situational": "Fallback przez Agy.", "dilemma": "Dwie akcje, jeden ruch.", "mechanic": "Kombo z silnikiem kart.", "community": "Jak wy gracie solo?"}'
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
+async def test_botex_cloud_sse_error_raises_with_code():
     writer = LLMCopywriter()
-    res = await writer.generate_hooks(
-        HookGenerationRequest(raw_notes="Automa weszła w korytarz w piątej rundzie.")
-    )
-    assert writer.provider_name == "agy"
-    assert res.hooks["situational"] == "Fallback przez Agy."
+    lines = [
+        b'data: {"type":"error","error":"rate limited","error_class":"rate_limit","code":"429"}\n',
+        b"\n",
+    ]
+    with pytest.raises(LLMUnavailableError, match="rate limited"):
+        await writer._consume_botex_sse(_aiter_lines(lines))
 
 
 @pytest.mark.asyncio
-async def test_llm_copywriter_botex_provider_mocked(monkeypatch, tmp_path):
-    _clear_llm_env(monkeypatch)
-    monkeypatch.delenv("AGY_ENABLED", raising=False)
-    monkeypatch.setenv("BOTEX_ENABLED", "1")
-    monkeypatch.setenv("BOTEX_MCP_SCRIPT", __file__)
-    monkeypatch.setenv("BOTEX_OUT_DIR", str(tmp_path))
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        if tool_name == "check_health":
-            return "[SUCCESS] BoteX engine is fully ready"
-        assert tool_name == "run_subagent"
-        assert arguments["mode"] == "edit"
-        # BoteX contract: the agent writes the JSON answer to the file in the task
-        m = re.search(r'DOKŁADNIE do pliku "([^"]+)"', arguments["task"])
-        Path(m.group(1)).write_text(
-            '{"caption": "Relacja z ciężkiej partii solo.", "hashtags": ["#botangrasam", "#gryplanszowe", "#terraformacjamarsa"]}',
-            encoding="utf-8",
-        )
-        return "[SUCCESS] BoteX finished task"
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
+async def test_botex_cloud_sse_leak_detected_raises():
     writer = LLMCopywriter()
-    res = await writer.compose_caption(
-        notes="Ciężka partia, automa wygrała dwoma punktami w ostatniej turze.",
-        chosen_hook="Automa wygrywa różnicą dwóch punktów.",
-        game=BoardGameContext(id="167791", name="Terraformacja Marsa"),
-    )
-    assert writer.provider_name == "botex"
-    assert res.hook == "Automa wygrywa różnicą dwóch punktów."
-    assert res.body == "Relacja z ciężkiej partii solo."
-    assert 3 <= len(res.hashtags) <= 5
+    lines = [
+        b'data: {"type":"leak_detected","session_id":"s","content":"refusal"}\n',
+        b"\n",
+    ]
+    with pytest.raises(LLMUnavailableError, match="leak"):
+        await writer._consume_botex_sse(_aiter_lines(lines))
 
 
 @pytest.mark.asyncio
-async def test_llm_copywriter_agy_unhealthy_falls_back(monkeypatch):
-    _clear_llm_env(monkeypatch)
-    monkeypatch.setenv("AGY_ENABLED", "1")
-    monkeypatch.delenv("BOTEX_ENABLED", raising=False)
-
-    async def fake_mcp(command, args, tool_name, arguments, timeout_s, env=None):
-        return "=== HEALTH ===\n[BŁĄD] Nie wykryto procesu Language Server."
-
-    monkeypatch.setattr("services.llm_copywriter_impl.mcp_call_tool", fake_mcp)
+async def test_botex_cloud_sse_no_done_raises():
     writer = LLMCopywriter()
-    res = await writer.generate_hooks(
-        HookGenerationRequest(raw_notes="Automa weszła w korytarz w piątej rundzie.")
-    )
-    assert writer.provider_name == "template-fallback"
-    assert len(res.hooks) == 4
+    lines = [
+        b'data: {"type":"content_chunk","delta":"x","accumulated":"x"}\n',
+        b"\n",
+    ]
+    with pytest.raises(LLMUnavailableError, match="without done"):
+        await writer._consume_botex_sse(_aiter_lines(lines))
 
 
 @pytest.mark.asyncio
-async def test_llm_copywriter_agents_disabled_explicitly(monkeypatch):
-    _clear_llm_env(monkeypatch)
-    monkeypatch.delenv("AGY_ENABLED", raising=False)
-    monkeypatch.delenv("BOTEX_ENABLED", raising=False)
-
+async def test_botex_cloud_sse_done_empty_falls_back_to_accumulated():
     writer = LLMCopywriter()
-    assert await writer._resolve_provider() is None
+    lines = [
+        b'data: {"type":"content_chunk","delta":"tail","accumulated":"full text"}\n',
+        b"\n",
+        b'data: {"type":"done","content":"","model":"m"}\n',
+        b"\n",
+    ]
+    assert await writer._consume_botex_sse(_aiter_lines(lines)) == "full text"
+
+
+@pytest.mark.asyncio
+async def test_botex_cloud_provider_wins_default_chain(monkeypatch):
+    """botex_cloud is first in the default chain — beats keyed cloud providers."""
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("BOTEX_CLOUD_URL", "https://botex.example.com")
+    monkeypatch.setenv("BOTEX_CLOUD_TOKEN", "tok")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_health_ok", _botex_health_ok)
+    writer = LLMCopywriter()
+    assert writer._provider_chain()[0] == "botex_cloud"
+    assert await writer._resolve_provider() == "botex_cloud"
+
+
+@pytest.mark.asyncio
+async def test_botex_cloud_unhealthy_falls_through_chain(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("BOTEX_CLOUD_URL", "https://botex.example.com")
+    monkeypatch.setenv("BOTEX_CLOUD_TOKEN", "tok")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_health_ok", _botex_health_fail)
+    writer = LLMCopywriter()
+    assert await writer._resolve_provider() == "openrouter"
+
+
+@pytest.mark.asyncio
+async def test_botex_cloud_missing_env_is_skipped(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
+    writer = LLMCopywriter()
+    assert await writer._resolve_provider() == "openai"
+
+
+@pytest.mark.asyncio
+async def test_botex_cloud_forced_provider_respected(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("BOTEX_CLOUD_URL", "https://botex.example.com")
+    monkeypatch.setenv("BOTEX_CLOUD_TOKEN", "tok")
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_health_ok", _botex_health_ok)
+    writer = LLMCopywriter()
+    writer._forced_provider = "botex_cloud"
+    assert await writer._resolve_provider() == "botex_cloud"
+
+
+@pytest.mark.asyncio
+async def test_llm_call_dispatches_botex_cloud(monkeypatch):
+    writer = LLMCopywriter()
+    captured = {}
+
+    async def fake_resolve(self):
+        return "botex_cloud"
+
+    async def fake_botex(self, system_prompt, user_prompt):
+        captured["user"] = user_prompt
+        return '{"caption": "test"}'
+
+    monkeypatch.setattr(LLMCopywriter, "_resolve_provider", fake_resolve)
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_call", fake_botex)
+    text = await writer._llm_call("sys", "user-prompt")
+    assert text == '{"caption": "test"}'
+    assert captured["user"] == "user-prompt"
+    assert writer.provider_name == "botex_cloud"
+
+
+def test_api_copy_provider_accepts_botex_cloud(client):
+    res = client.put("/api/copy/provider", json={"provider": "botex_cloud"})
+    assert res.status_code == 200
+    assert res.json()["forced_provider"] == "botex_cloud"
+    client.put("/api/copy/provider", json={"provider": None})
+
+
+def test_api_copy_provider_rejects_removed_agents(client):
+    for gone in ("devin", "agy", "botex", "custom_mcp"):
+        res = client.put("/api/copy/provider", json={"provider": gone})
+        assert res.status_code == 422
+    res = client.put("/api/copy/provider", json={"provider": "bogus"})
+    assert res.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -1596,7 +1574,7 @@ def test_api_copy_endpoints_still_work_with_fallback(client):
     assert hooks_res.status_code == 200
     data = hooks_res.json()
     assert "situational" in data["hooks"]
-    assert data["engine"] in ("template-fallback", "openrouter", "openai", "anthropic", "ollama", "devin", "agy", "botex")
+    assert data["engine"] in ("template-fallback", "botex_cloud", "openrouter", "openai", "anthropic", "ollama")
 
     compose_res = client.post("/api/copy/compose", json={
         "notes": valid_notes,

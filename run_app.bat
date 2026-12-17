@@ -19,8 +19,6 @@ goto :local
 :select_python
 set "PYTHON=%~dp0.venv\Scripts\python.exe"
 if exist "%PYTHON%" exit /b 0
-set "PYTHON=D:\MatrixDiffusion\Assets\Python\cpython-3.12.11-windows-x86_64-none\python.exe"
-if exist "%PYTHON%" exit /b 0
 echo [ERROR] Python 3.12 executable not found!
 echo Please make sure .venv or Python 3.12 is installed.
 exit /b 1

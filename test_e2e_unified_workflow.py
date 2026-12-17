@@ -29,16 +29,16 @@ async def run_e2e() -> None:
     test_db = Path(tempfile.mkdtemp(prefix="insta_e2e_")) / "e2e_publisher.db"
     test_exports = tempfile.mkdtemp(prefix="insta_e2e_exports_")
 
-    # Force deterministic/offline behavior for copy generation
+    # Force deterministic/offline behavior for copy generation:
+    # pin the chain to ollama and point it at a dead port — every real
+    # provider (cloud keys, botex_cloud) is skipped, template fallback wins.
     env = {
         **os.environ,
         "PUBLISHER_DB": str(test_db),
         "PUBLISHER_EXPORT_DIR": test_exports,
-        "LLM_PROVIDER_CHAIN": "devin",
+        "LLM_PROVIDER_CHAIN": "ollama",
+        "OLLAMA_BASE_URL": "http://127.0.0.1:9",
         "RADAR_AUTOPOPULATE_ENABLED": "0",
-        "AGY_ENABLED": "0",
-        "BOTEX_ENABLED": "0",
-        "DEVIN_LOCAL_ENABLED": "0",
         "PUBLISHER_DISABLE_DOTENV": "1",
     }
 

@@ -6,7 +6,6 @@ import os
 import re
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -22,7 +21,6 @@ from contracts.llm_copywriter import (
 )
 from core.copy_engine import AI_SLOP_BLACKLIST, CopyEngine, sanitize_llm_artifacts
 from core.models import BoardGame
-from services.mcp_agent_client import call_tool as mcp_call_tool
 
 logger = logging.getLogger(__name__)
 
@@ -164,43 +162,15 @@ class LLMUnavailableError(Exception):
     pass
 
 
-AGENT_TASK_WRAPPER = """{system}
-
----
-
-{user}
-
----
-WAŻNE: To zadanie WYŁĄCZNIE generacji tekstu. NIE edytuj żadnych plików, NIE uruchamiaj komend, NIE przeglądaj repozytorium. Odpowiedz dokładnie jednym obiektem JSON w formacie z polecenia — bez markdown, bez komentarzy, bez fence'ów."""
-
-# BoteX's run_subagent returns an execution SUMMARY, not the model's text —
-# so for BoteX the answer contract is "write the JSON to this exact file".
-BOTEX_TASK_WRAPPER = """{system}
-
----
-
-{user}
-
----
-WAŻNE: To zadanie WYŁĄCZNIE generacji tekstu. Zapisz odpowiedź DOKŁADNIE do pliku "{out_file}" — jeden obiekt JSON w formacie z polecenia, bez markdown i fence'ów. Nie modyfikuj żadnych innych plików, nie uruchamiaj komend."""
-
-
 class LLMCopywriter(LLMCopywriterContract):
     """
     Real LLM copywriting assistant for @botan_gra_sam.
 
     Provider chain (first available wins):
-      OpenRouter -> OpenAI -> Anthropic -> local Ollama
-      -> Devin local agent (project-level replacement for Agy)
-      -> Agy agent (Antigravity IDE, opt-in fallback via AGY_ENABLED)
-      -> BoteX agent (opt-in via BOTEX_ENABLED)
-      -> deterministic CopyEngine fallback.
+      BoteX Cloud (own gateway, free models) -> OpenRouter -> OpenAI
+      -> Anthropic -> local Ollama -> deterministic CopyEngine fallback.
     Every output passes the anti-slop audit; the deterministic CopyEngine
     remains the offline safety net per the resilience rule.
-
-    Devin/Agy/BoteX are local agent harnesses reachable through their MCP stdio
-    servers — generation takes tens of seconds. Devin is the project default
-    because it replaces Agy locally; Agy/BoteX stay opt-in fallbacks.
     """
 
     def __init__(self, fallback_engine: Optional[CopyEngine] = None):
@@ -211,10 +181,9 @@ class LLMCopywriter(LLMCopywriterContract):
         self._ollama_checked_at: float = 0.0
         self._last_provider: Optional[str] = None
         self._forced_provider: Optional[str] = None  # set by PUT /api/copy/provider
-        self._agent_health: Dict[str, Tuple[Optional[bool], float]] = {}
-        self._agent_health_detail: Dict[str, str] = {}  # human-readable status per kind
-        self._agent_health_ttl = float(os.getenv("MCP_AGENT_HEALTH_TTL", "60"))
-        self._agent_health_timeout = float(os.getenv("MCP_AGENT_HEALTH_TIMEOUT", "15"))
+        self._botex_cloud_state: Optional[bool] = None
+        self._botex_cloud_checked_at: float = 0.0
+        self._botex_cloud_detail: str = ""
 
     @property
     def provider_name(self) -> str:
@@ -263,6 +232,59 @@ class LLMCopywriter(LLMCopywriterContract):
         self._ollama_checked_at = now
         return ok
 
+    # ------------------------------------------------------------------
+    # BoteX Cloud provider (own gateway, SSE chat, free models)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _botex_cloud_configured() -> bool:
+        return bool(
+            os.getenv("BOTEX_CLOUD_URL", "").strip()
+            and os.getenv("BOTEX_CLOUD_TOKEN", "").strip()
+        )
+
+    async def _botex_cloud_health_ok(self) -> Tuple[bool, str]:
+        """
+        Cached availability probe. /api/health is agent-forbidden on the
+        gateway, so we probe GET /api/chat/sessions instead — any 200 proves
+        reachability AND that the agent-scoped token is accepted.
+        """
+        now = time.monotonic()
+        if (
+            self._botex_cloud_state is not None
+            and (now - self._botex_cloud_checked_at) < 60.0
+        ):
+            return self._botex_cloud_state, self._botex_cloud_detail
+
+        ok = False
+        detail = "niedostępny"
+        if not self._botex_cloud_configured():
+            detail = "brak BOTEX_CLOUD_URL/BOTEX_CLOUD_TOKEN"
+        else:
+            url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
+            token = os.getenv("BOTEX_CLOUD_TOKEN", "")
+            try:
+                timeout = aiohttp.ClientTimeout(total=5, connect=5)
+                async with aiohttp.ClientSession(timeout=timeout) as probe:
+                    async with probe.get(
+                        f"{url}/api/chat/sessions",
+                        params={"workspace_dir": ""},
+                        headers={"Authorization": f"Bearer {token}"},
+                    ) as resp:
+                        if resp.status == 200:
+                            ok = True
+                            detail = "OK"
+                        elif resp.status in (401, 403):
+                            detail = f"auth odrzucone (HTTP {resp.status})"
+                        else:
+                            detail = f"HTTP {resp.status}"
+            except Exception as e:
+                detail = str(e)[:80] or "błąd połączenia"
+        self._botex_cloud_state = ok
+        self._botex_cloud_checked_at = now
+        self._botex_cloud_detail = detail
+        return ok, detail
+
     async def _resolve_provider(self) -> Optional[str]:
         # Honour manual override from PUT /api/copy/provider first.
         if self._forced_provider:
@@ -274,9 +296,9 @@ class LLMCopywriter(LLMCopywriterContract):
             elif fp == "ollama":
                 if await self._ollama_available():
                     return fp
-            elif fp in ("devin", "agy", "botex", "custom_mcp"):
-                check_kind = "botex" if fp == "custom_mcp" else fp
-                if await self._agent_health_ok(check_kind):
+            elif fp == "botex_cloud":
+                ok, _ = await self._botex_cloud_health_ok()
+                if ok:
                     return fp
             # Forced provider is no longer reachable — fall through to auto-detect.
             logger.warning(f"Forced provider '{fp}' is unavailable — falling back to auto-detect")
@@ -288,230 +310,27 @@ class LLMCopywriter(LLMCopywriterContract):
             elif candidate == "ollama":
                 if await self._ollama_available():
                     return "ollama"
-            elif candidate in ("devin", "agy", "botex", "custom_mcp"):
-                check_kind = "botex" if candidate == "custom_mcp" else candidate
-                if await self._agent_health_ok(check_kind):
-                    return candidate
+            elif candidate == "botex_cloud":
+                ok, _ = await self._botex_cloud_health_ok()
+                if ok:
+                    return "botex_cloud"
         return None
 
     @staticmethod
     def _provider_chain() -> List[str]:
         """
         Provider resolution order. Configurable via LLM_PROVIDER_CHAIN
-        (comma-separated) — unknown entries are ignored. Default prefers
-        local free-tier agents (Devin, then Ollama) before keyed cloud APIs.
+        (comma-separated) — unknown entries are ignored.
         """
-        default = "devin,ollama,openrouter,openai,anthropic,agy,botex"
+        default = "botex_cloud,openrouter,openai,anthropic,ollama"
         raw = os.getenv("LLM_PROVIDER_CHAIN", default)
-        valid = {"openrouter", "openai", "anthropic", "ollama", "devin", "agy", "botex", "custom_mcp"}
+        valid = {"botex_cloud", "openrouter", "openai", "anthropic", "ollama"}
         chain: List[str] = []
         for entry in raw.split(","):
             name = entry.strip().lower()
             if name in valid and name not in chain:
                 chain.append(name)
         return chain or default.split(",")
-
-    # ------------------------------------------------------------------
-    # Local agent providers (Devin / Agy / Custom MCP via stdio)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _agent_enabled(kind: str) -> bool:
-        if kind == "devin":
-            val = os.getenv("DEVIN_LOCAL_ENABLED")
-            return (val if val is not None else "1").strip().lower() in ("1", "true", "yes", "on")
-        if kind in ("botex", "custom_mcp"):
-            val = os.getenv("CUSTOM_MCP_ENABLED") or os.getenv("BOTEX_ENABLED", "0")
-            return val.strip().lower() in ("1", "true", "yes", "on")
-        return os.getenv(f"{kind.upper()}_ENABLED", "0").strip().lower() in (
-            "1", "true", "yes", "on",
-        )
-
-    @staticmethod
-    def _agent_config(kind: str) -> Dict[str, Any]:
-        default_py = r"C:\Users\kubai\AppData\Local\Python\bin\python.exe"
-        if kind == "devin":
-            command = os.getenv("DEVIN_MCP_COMMAND", default_py)
-            script = os.getenv(
-                "DEVIN_MCP_SCRIPT",
-                r"C:\Users\kubai\.ai\devin_mcp\server.py",
-            )
-        elif kind == "agy":
-            command = os.getenv("AGY_MCP_COMMAND", default_py)
-            script = os.getenv(
-                "AGY_MCP_SCRIPT",
-                r"C:\Users\kubai\.ai\antigravity_ls_mcp\server.py",
-            )
-        else:
-            command = os.getenv("CUSTOM_MCP_COMMAND") or os.getenv("BOTEX_MCP_COMMAND", default_py)
-            script = os.getenv(
-                "CUSTOM_MCP_SCRIPT") or os.getenv(
-                "BOTEX_MCP_SCRIPT",
-                r"C:\Users\kubai\.ai\harness\server.py",
-            )
-        return {"command": command, "args": ["-u", script], "script": script}
-
-    async def _agent_health_ok(self, kind: str) -> bool:
-        """
-        Availability probe for a local agent MCP server. Spawns the server,
-        calls its `check_health` tool, and caches the verdict to keep the
-        request path fast when the agent is offline.
-        """
-        if not self._agent_enabled(kind):
-            env_name = "DEVIN_LOCAL_ENABLED" if kind == "devin" else f"{kind.upper()}_ENABLED"
-            self._agent_health_detail[kind] = f"{env_name}=0 — wyłączony"
-            return False
-        now = time.monotonic()
-        cached = self._agent_health.get(kind)
-        if cached is not None and cached[0] is not None and (now - cached[1]) < self._agent_health_ttl:
-            return bool(cached[0])
-
-        ok = False
-        detail = "brak odpowiedzi"
-        cfg = self._agent_config(kind)
-        if os.path.exists(cfg["script"]):
-            try:
-                tool_name = "devin_auth_status" if kind == "devin" else "check_health"
-                text = await mcp_call_tool(
-                    cfg["command"], cfg["args"], tool_name, {},
-                    self._agent_health_timeout,
-                )
-                low = (text or "").lower()
-                if kind == "devin":
-                    ok = "credential resolved" in low and "no devin credential" not in low
-                else:
-                    ok = bool(text) and not any(m in low for m in ("błąd", "error", "failed", "nie wykryto"))
-                detail = (text or "").strip()[:120] if text else ("OK" if ok else "brak odpowiedzi")
-            except Exception as e:
-                detail = repr(e)[:120]
-                logger.exception(f"{kind} health probe failed")
-        else:
-            detail = f"skrypt MCP nie znaleziony: {cfg['script']}"
-            logger.info(f"{kind} MCP script not found: {cfg['script']}")
-        self._agent_health[kind] = (ok, now)
-        self._agent_health_detail[kind] = detail
-        return ok
-
-
-    @staticmethod
-    def _agent_task(system_prompt: str, user_prompt: str) -> str:
-        return AGENT_TASK_WRAPPER.format(system=system_prompt, user=user_prompt)
-
-    @staticmethod
-    def _unwrap_devin_result(text: str) -> str:
-        raw = (text or "").strip()
-        if not raw:
-            raise LLMUnavailableError("Devin returned an empty result")
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            return raw
-        is_swarm_payload = isinstance(payload, dict) and (
-            payload.get("protocol") == "swarm/1.1" or ("status" in payload and "result" in payload)
-        )
-        if not is_swarm_payload:
-            return raw
-        if str(payload.get("status", "")).upper() != "DONE":
-            reason = payload.get("blocking_reason") or payload.get("summary") or "Devin delegation failed"
-            raise LLMUnavailableError(str(reason))
-        result = str(payload.get("result") or "").strip()
-        if result.startswith("[session-config]") and "\n---\n" in result:
-            result = result.split("\n---\n", 1)[1].strip()
-        if not result:
-            raise LLMUnavailableError("Devin returned an empty swarm result")
-        return result
-
-    async def _devin_call(self, system_prompt: str, user_prompt: str) -> str:
-        cfg = self._agent_config("devin")
-        timeout = float(os.getenv("DEVIN_TIMEOUT", "240"))
-        arguments: Dict[str, Any] = {
-            "prompt": self._agent_task(system_prompt, user_prompt),
-            "cwd": os.getcwd(),
-            "agent_type": os.getenv("DEVIN_AGENT_TYPE", "summarizer"),
-            "process_model": os.getenv("DEVIN_PROCESS_MODEL", "daemon"),
-            "wait": True,
-            "timeout_s": int(timeout),
-            "mcp_servers": [],
-            "eta_s": int(timeout),
-            "purpose": "insta-manager-copy",
-        }
-        model = os.getenv("DEVIN_MODEL", "swe-2-1-max").strip()
-        if model:
-            arguments["model"] = model
-        fallback_models = os.getenv("DEVIN_FALLBACK_MODELS", "").strip()
-        if fallback_models:
-            arguments["fallback_models"] = fallback_models
-        effort = os.getenv("DEVIN_EFFORT", "").strip()
-        if effort:
-            arguments["effort"] = effort
-        fast_env = os.getenv("DEVIN_FAST", "").strip().lower()
-        if fast_env:
-            arguments["fast"] = fast_env in ("1", "true", "yes", "on")
-        text = await mcp_call_tool(
-            cfg["command"],
-            cfg["args"],
-            "devin_delegate",
-            arguments,
-            timeout + 30,
-        )
-        return self._unwrap_devin_result(text)
-
-    async def _agy_call(self, system_prompt: str, user_prompt: str) -> str:
-        cfg = self._agent_config("agy")
-        timeout = float(os.getenv("AGY_TIMEOUT", "180"))
-        text = await mcp_call_tool(
-            cfg["command"],
-            cfg["args"],
-            "run_subagent_task",
-            {
-                "task": self._agent_task(system_prompt, user_prompt),
-                "task_name": "Generowanie copy IG",
-                "model": os.getenv("AGY_MODEL", "gemini-flash"),
-                "timeout": int(timeout),
-            },
-            timeout + 30,
-        )
-        if not (text or "").strip():
-            raise LLMUnavailableError("Agy returned an empty result")
-        return text
-
-    async def _botex_call(self, system_prompt: str, user_prompt: str) -> str:
-        cfg = self._agent_config("botex")
-        timeout = float(os.getenv("CUSTOM_MCP_TIMEOUT") or os.getenv("BOTEX_TIMEOUT", "240"))
-        out_dir = Path(os.getenv("CUSTOM_MCP_OUT_DIR") or os.getenv("BOTEX_OUT_DIR", ".agent_tmp"))
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / f"llm_{uuid.uuid4().hex}.json"
-        task = BOTEX_TASK_WRAPPER.format(
-            system=system_prompt,
-            user=user_prompt,
-            out_file=out_file.as_posix(),
-        )
-        summary = await mcp_call_tool(
-            cfg["command"],
-            cfg["args"],
-            "run_subagent",
-            {
-                "task": task,
-                "workspace_dir": os.getcwd(),
-                "model": os.getenv("CUSTOM_MCP_MODEL") or os.getenv("BOTEX_MODEL", ""),
-                "profile": os.getenv("CUSTOM_MCP_PROFILE") or os.getenv("BOTEX_PROFILE", "fast"),
-                "mode": "edit",
-                "max_turns": int(os.getenv("CUSTOM_MCP_MAX_TURNS") or os.getenv("BOTEX_MAX_TURNS", "6")),
-                "max_duration_s": int(timeout),
-            },
-            timeout + 30,
-        )
-        try:
-            text = out_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            text = ""
-        finally:
-            out_file.unlink(missing_ok=True)
-        if not text:
-            raise LLMUnavailableError(
-                f"Custom MCP agent did not write {out_file} (summary: {(summary or '')[:200]})"
-            )
-        return text
 
     # ------------------------------------------------------------------
     # Low-level LLM calls
@@ -584,6 +403,134 @@ class LLMCopywriter(LLMCopywriterContract):
                 raise LLMUnavailableError(f"Ollama HTTP {resp.status}: {body}")
             return body.get("response", "")
 
+    async def _botex_cloud_call(self, system_prompt: str, user_prompt: str) -> str:
+        url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
+        token = os.getenv("BOTEX_CLOUD_TOKEN", "")
+        session_id = f"insta_{uuid.uuid4().hex[:12]}"
+        workspace = os.getenv("BOTEX_CLOUD_WORKSPACE", "")
+        payload = {
+            "message": user_prompt,
+            "session_id": session_id,
+            "workspace_dir": workspace,
+            "model": os.getenv("BOTEX_CLOUD_MODEL", ""),
+            "provider": os.getenv("BOTEX_CLOUD_PROVIDER", "openrouter-free"),
+            "profile": os.getenv("BOTEX_CLOUD_PROFILE", "default"),
+            "system_prompt": system_prompt,
+        }
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-Agent-Id": "insta-manager",
+        }
+        # Free models are slow and the reply arrives as an SSE stream.
+        timeout = aiohttp.ClientTimeout(
+            total=float(os.getenv("BOTEX_CLOUD_TIMEOUT", "180")),
+            connect=10,
+        )
+        session = await self._get_session()
+        try:
+            async with session.post(
+                f"{url}/api/chat", json=payload, headers=headers, timeout=timeout
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise LLMUnavailableError(
+                        f"BoteX Cloud HTTP {resp.status}: {body[:200]}"
+                    )
+                return await self._consume_botex_sse(resp.content)
+        finally:
+            # Chat sessions persist transcripts server-side — delete ours
+            # (best-effort; prompts carry persona style blocks).
+            await self._botex_cloud_delete_session(url, token, session_id, workspace)
+
+    async def _botex_cloud_delete_session(
+        self, url: str, token: str, session_id: str, workspace: str
+    ) -> None:
+        try:
+            timeout = aiohttp.ClientTimeout(total=5, connect=3)
+            async with aiohttp.ClientSession(timeout=timeout) as probe:
+                await probe.delete(
+                    f"{url}/api/chat/sessions/{session_id}",
+                    params={"workspace_dir": workspace},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _handle_botex_event(event: Dict[str, Any], state: Dict[str, str]) -> Optional[str]:
+        """
+        Dispatch one parsed SSE payload. Returns the final assistant content
+        on `done`, raises on `error`/`leak_detected`, None to keep streaming.
+        """
+        etype = event.get("type")
+        if etype == "content_chunk":
+            accumulated = event.get("accumulated")
+            if isinstance(accumulated, str):
+                state["accumulated"] = accumulated
+            state["delta_text"] += str(event.get("delta") or "")
+        elif etype == "done":
+            content = event.get("content")
+            if isinstance(content, str) and content.strip():
+                logger.debug(
+                    "BoteX Cloud done: model=%s provider=%s",
+                    event.get("model"),
+                    event.get("provider"),
+                )
+                return content
+            return state["accumulated"] or state["delta_text"]
+        elif etype == "error":
+            code = event.get("code") or "unknown"
+            err_class = event.get("error_class") or "unknown"
+            message = str(event.get("error") or "unknown error")[:200]
+            raise LLMUnavailableError(
+                f"BoteX Cloud error [{code}/{err_class}]: {message}"
+            )
+        elif etype == "leak_detected":
+            raise LLMUnavailableError("BoteX Cloud prompt-leak guard triggered")
+        return None
+
+    async def _consume_botex_sse(self, stream) -> str:
+        """Consume the BoteX Cloud SSE stream; returns final assistant content."""
+        state: Dict[str, str] = {"accumulated": "", "delta_text": ""}
+        data_lines: List[str] = []
+
+        async def dispatch() -> Optional[str]:
+            nonlocal data_lines
+            if not data_lines:
+                return None
+            raw = "\n".join(data_lines).strip()
+            data_lines = []
+            if not raw:
+                return None
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("BoteX Cloud SSE: unparsable data payload skipped")
+                return None
+            return self._handle_botex_event(event, state)
+
+        async for raw in stream:
+            line = (
+                raw.decode("utf-8", errors="replace")
+                if isinstance(raw, (bytes, bytearray))
+                else str(raw)
+            ).rstrip("\r\n")
+            if line == "":
+                result = await dispatch()
+                if result is not None:
+                    return result
+            elif line.startswith(":"):
+                continue  # SSE comment / keepalive
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+            # event:/id:/retry: lines are informational — payload carries `type`
+
+        result = await dispatch()
+        if result is not None:
+            return result
+        raise LLMUnavailableError("BoteX Cloud stream ended without done event")
+
     async def _llm_call(self, system_prompt: str, user_prompt: str) -> str:
         provider = await self._resolve_provider()
         if provider is None:
@@ -614,12 +561,8 @@ class LLMCopywriter(LLMCopywriterContract):
             )
         elif provider == "anthropic":
             text = await self._anthropic_call(system_prompt, user_prompt)
-        elif provider == "devin":
-            text = await self._devin_call(system_prompt, user_prompt)
-        elif provider == "agy":
-            text = await self._agy_call(system_prompt, user_prompt)
-        elif provider in ("botex", "custom_mcp"):
-            text = await self._botex_call(system_prompt, user_prompt)
+        elif provider == "botex_cloud":
+            text = await self._botex_cloud_call(system_prompt, user_prompt)
         else:
             text = await self._ollama_call(system_prompt, user_prompt)
         self._last_provider = provider

@@ -2919,14 +2919,12 @@ const app = createApp({
 
     const llmRows = computed(() => {
       const labels = {
+        botex_cloud: 'BoteX Cloud (free chat)',
         openrouter_research: 'OpenRouter (Tier 1 Research)',
         openrouter: 'OpenRouter (Tier 2 Copy)',
         openai: 'OpenAI',
         anthropic: 'Anthropic',
         ollama: 'Ollama (local)',
-        devin: 'Devin (local MCP)',
-        agy: 'Agy (Antigravity MCP)',
-        custom_mcp: 'Custom Agent (MCP)',
       };
       const data = llmStatus.value || {};
       return Object.keys(labels).map((key) => {
