@@ -763,3 +763,57 @@ def test_dry_run_blocked_for_agent_on_card_level_schedule(agent_client, card_cle
 
     res = agent_client.post(f"/api/posts/{card['post']['id']}/dry-run")
     assert res.status_code == 403
+
+
+def test_idempotency_key_prevents_duplicate_card_creation_and_rejects_payload_mismatch(
+    agent_client, card_cleanup
+):
+    payload = {"title": "Idempotency guardrail card", "status": "ideas", "is_test": True}
+
+    first = agent_client.post("/api/kanban", json=payload, headers={"Idempotency-Key": "test-key-1"})
+    assert first.status_code == 200, first.text
+    first_card = first.json()
+    card_cleanup.append(first_card["id"])
+    assert "x-idempotent-replay" not in {k.lower() for k in first.headers.keys()}
+
+    replay = agent_client.post("/api/kanban", json=payload, headers={"Idempotency-Key": "test-key-1"})
+    assert replay.status_code == 200, replay.text
+    assert replay.headers.get("X-Idempotent-Replay") == "true"
+    assert replay.json()["id"] == first_card["id"]
+
+    board = agent_client.get("/api/kanban")
+    assert board.status_code == 200
+    ideas = board.json()["columns"]["ideas"]
+    matching = [item for item in ideas if item["title"] == "Idempotency guardrail card"]
+    assert len(matching) == 1
+
+    mismatch = agent_client.post(
+        "/api/kanban",
+        json={"title": "Idempotency guardrail card CHANGED", "status": "ideas", "is_test": True},
+        headers={"Idempotency-Key": "test-key-1"},
+    )
+    assert mismatch.status_code == 409
+
+
+def test_idempotency_key_replays_duplicate_endpoint(agent_client, card_cleanup):
+    source = _create_card(agent_client, "Duplicate idempotency source")
+    card_cleanup.append(source["id"])
+
+    first = agent_client.post(
+        f"/api/kanban/{source['id']}/duplicate", headers={"Idempotency-Key": "dup-key-1"}
+    )
+    assert first.status_code == 200, first.text
+    first_copy = first.json()
+    card_cleanup.append(first_copy["id"])
+
+    replay = agent_client.post(
+        f"/api/kanban/{source['id']}/duplicate", headers={"Idempotency-Key": "dup-key-1"}
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.headers.get("X-Idempotent-Replay") == "true"
+    assert replay.json()["id"] == first_copy["id"]
+
+    no_key = agent_client.post(f"/api/kanban/{source['id']}/duplicate")
+    assert no_key.status_code == 200, no_key.text
+    card_cleanup.append(no_key.json()["id"])
+    assert no_key.json()["id"] != first_copy["id"]

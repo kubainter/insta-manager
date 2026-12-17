@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -115,6 +116,7 @@ from services.auth import (
     get_agent_quota_status,
     get_agent_token,
     get_client_ip,
+    idempotency_store,
     is_agent_access_enabled,
     is_agent_forbidden_path,
     is_auth_required,
@@ -715,6 +717,19 @@ def get_kanban_board():
     return {"columns": columns}
 
 
+def _extract_idempotency_key(request: Request) -> Optional[str]:
+    """Validates the optional Idempotency-Key header (max 128 chars)."""
+    key = request.headers.get("idempotency-key")
+    if key is None:
+        return None
+    key = key.strip()
+    if not key:
+        return None
+    if len(key) > 128:
+        raise HTTPException(status_code=400, detail="Idempotency-Key przekracza 128 znaków.")
+    return key
+
+
 @app.post("/api/kanban")
 def api_create_card(
     card_in: KanbanCardCreate,
@@ -725,6 +740,17 @@ def api_create_card(
         card_in.status not in AGENT_ALLOWED_STAGES or card_in.scheduled_for is not None
     ):
         raise HTTPException(status_code=403, detail="Agent może tworzyć wyłącznie robocze karty w ideas/preparing/studio.")
+    idem_key = _extract_idempotency_key(request)
+    scope_key = None
+    payload_hash = ""
+    if idem_key:
+        payload_hash = hashlib.sha256(
+            json.dumps(card_in.model_dump(), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        scope_key = (actor.role, "POST:/api/kanban", idem_key)
+        cached = idempotency_store.lookup(scope_key, payload_hash)
+        if cached is not None:
+            return JSONResponse(cached, headers={"X-Idempotent-Replay": "true"})
     card = create_card(card_in)
     # Auto-create linked post record with draft notes if provided
     post = create_post(PostCreate(
@@ -743,7 +769,10 @@ def api_create_card(
         after_state=_audit_snapshot(post, card),
         request=request,
     )
-    return card_to_full_dict(card)
+    result = card_to_full_dict(card)
+    if scope_key is not None:
+        idempotency_store.store(scope_key, payload_hash, result)
+    return result
 
 
 @app.put("/api/kanban/{card_id}")
@@ -812,6 +841,14 @@ def api_duplicate_card(
     if not source:
         raise HTTPException(status_code=404, detail="Card not found")
 
+    idem_key = _extract_idempotency_key(request)
+    scope_key = None
+    if idem_key:
+        scope_key = (actor.role, f"POST:/api/kanban/{card_id}/duplicate", idem_key)
+        cached = idempotency_store.lookup(scope_key, "")
+        if cached is not None:
+            return JSONResponse(cached, headers={"X-Idempotent-Replay": "true"})
+
     new_card = create_card(
         KanbanCardCreate(
             title=f"{source.title} (kopia)",
@@ -847,7 +884,10 @@ def api_duplicate_card(
         after_state=_audit_snapshot(new_post, new_card),
         request=request,
     )
-    return card_to_full_dict(new_card)
+    result = card_to_full_dict(new_card)
+    if scope_key is not None:
+        idempotency_store.store(scope_key, "", result)
+    return result
 
 
 class MoveCardPayload(BaseModel):
