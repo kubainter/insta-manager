@@ -251,7 +251,7 @@ _MEDIA_SANDBOX_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; sand
 
 
 def _is_public_unauth_path(method: str, path: str) -> bool:
-    if method == "GET" and path == "/":
+    if method in ("GET", "HEAD") and path == "/":
         return True
     if path.startswith("/static/"):
         return True
@@ -270,6 +270,28 @@ def _attach_media_security_headers(path: str, response) -> None:
             response.headers["Cache-Control"] = "no-store"
 
 
+_APP_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+}
+
+
+def _attach_app_security_headers(response) -> None:
+    for key, value in _APP_SECURITY_HEADERS.items():
+        if key not in response.headers:
+            response.headers[key] = value
+    if is_public_mode() and "Strict-Transport-Security" not in response.headers:
+        response.headers["Strict-Transport-Security"] = "max-age=15552000"
+
+
+def _deny(status_code: int, detail: str, headers: Optional[Dict[str, str]] = None) -> JSONResponse:
+    response = JSONResponse({"detail": detail}, status_code=status_code, headers=headers)
+    _attach_app_security_headers(response)
+    return response
+
+
 @app.middleware("http")
 async def local_client_boundary_guard(request: Request, call_next):
     path = request.url.path
@@ -277,7 +299,7 @@ async def local_client_boundary_guard(request: Request, call_next):
 
     # 1. Disable OpenAPI/Swagger in public mode (covers dynamic env changes in tests too)
     if is_public_mode() and path in _DOCS_PATHS:
-        return JSONResponse({"detail": "Not found"}, status_code=404)
+        return _deny(404, "Not found")
 
     # 2. Resolve ActorContext (Bearer or Cookie)
     auth_header = request.headers.get("authorization")
@@ -287,15 +309,11 @@ async def local_client_boundary_guard(request: Request, call_next):
     if auth_header:
         ip = get_client_ip(request)
         if login_rate_limiter.is_limited(ip):
-            return JSONResponse(
-                {"detail": "Too many failed authentication attempts"},
-                status_code=429,
-                headers={"Retry-After": "900"},
-            )
+            return _deny(429, "Too many failed authentication attempts", headers={"Retry-After": "900"})
         actor = verify_bearer_token(auth_header)
         if actor is None:
             login_rate_limiter.record_failure(ip)
-            return JSONResponse({"detail": "Invalid bearer token"}, status_code=401)
+            return _deny(401, "Invalid bearer token")
     else:
         raw_cookie_header = request.headers.get("cookie", "")
         cookie_name_re = rf"(?:^|;\s*){re.escape(SESSION_COOKIE_NAME)}(?:=|;|$)"
@@ -303,22 +321,22 @@ async def local_client_boundary_guard(request: Request, call_next):
         if cookie_present:
             actor = verify_session_cookie(cookie_val)
             if actor is None:
-                return JSONResponse({"detail": "Invalid session cookie"}, status_code=401)
+                return _deny(401, "Invalid session cookie")
 
     # 3. Enforce authentication when DEPLOYMENT_MODE=public or REQUIRE_AUTH_LOCAL=1
     if is_auth_required():
         if not _is_public_unauth_path(method, path):
             if actor is None:
-                return JSONResponse({"detail": "Authentication required"}, status_code=401)
+                return _deny(401, "Authentication required")
             request.state.actor = actor
             if actor.role == "agent" and is_agent_forbidden_path(method, path):
-                return JSONResponse({"detail": "Forbidden for agent role"}, status_code=403)
+                return _deny(403, "Forbidden for agent role")
     else:
         if actor is None:
             actor = ActorContext(role="admin", auth_method="local_loopback", expires_at=None)
         request.state.actor = actor
         if actor.role == "agent" and is_agent_forbidden_path(method, path):
-            return JSONResponse({"detail": "Forbidden for agent role"}, status_code=403)
+            return _deny(403, "Forbidden for agent role")
 
     # 4. CSRF / local-client boundary for mutating /api/* calls
     #    Bearer-authenticated REST API clients satisfy CSRF without X-Insta-Manager-Client.
@@ -327,10 +345,11 @@ async def local_client_boundary_guard(request: Request, call_next):
         is_bearer = actor is not None and actor.auth_method == "bearer"
         is_login = path == "/api/auth/login"
         if not is_bearer and not is_login and request.headers.get(LOCAL_CLIENT_HEADER) != LOCAL_CLIENT_VALUE:
-            return JSONResponse({"detail": "Forbidden"}, status_code=403)
+            return _deny(403, "Forbidden")
 
     response = await call_next(request)
     _attach_media_security_headers(path, response)
+    _attach_app_security_headers(response)
     return response
 
 
@@ -3293,7 +3312,7 @@ app.mount("/exports", StaticFiles(directory=EXPORTS_DIR), name="exports")
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def serve_index():
     index_path = Path("frontend/index.html")
     if index_path.exists():

@@ -160,6 +160,14 @@ rm -rf /tmp/restore
 - [ ] `deploy/backup_encrypted.sh` produces `.age` archive excluding `vault.key` and restores cleanly per Section 7.
 - [ ] Rehearsal date: _pending operator Linux/VPS rehearsal_.
 
+### 8.1 Security headers
+
+The application sets defense-in-depth headers itself so they survive proxy/tunnel changes: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Permissions-Policy: geolocation=(), microphone=(), camera=()`. In `DEPLOYMENT_MODE=public` it also sets `Strict-Transport-Security: max-age=15552000`; local loopback development intentionally omits HSTS.
+
+Cloudflare Response Header Transform Rules may set the same values; same-value duplicates are harmless, although edge rules can be left as the outer enforcement layer. One-shot media responses keep their stricter sandbox `Content-Security-Policy`, which the app never overwrites.
+
+CSP for the application shell remains edge-owned while it is validated: run Cloudflare `Content-Security-Policy-Report-Only`, browse every view while logged in, review browser-console CSP reports, then enforce by renaming the header to `Content-Security-Policy` in the edge rule.
+
 ---
 
 ## 9. Continuous Deployment (GitHub Actions → VPS, batched 2×/day)
