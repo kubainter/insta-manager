@@ -290,6 +290,27 @@ class PersonaVersion(BaseModel):
     activated_at: Optional[str] = None
 
 
+class PersonaBrief(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    persona_version_no: int
+    status: Literal["draft", "approved", "superseded"]
+    brief: Dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+    approved_at: Optional[str] = None
+
+
+class SecurityAuditEvent(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    actor_role: Literal["admin", "agent", "system"]
+    auth_method: Optional[str] = None
+    action: str
+    object_type: Optional[str] = None
+    object_ref: Optional[str] = None
+    client_ip: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class PostComment(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     post_id: str
