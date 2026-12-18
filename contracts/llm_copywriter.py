@@ -48,6 +48,8 @@ class HookGenerationResult(BaseModel):
     hooks: Dict[str, str]  # {variant_name: text}
     slop_score: float = Field(0.0, description="0.0 (clean authentic) to 1.0 (pure AI slop)")
     flagged_phrases: List[str] = Field(default_factory=list)
+    diversity_warnings: List[str] = Field(default_factory=list)
+    max_hook_similarity: float = 0.0
 
 
 class RefinedCaptionResult(BaseModel):

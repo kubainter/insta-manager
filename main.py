@@ -3330,6 +3330,8 @@ async def api_copy_hooks(
             "engine": llm_copywriter.provider_name,
             "slop_score": result.slop_score,
             "flagged_phrases": result.flagged_phrases,
+            "diversity_warnings": getattr(result, "diversity_warnings", []),
+            "max_hook_similarity": getattr(result, "max_hook_similarity", 0.0),
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

@@ -139,8 +139,11 @@ def test_api_copy_endpoints(client):
     # Hooks
     hooks_res = client.post("/api/copy/hooks", json={"notes": valid_notes})
     assert hooks_res.status_code == 200
-    hooks = hooks_res.json()["hooks"]
+    hooks_payload = hooks_res.json()
+    hooks = hooks_payload["hooks"]
     assert "situational" in hooks
+    assert "diversity_warnings" in hooks_payload
+    assert "max_hook_similarity" in hooks_payload
 
     # Compose
     compose_res = client.post("/api/copy/compose", json={

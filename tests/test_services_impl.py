@@ -19,7 +19,7 @@ from core.db import (
     update_post_publish_result,
 )
 from core.models import KanbanCardCreate, PostCreate
-from contracts.llm_copywriter import BoardGameContext, HookGenerationRequest
+from contracts.llm_copywriter import BoardGameContext, HookGenerationRequest, HookGenerationResult
 from contracts.meta_publisher import PostNotApprovedError
 from contracts.proactive_radar import HotnessGame, ShelfGameSummary
 from services.llm_copywriter_impl import LLMCopywriter, LLMUnavailableError
@@ -477,6 +477,99 @@ async def test_hooks_prompt_carries_angle_hint(monkeypatch):
         )
     )
     assert "krytyczna perspektywa" in captured["user"].lower()
+    assert "ZAKAZ PARAFRAZOWANIA" in captured["user"]
+
+
+@pytest.mark.asyncio
+async def test_hook_diversity_warns_on_paraphrased_variants(monkeypatch):
+    writer = LLMCopywriter()
+    calls = []
+
+    async def fake_json(self, system_prompt, user_prompt):
+        calls.append(user_prompt)
+        return {
+            "situational": "W piątej rundzie automa weszła korytarzem i zabrała ostatni tlen.",
+            "dilemma": "W piątej rundzie automa weszła korytarzem, zabierając ostatni tlen.",
+            "mechanic": "Automa w piątej rundzie weszła korytarzem po ostatni tlen.",
+            "community": "Czy w piątej rundzie automa też wchodzi wam korytarzem po tlen?",
+        }
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    res = await writer.generate_hooks(
+        HookGenerationRequest(raw_notes="Automa weszła w korytarz w piątej rundzie.")
+    )
+
+    assert len(calls) == 1
+    assert res.max_hook_similarity >= 0.65
+    assert res.diversity_warnings
+    assert any("situational" in warning and "dilemma" in warning for warning in res.diversity_warnings)
+
+
+@pytest.mark.asyncio
+async def test_hook_diversity_distinct_angles_pass(monkeypatch):
+    writer = LLMCopywriter()
+
+    async def fake_json(self, system_prompt, user_prompt):
+        return {
+            "situational": "Karton pachniał farbą, a insert wysypał żetony na stół.",
+            "dilemma": "Zostawić cienką instrukcję czy dokupić laminowaną kartę pomocy?",
+            "mechanic": "Draft kością akcji rozstrzyga kolejność budowy wież.",
+            "community": "Jakie strategie stosujecie przeciwko samotnemu władcy?",
+        }
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    res = await writer.generate_hooks(
+        HookGenerationRequest(raw_notes="Unboxing i pierwsze wrażenia z partii na stole.")
+    )
+
+    assert res.diversity_warnings == []
+    assert res.max_hook_similarity < 0.65
+
+
+@pytest.mark.asyncio
+async def test_hook_diversity_detects_exact_duplicates_with_stopword_only_tokens(monkeypatch):
+    writer = LLMCopywriter()
+
+    async def fake_json(self, system_prompt, user_prompt):
+        return {
+            "situational": "to i w",
+            "dilemma": "to i w",
+            "mechanic": "to i w",
+            "community": "to i w",
+        }
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    res = await writer.generate_hooks(
+        HookGenerationRequest(raw_notes="Krótka notatka z partii na stole.")
+    )
+
+    assert res.max_hook_similarity == 1.0
+    assert res.diversity_warnings
+
+
+def test_api_copy_hooks_passes_diversity_metadata(client, monkeypatch):
+    async def fake_generate_hooks(request):
+        return HookGenerationResult(
+            hooks={
+                "situational": "Noc przy stole.",
+                "dilemma": "Jeden ruch.",
+                "mechanic": "Kombo kart.",
+                "community": "A u was?",
+            },
+            diversity_warnings=["Hooki „situational” i „dilemma” są zbyt podobne."],
+            max_hook_similarity=0.91,
+        )
+
+    monkeypatch.setattr(main.llm_copywriter, "generate_hooks", fake_generate_hooks)
+    res = client.post(
+        "/api/copy/hooks",
+        json={"notes": "W piątej rundzie zabrakło mi 1 tytanu na ocean."},
+    )
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["diversity_warnings"] == ["Hooki „situational” i „dilemma” są zbyt podobne."]
+    assert data["max_hook_similarity"] == 0.91
 
 
 def test_populate_ideas_sets_crowdfunding_angle(monkeypatch, client):
