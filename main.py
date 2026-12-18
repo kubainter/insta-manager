@@ -42,18 +42,25 @@ from core.db import (
     DEFAULT_DB_PATH,
     activate_persona_version,
     append_post_audit_event,
+    append_security_audit_event,
+    approve_persona_brief,
     claim_post_for_publish,
     count_recent_publishes,
     create_card,
+    create_persona_brief,
     create_persona_version,
     create_post,
     create_signature,
     delete_card,
     delete_publisher,
     delete_signature,
+    get_active_persona_version,
+    get_approved_brief_for_version,
     get_board_game,
     get_card,
     get_game_memory,
+    get_latest_approved_brief,
+    get_persona_brief,
     get_persona_version,
     get_post,
     get_post_audit_event,
@@ -63,10 +70,12 @@ from core.db import (
     init_db,
     list_board_games,
     list_cards,
+    list_persona_briefs,
     list_persona_versions,
     list_populated_idea_refs,
     list_post_audit_events,
     list_publishers,
+    list_security_audit_events,
     list_shelf_summaries,
     list_signatures,
     move_card,
@@ -118,6 +127,7 @@ from services.auth import (
     ActorContext,
     SESSION_COOKIE_NAME,
     check_agent_llm_quota,
+    check_agent_persona_read_quota,
     check_agent_upload_quota,
     get_agent_quota_status,
     get_agent_token,
@@ -153,6 +163,7 @@ from services.llm_copywriter_impl import LLMCopywriter
 from services.media_links import media_links
 from services.meta_publisher_impl import MetaPublisher, MetaPublisherError, REQUIRED_UNIFIED_SCOPES
 from services.persona import PersonaService, load_legacy_persona_file, load_persona
+from services.persona_brief import build_brief_projection, validate_brief
 from services.proactive_radar_impl import URGENCY_ORDER, ProactiveRadar, _normalize_name
 from services.rss_radar import PublisherNewsRadar
 from services.scheduler import PublishScheduler, build_publish_media, execute_publish_pipeline
@@ -2262,6 +2273,153 @@ def api_persona_import_legacy(_admin_actor: ActorContext = Depends(require_admin
         status="active",
     )
     return {"version_no": version.version_no, "status": version.status}
+
+
+# ---------- Plan 030: minimized operator-approved agent persona brief ----------
+
+
+def _brief_response_payload(brief_row, stale: bool) -> dict:
+    """Agent-facing payload: brief content minus internal `_`-prefixed keys.
+    Reserved envelope keys are defensively stripped so stored content can
+    never corrupt exists/stale/version signaling."""
+    _reserved = {"exists", "brief_version", "persona_version_no", "stale"}
+    content = {
+        k: v
+        for k, v in brief_row.brief.items()
+        if not k.startswith("_") and k not in _reserved
+    }
+    return {
+        "exists": True,
+        "brief_version": brief_row.id[:12],
+        "persona_version_no": brief_row.persona_version_no,
+        "stale": stale,
+        **content,
+    }
+
+
+@app.get("/api/persona/agent-brief")
+def api_persona_agent_brief(
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    """
+    Agent-facing minimized persona brief. Always the operator-approved
+    projection — never the full profile. Every successful read is audited
+    (metadata only, never content). Quota applies to role=agent only.
+    """
+    check_agent_persona_read_quota(actor)
+
+    stale = False
+    brief_row = None
+    active = get_active_persona_version()
+    if active is not None:
+        brief_row = get_approved_brief_for_version(active.version_no)
+    if brief_row is None:
+        brief_row = get_latest_approved_brief()
+        if brief_row is not None:
+            stale = True
+
+    if brief_row is None:
+        append_security_audit_event(
+            actor_role=actor.role,
+            auth_method=actor.auth_method,
+            action="persona_brief_read",
+            object_type="persona_brief",
+            object_ref=None,
+            client_ip=get_client_ip(request),
+            metadata={"persona_version_no": None, "stale": False, "result": "not_found"},
+        )
+        return {"exists": False}
+
+    append_security_audit_event(
+        actor_role=actor.role,
+        auth_method=actor.auth_method,
+        action="persona_brief_read",
+        object_type="persona_brief",
+        object_ref=str(brief_row.id),
+        client_ip=get_client_ip(request),
+        metadata={"persona_version_no": brief_row.persona_version_no, "stale": stale},
+    )
+    return _brief_response_payload(brief_row, stale)
+
+
+@app.post("/api/persona/briefs/generate")
+def api_persona_brief_generate(_admin_actor: ActorContext = Depends(require_admin)):
+    """
+    Builds the deterministic projection from the ACTIVE persona version and
+    stores it as a draft (superseding any existing draft for that version).
+    """
+    active = get_active_persona_version()
+    if active is None:
+        raise HTTPException(status_code=409, detail="No active persona version")
+    projection = build_brief_projection(active.profile)
+    draft = create_persona_brief(active.version_no, projection)
+    return draft.model_dump()
+
+
+@app.get("/api/persona/briefs")
+def api_persona_briefs_list(
+    version_no: Optional[int] = None,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
+    """Lists persona briefs (with content), newest first."""
+    return {"briefs": [b.model_dump() for b in list_persona_briefs(version_no=version_no)]}
+
+
+class ApproveBriefPayload(BaseModel):
+    brief: Optional[Dict[str, Any]] = None
+
+
+@app.post("/api/persona/briefs/{brief_id}/approve")
+def api_persona_brief_approve(
+    brief_id: str,
+    request: Request,
+    payload: Optional[ApproveBriefPayload] = None,
+    admin_actor: ActorContext = Depends(require_admin),
+):
+    """
+    Approves a draft brief, optionally with operator edits — validated through
+    the same scan+cap rules as the projection. Approval + supersede is atomic.
+    """
+    existing = get_persona_brief(brief_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Persona brief not found")
+
+    edited = None
+    if payload is not None and payload.brief is not None:
+        try:
+            edited = validate_brief(payload.brief)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+
+    approved = approve_persona_brief(brief_id, edited_brief=edited)
+    if approved is None:
+        raise HTTPException(status_code=404, detail="Persona brief not found")
+
+    append_security_audit_event(
+        actor_role=admin_actor.role,
+        auth_method=admin_actor.auth_method,
+        action="persona_brief_approve",
+        object_type="persona_brief",
+        object_ref=str(approved.id),
+        client_ip=get_client_ip(request),
+        metadata={
+            "persona_version_no": approved.persona_version_no,
+            "edited": edited is not None,
+        },
+    )
+    return approved.model_dump()
+
+
+@app.get("/api/security/audit-log")
+def api_security_audit_log(
+    action: Optional[str] = None,
+    limit: int = 100,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
+    """Read-only inspection of the shared security audit sink."""
+    events = list_security_audit_events(action=action, limit=limit)
+    return {"events": [e.model_dump() for e in events]}
 
 
 @app.post("/api/persona/refresh")
