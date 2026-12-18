@@ -2279,8 +2279,15 @@ def api_persona_import_legacy(_admin_actor: ActorContext = Depends(require_admin
 
 
 def _brief_response_payload(brief_row, stale: bool) -> dict:
-    """Agent-facing payload: brief content minus internal `_`-prefixed keys."""
-    content = {k: v for k, v in brief_row.brief.items() if not k.startswith("_")}
+    """Agent-facing payload: brief content minus internal `_`-prefixed keys.
+    Reserved envelope keys are defensively stripped so stored content can
+    never corrupt exists/stale/version signaling."""
+    _reserved = {"exists", "brief_version", "persona_version_no", "stale"}
+    content = {
+        k: v
+        for k, v in brief_row.brief.items()
+        if not k.startswith("_") and k not in _reserved
+    }
     return {
         "exists": True,
         "brief_version": brief_row.id[:12],

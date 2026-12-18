@@ -19,7 +19,7 @@ from core.db import (
     list_security_audit_events,
 )
 from services.auth import reset_agent_quotas, set_agent_access_enabled
-from services.persona_brief import build_brief_projection
+from services.persona_brief import build_brief_projection, validate_brief
 
 OP_TOKEN = "op_" + "a" * 36
 AG_TOKEN = "ag_" + "b" * 36
@@ -347,3 +347,159 @@ def test_generate_without_active_version_409(public_mode):
     admin = _admin_client()
     res = admin.post("/api/persona/briefs/generate")
     assert res.status_code == 409
+
+
+# ---------- revision round 1: cap guarantee, signature overlap, envelope keys ----------
+
+
+def _recursive_strings(obj):
+    """Yields every string value anywhere in a nested dict/list structure."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _recursive_strings(item)
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(key, str):
+                yield key
+            yield from _recursive_strings(value)
+
+
+def test_projection_size_cap_guaranteed_with_oversized_profile():
+    profile = dict(_FULL_PROFILE)
+    profile["sentence_style"] = "zdanie " * 800  # ~5600 chars
+    profile["emoji_usage"] = "emoji " * 500
+    profile["tone_traits"] = ["cecha " * 100 for _ in range(6)]
+    profile["do"] = ["zasada " * 100 for _ in range(8)]
+    profile["dont"] = ["zakaz " * 100 for _ in range(8)]
+
+    brief = build_brief_projection(profile)
+
+    assert len(json.dumps(brief, ensure_ascii=False).encode("utf-8")) <= 4096
+
+
+def test_projection_size_cap_includes_warnings_bytes():
+    # Every scannable field flagged (urls) -> many warnings; content still big.
+    profile = dict(_FULL_PROFILE)
+    profile["tone_traits"] = ["https://evil.example x"]
+    profile["sentence_style"] = "https://evil.example"
+    profile["emoji_usage"] = "https://evil.example"
+    profile["do"] = ["https://evil.example"]
+    profile["dont"] = ["reguła " * 200 for _ in range(8)]
+
+    brief = build_brief_projection(profile)
+    serialized = json.dumps(brief, ensure_ascii=False).encode("utf-8")
+
+    assert len(serialized) <= 4096
+    # warnings were attached before the cap, never silently overflowing it
+    if "_projection_warnings" in brief:
+        assert all(isinstance(w, str) for w in brief["_projection_warnings"])
+
+
+def test_validate_brief_cap_shrinks_long_content():
+    brief = {
+        "must": [
+            "zasada numer %d — " % i + "bardzo dluga ale naturalna zasada redakcyjna " * 8
+            for i in range(8)
+        ],
+        "custom_note": "dluga notatka redakcyjna z naturalnymi slowami " * 45,
+    }
+    validated = validate_brief(brief)
+    assert len(json.dumps(validated, ensure_ascii=False).encode("utf-8")) <= 4096
+    # content preserved, not destroyed
+    assert validated["must"]
+    assert validated["custom_note"]
+
+
+def test_validate_brief_raises_when_cap_unreachable_many_small_keys():
+    # 100 short safe keys — individually unshrinkable, key overhead dominates.
+    brief = {f"key_{i:03d}": f"short safe value number {i}" for i in range(130)}
+    assert len(json.dumps(brief, ensure_ascii=False).encode("utf-8")) > 4096
+
+    with pytest.raises(ValueError, match="cap"):
+        validate_brief(brief)
+
+
+def test_approved_brief_stays_within_cap_end_to_end(public_mode):
+    version = create_persona_version(dict(_FULL_PROFILE), source_type="import", status="active")
+    draft = create_persona_brief(version.version_no, build_brief_projection(version.profile))
+
+    admin = _admin_client()
+    big_edit = build_brief_projection(version.profile)
+    big_edit["operator_note"] = "notatka " * 200
+    res = admin.post(f"/api/persona/briefs/{draft.id}/approve", json={"brief": big_edit})
+    assert res.status_code == 200
+    stored = res.json()["brief"]
+    assert len(json.dumps(stored, ensure_ascii=False).encode("utf-8")) <= 4096
+
+    agent_body = _agent_client().get("/api/persona/agent-brief").json()
+    assert len(json.dumps(agent_body, ensure_ascii=False).encode("utf-8")) <= 4096 + 200
+
+
+def test_projection_drops_signature_phrase_overlap():
+    profile = dict(_FULL_PROFILE)
+    profile["signature_phrases"] = ["no i git gra"]
+    profile["tone_traits"] = ["no i git gra", "suchy humor"]
+    profile["sentence_style"] = "Krótko, no i git gra w środku."
+    profile["emoji_usage"] = "Rzadko."
+    profile["do"] = ["zaczynaj od konkretnej sytuacji", "no i git gra zawsze"]
+    profile["dont"] = ["bez ścian hashtagów"]
+
+    brief = build_brief_projection(profile)
+    serialized = json.dumps(brief, ensure_ascii=False)
+
+    # exact phrase absent anywhere — recursive walk AND raw serialization
+    assert "no i git gra" not in serialized
+    for s in _recursive_strings(brief):
+        assert "no i git gra" not in s
+    # non-overlapping content survives item-level dropping
+    assert brief["tone_traits"] == ["suchy humor"]
+    assert brief["must"] == ["zaczynaj od konkretnej sytuacji"]
+    assert brief["must_not"] == ["bez ścian hashtagów"]
+    assert brief["emoji_policy"] == "Rzadko."
+    # scalar field fully overlapped -> dropped wholesale
+    assert "sentence_style" not in brief
+    # non-content warning flags recorded, phrase never echoed in warnings
+    warnings = brief.get("_projection_warnings") or []
+    assert "tone_traits:signature_overlap" in warnings
+    assert "sentence_style:signature_overlap" in warnings
+    assert "must:signature_overlap" in warnings
+    for w in warnings:
+        assert "no i git gra" not in w
+
+
+def test_envelope_reserved_keys_rejected_in_validation(public_mode):
+    for reserved in ("exists", "brief_version", "persona_version_no", "stale"):
+        with pytest.raises(ValueError, match="reserved"):
+            validate_brief({reserved: "x", "must": ["y"]})
+
+    # endpoint surfaces the rejection as 422
+    version = create_persona_version(dict(_FULL_PROFILE), source_type="import", status="active")
+    draft = create_persona_brief(version.version_no, build_brief_projection(version.profile))
+    admin = _admin_client()
+    res = admin.post(
+        f"/api/persona/briefs/{draft.id}/approve",
+        json={"brief": {"stale": True, "must": ["y"]}},
+    )
+    assert res.status_code == 422
+
+
+def test_envelope_reserved_keys_stripped_defensively(public_mode):
+    # A brief already in storage (bypassing validation) cannot corrupt the envelope.
+    version = create_persona_version(dict(_FULL_PROFILE), source_type="import", status="active")
+    poisoned = build_brief_projection(version.profile)
+    poisoned["exists"] = False
+    poisoned["stale"] = True
+    poisoned["persona_version_no"] = 999
+    poisoned["brief_version"] = "forged"
+    draft = create_persona_brief(version.version_no, poisoned)
+    approve_persona_brief(draft.id)
+
+    body = _agent_client().get("/api/persona/agent-brief").json()
+
+    assert body["exists"] is True
+    assert body["stale"] is False
+    assert body["persona_version_no"] == version.version_no
+    assert body["brief_version"] == draft.id[:12]
+    assert body["brief_version"] != "forged"
