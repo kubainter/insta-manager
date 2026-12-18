@@ -129,6 +129,45 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now insta-backup.timer
 ```
 
+### 6.1 systemd drop-in overrides (`vps-overrides.conf`)
+
+The live VPS keeps deployment-specific values in a drop-in so the tracked
+unit file stays generic:
+
+```ini
+# /etc/systemd/system/insta-manager.service.d/vps-overrides.conf
+[Service]
+EnvironmentFile=
+Environment=DEPLOYMENT_MODE=public
+Environment=PUBLIC_APP_ORIGIN=https://<your-domain>
+Environment=MEDIA_PUBLIC_BASE_URL=https://<your-domain>
+Environment=PUBLISHER_DB=/var/lib/insta-manager/publisher.db
+Environment=PUBLISHER_EXPORT_DIR=/opt/insta-manager/exports
+Environment=DEVIN_LOCAL_ENABLED=0
+Environment=AGY_ENABLED=0
+Environment=CUSTOM_MCP_ENABLED=0
+Environment=LLM_PROVIDER_CHAIN=botex_cloud,openrouter,openai,anthropic,ollama
+```
+
+Apply with `sudo systemctl edit insta-manager` (creates
+`override.conf`) or by writing the file above directly, then
+`sudo systemctl daemon-reload && sudo systemctl restart insta-manager`.
+
+**Warnings:**
+
+- `Environment=` lines here **override** values from
+  `/etc/insta-manager/insta.env` for the same variable — the drop-in wins.
+  `LLM_PROVIDER_CHAIN` in particular must stay in sync with the provider
+  set compiled into `services/llm_copywriter_impl.py`; a stale list that
+  omits `botex_cloud` silently disables the provider even though
+  `BOTEX_CLOUD_*` env vars are set (the health probe still reports it
+  green — it probes every provider regardless of chain order).
+- The local-agent disables (`DEVIN_LOCAL_ENABLED=0` etc.) are leftovers
+  from before plan 034 removed those providers; they are harmless no-ops
+  now and can be deleted.
+- Verify effective config any time with `sudo systemctl cat insta-manager`
+  — it prints the main unit plus every drop-in in merge order.
+
 ---
 
 ## 7. Encrypted Restore & Rollback Runbook

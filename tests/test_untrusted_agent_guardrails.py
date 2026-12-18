@@ -175,6 +175,8 @@ def test_agent_blocked_from_approve_publish_schedule_delete_and_admin_routes(
             ("collection upload", lambda: agent_client.post("/api/collection/upload-csv", files={"file": ("guardrail.csv", csv_bytes, "text/csv")})),
             ("collection sync", lambda: agent_client.post("/api/collection/sync", json={})),
             ("persona refresh", lambda: agent_client.post("/api/persona/refresh")),
+
+            ("persona refresh status", lambda: agent_client.get("/api/persona/refresh-status")),
             ("copy provider", lambda: agent_client.put("/api/copy/provider", json={"provider": "openrouter"})),
             ("export post", lambda: agent_client.post("/api/export/post", json={"post_id": post_id})),
             ("meta status", lambda: agent_client.get("/api/meta/status")),

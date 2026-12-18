@@ -1,3 +1,5 @@
+import time
+
 from fastapi.testclient import TestClient
 
 import main
@@ -110,7 +112,28 @@ def test_game_memory_endpoint_returns_record():
     assert body["match_count"] == 1
 
 
+def _reset_persona_refresh_state():
+    main._PERSONA_REFRESH_STATE.update(
+        status="idle", started_at=None, finished_at=None,
+        error=None, result=None,
+    )
+    main._PERSONA_REFRESH_TASK = None
+
+
+def _wait_persona_refresh(client, timeout=15.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        res = client.get("/api/persona/refresh-status")
+        assert res.status_code == 200
+        data = res.json()
+        if data["status"] != "running":
+            return data
+        time.sleep(0.05)
+    raise AssertionError("persona refresh did not finish in time")
+
+
 def test_persona_refresh_shares_one_media_fetch(monkeypatch):
+    _reset_persona_refresh_state()
     media = [{"id": "m1", "caption": "Test Game caption", "timestamp": "2024-01-15T10:00:00Z"}]
     calls = {"fetch": 0, "persona_media": None, "memory_media": None}
 
@@ -133,8 +156,14 @@ def test_persona_refresh_shares_one_media_fetch(monkeypatch):
     client = TestClient(main.app, headers=LOCAL_CLIENT_HEADERS)
     res = client.post("/api/persona/refresh")
 
-    assert res.status_code == 200
+    assert res.status_code == 202
+    assert res.json()["status"] == "running"
+
+    final = _wait_persona_refresh(client)
+
+    assert final["status"] == "done"
     assert calls["fetch"] == 1
     assert calls["persona_media"] == media
     assert calls["memory_media"] == media
-    assert res.json()["game_memory"]["media_scanned"] == 1
+    assert final["result"]["game_memory"]["media_scanned"] == 1
+    _reset_persona_refresh_state()
