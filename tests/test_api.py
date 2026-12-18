@@ -150,6 +150,8 @@ def test_api_copy_endpoints(client):
     assert compose_res.status_code == 200
     comp_data = compose_res.json()
     assert 3 <= int(comp_data["hashtag_count"]) <= 5
+    # Plan 040: Threads variant is hashtag-free by server-side contract
+    assert "#" not in comp_data["threads_caption"]
 
 
 def test_api_publishers_endpoints(client):

@@ -889,6 +889,7 @@ class LLMCopywriter(LLMCopywriterContract):
             # Same LLM call also carries the ≤500-char Threads rewrite —
             # audited + clamped to the platform limit, else trimmed fallback.
             candidate, _ = sanitize_llm_artifacts(str(data.get("threads_text", "")).strip())
+            candidate = self._strip_threads_hashtags(candidate)
             th_clean, _ = self.audit_anti_slop(candidate)
             if candidate and th_clean:
                 threads_text = self._truncate(candidate, self.THREADS_LIMIT)
@@ -910,6 +911,11 @@ class LLMCopywriter(LLMCopywriterContract):
         full_caption = f"{body_text}\n\n{' '.join(hashtags)}".strip()
         if not threads_text:
             threads_text = self._threads_fallback(full_caption)
+        # Defensive: the hashtag-free Threads contract is enforced server-side
+        # on every source path, never left to model compliance.
+        threads_text = self._truncate(self._strip_threads_hashtags(threads_text), self.THREADS_LIMIT)
+        if not threads_text:
+            threads_text = self._truncate(self._strip_threads_hashtags(body_text.split("\n")[0] or hook), self.THREADS_LIMIT)
         return RefinedCaptionResult(
             full_caption=full_caption,
             hook=hook,
@@ -922,6 +928,17 @@ class LLMCopywriter(LLMCopywriterContract):
         )
 
     THREADS_LIMIT = 500
+
+    _THREADS_HASHTAG_RE = re.compile(r"(?<!\w)#[\wąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+")
+
+    @classmethod
+    def _strip_threads_hashtags(cls, text: str) -> str:
+        """Deterministic platform filter: Threads copy is hashtag-free by contract."""
+        cleaned = cls._THREADS_HASHTAG_RE.sub("", text or "")
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r" *\n *", "\n", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
 
     @classmethod
     def _truncate(cls, text: str, limit: int) -> str:

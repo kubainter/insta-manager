@@ -2895,3 +2895,89 @@ async def test_rejected_alerts(temp_db, monkeypatch):
     pub2 = _EmptyReadback(comment_error=TimeoutError("timed out"))
     await execute_publish_pipeline(p2, pub2, "Cap", "a.png", False, False, db_path=temp_db)
     assert len(alerts) == 1
+
+
+# ============================================================
+# Plan 040: hashtag-free Threads contract (server-side)
+# ============================================================
+
+def _threads_compose_kwargs():
+    return dict(
+        notes="Porownuje dwa ciezkie euro w wariancie solo.",
+        chosen_hook="Brass czy Mars?",
+        game=BoardGameContext(id="224517", name="Brass: Birmingham"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_threads_trailing_hashtags_stripped(monkeypatch):
+    writer = LLMCopywriter()
+    calls = {"n": 0}
+
+    async def fake_json(self, system_prompt, user_prompt):
+        calls["n"] += 1
+        return {
+            "caption": "Brass bije Marsa w trybie solo.",
+            "hashtags": ["#botangrasam"],
+            "threads_text": "Krotka partia wieczorem. #botangrasam #gryplanszowe",
+        }
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    res = await writer.compose_caption(**_threads_compose_kwargs())
+    assert "#" not in res.threads_text
+    assert res.threads_text.strip()
+    assert len(res.threads_text) <= 500
+    assert calls["n"] == 1  # no hidden second LLM call for validation
+
+
+@pytest.mark.asyncio
+async def test_threads_inline_hashtag_stripped(monkeypatch):
+    writer = LLMCopywriter()
+
+    async def fake_json(self, system_prompt, user_prompt):
+        return {
+            "caption": "Brass bije Marsa w trybie solo.",
+            "hashtags": ["#botangrasam"],
+            "threads_text": "Partia #nemesis byla napieta",
+        }
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    res = await writer.compose_caption(**_threads_compose_kwargs())
+    assert "#" not in res.threads_text
+    assert "  " not in res.threads_text
+    assert "Partia" in res.threads_text
+
+
+@pytest.mark.asyncio
+async def test_threads_all_hashtag_candidate_falls_back(monkeypatch):
+    writer = LLMCopywriter()
+
+    async def fake_json(self, system_prompt, user_prompt):
+        return {
+            "caption": "Brass bije Marsa w trybie solo.",
+            "hashtags": ["#botangrasam"],
+            "threads_text": "#solo #planszowki #botangrasam",
+        }
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    res = await writer.compose_caption(**_threads_compose_kwargs())
+    assert res.threads_text.strip()
+    assert "#" not in res.threads_text
+
+
+@pytest.mark.asyncio
+async def test_threads_fallback_path_defensive_strip(monkeypatch):
+    writer = LLMCopywriter()
+
+    async def fake_json(self, system_prompt, user_prompt):
+        raise RuntimeError("LLM down")
+
+    monkeypatch.setattr(LLMCopywriter, "_llm_json_call", fake_json)
+    monkeypatch.setattr(
+        LLMCopywriter,
+        "_threads_fallback",
+        classmethod(lambda cls, caption: "Tekst z #tokenem w srodku"),
+    )
+    res = await writer.compose_caption(**_threads_compose_kwargs())
+    assert "#" not in res.threads_text
+    assert res.threads_text.strip()
