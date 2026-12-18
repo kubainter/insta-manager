@@ -1495,14 +1495,25 @@
             <p class="text-xs text-neutral-400 mt-0.5">Zero sztucznego żargonu AI, 4 autentyczne otwarcia, twardy limit do 5 hashtagów i profil wydawcy</p>
             <!-- Provider selector / status badge -->
             <div v-if="copyEngineStatus" class="mt-2 flex items-center gap-2">
-              <!-- dot: green = llm active, amber = auto, grey = offline -->
+              <!-- dot legend: grey = offline template, amber = auto-chain, green = forced provider -->
               <span
                 class="w-2 h-2 rounded-full shrink-0"
+                role="img"
                 :class="copyEngineStatus.engine === 'template-fallback'
                   ? 'bg-neutral-500'
                   : selectedProvider
                     ? 'bg-emerald-400'
                     : 'bg-amber-400'"
+                :title="copyEngineStatus.engine === 'template-fallback'
+                  ? 'Szablon offline — żaden provider LLM nie był dostępny'
+                  : selectedProvider
+                    ? `Provider wymuszony przez operatora: ${copyEngineStatus.engine}`
+                    : `Auto — chain wybrał ${copyEngineStatus.engine}`"
+                :aria-label="copyEngineStatus.engine === 'template-fallback'
+                  ? 'Szablon offline — żaden provider LLM nie był dostępny'
+                  : selectedProvider
+                    ? `Provider wymuszony przez operatora: ${copyEngineStatus.engine}`
+                    : `Auto — chain wybrał ${copyEngineStatus.engine}`"
               ></span>
 
               <!-- selector only when we know which providers are healthy -->
@@ -1570,6 +1581,7 @@
             </span>
             <span class="text-xs text-neutral-400 shrink-0">({{ persona.analysis_engine }})</span>
           </div>
+          <span v-else-if="isAgent" class="text-xs text-neutral-400">Persona: zarządzana przez operatora — stosowana automatycznie server-side</span>
           <span v-else class="text-xs text-neutral-400">Brak persony — kliknij, aby wypracować styl z Twoich postów</span>
         </div>
 
@@ -1699,17 +1711,31 @@
               </select>
             </div>
 
-            <button 
-              @click="generateHooks" 
+            <button
+              @click="generateHooks"
               :disabled="notesWordCount < 5 || isGeneratingHooks"
+              data-testid="generate-hooks-btn"
               class="w-full py-3 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition disabled:opacity-40 flex items-center justify-center gap-2"
             >
-              Generuj 4 autentyczne warianty otwarcia
+              <svg v-if="generationPhase === 'hooks'" class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.2-8.56"/></svg>
+              {{ generationPhase === 'hooks' ? `Generuję hooki… ${generationElapsed}s` : 'Generuj 4 hooki (1 LLM)' }}
             </button>
+
+            <!-- Persistent generation status (screen-reader live region) -->
+            <div
+              v-if="generationPhase"
+              data-testid="generation-status"
+              role="status"
+              class="text-xs text-ig-bright font-mono flex items-center gap-1.5"
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-ig animate-pulse"></span>
+              {{ generationPhase === 'hooks' ? `Generowanie hooków… ${generationElapsed}s` : `Składanie captiona… ${generationElapsed}s` }}
+            </div>
 
             <!-- 4 Hook Cards Grid -->
             <div v-if="generatedHooks" class="space-y-3 pt-2">
               <div class="text-[13px] font-semibold text-neutral-300">Wybierz styl otwarcia:</div>
+              <p class="text-xs text-neutral-400">Wybór hooka jest darmowy — pełny caption powstaje dopiero po „Złóż caption”.</p>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button 
                   type="button"
@@ -1730,6 +1756,16 @@
                   <p class="text-xs italic leading-relaxed text-neutral-200">„{{ text }}”</p>
                 </button>
               </div>
+
+              <button
+                @click="composeSelectedCaption"
+                :disabled="!generatedHooks || !!generationPhase || isComposingCaption"
+                data-testid="compose-caption-btn"
+                class="w-full py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm rounded-lg transition disabled:opacity-40 flex items-center justify-center gap-2"
+              >
+                <svg v-if="generationPhase === 'compose'" class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.2-8.56"/></svg>
+                {{ generationPhase === 'compose' ? `Składam caption… ${generationElapsed}s` : 'Złóż caption z wybranego hooka (1 LLM)' }}
+              </button>
             </div>
           </div>
 
@@ -1744,6 +1780,46 @@
                   Tagi: {{ activeHashtagCount }}/5
                 </span>
               </div>
+
+              <!-- Staged caption proposal — nothing is saved until applied -->
+              <div
+                v-if="pendingCaptionProposal"
+                data-testid="caption-proposal"
+                class="mb-4 p-3.5 rounded-xl border border-violet-400/50 bg-violet-500/10 space-y-2.5"
+              >
+                <div class="text-xs font-semibold text-violet-300">Propozycja captiona — jeszcze niezapisana</div>
+                <p class="text-xs text-neutral-400">Nic nie zostało zapisane w poście. Dopiero „Zastosuj propozycję” nadpisze treść posta.</p>
+                <div class="text-xs text-neutral-200 whitespace-pre-line leading-relaxed bg-canvas rounded-lg p-2.5 max-h-40 overflow-y-auto custom-scrollbar font-sans">{{ pendingCaptionProposal.caption }}</div>
+                <div v-if="pendingCaptionProposal.threads_caption" class="space-y-1">
+                  <div class="text-xs font-semibold text-neutral-400">Wariant Threads:</div>
+                  <div class="text-xs text-neutral-300 whitespace-pre-line leading-relaxed bg-canvas rounded-lg p-2.5 font-sans">{{ pendingCaptionProposal.threads_caption }}</div>
+                </div>
+                <div class="flex flex-wrap gap-2 pt-1">
+                  <button
+                    @click="applyCaptionProposal"
+                    data-testid="apply-caption-proposal"
+                    class="px-3.5 py-1.5 bg-ig hover:bg-ig-hover text-white text-xs font-semibold rounded-full transition"
+                  >
+                    Zastosuj propozycję
+                  </button>
+                  <button
+                    @click="clearPendingCaptionProposal"
+                    class="px-3.5 py-1.5 bg-elevated hover:bg-subtle text-neutral-300 text-xs font-semibold rounded-full transition"
+                  >
+                    Odrzuć
+                  </button>
+                </div>
+              </div>
+
+              <!-- One-step undo of the last applied proposal -->
+              <button
+                v-if="captionUndoSnapshot"
+                @click="undoCaptionApply"
+                data-testid="undo-caption-apply"
+                class="w-full mb-4 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 font-semibold text-xs rounded-lg transition"
+              >
+                Cofnij zastosowanie
+              </button>
 
               <!-- Phone Chassis -->
               <div class="bg-black rounded-[28px] border border-subtle p-4 space-y-3 max-w-sm mx-auto">
@@ -1775,7 +1851,7 @@
                 <!-- Instagram Caption Preview in Phone -->
                 <div class="text-xs text-neutral-200 whitespace-pre-line leading-relaxed max-h-48 overflow-y-auto custom-scrollbar pt-1 font-sans">
                   <span class="font-bold text-white mr-1.5">botan_gra_sam</span>
-                  {{ activeCaption || 'Twój wygenerowany post pojawi się tutaj po wybraniu hooka...' }}
+                  {{ activeCaption || 'Twój post pojawi się tutaj po zastosowaniu propozycji lub ręcznej edycji...' }}
                 </div>
 
                 <!-- Live Quick Edit Area -->

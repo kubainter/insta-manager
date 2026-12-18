@@ -90,6 +90,30 @@ async def run_e2e() -> None:
         card_data = res.json()
         card_id = card_data["id"]
 
+        # Seed a deterministic pre-existing post state BEFORE opening the
+        # browser — staged generation must not overwrite it, and undo must
+        # restore it exactly.
+        PREEXISTING_CAPTION = "E2E preexisting caption"
+        post_res = httpx.get(f"{base_url}/api/posts/by-card/{card_id}")
+        assert post_res.status_code == 200
+        post_id = post_res.json()["id"]
+        seed = httpx.put(
+            f"{base_url}/api/posts/{post_id}",
+            json={
+                "caption": PREEXISTING_CAPTION,
+                "generated_caption": PREEXISTING_CAPTION,
+                "threads_caption": None,
+                "hook_type": None,
+            },
+            headers=MUTATING_HEADERS,
+        )
+        assert seed.status_code == 200, seed.text
+
+        def backend_post():
+            r = httpx.get(f"{base_url}/api/posts/by-card/{card_id}")
+            assert r.status_code == 200
+            return r.json()
+
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page()
@@ -136,33 +160,71 @@ async def run_e2e() -> None:
             assert "Królowa intruzów pokonana" in notes_val
             print(f"[OK] Copywriter textarea pre-filled with notes: '{notes_val}'")
 
-            # 4. Check that clicking Generate Hooks works and auto-saves
-            gen_btn = page.locator("button:has-text('Generuj 4 autentyczne warianty otwarcia')")
-            await gen_btn.click()
-            await page.wait_for_timeout(1500)
+            # 4. Staged generation contract (plan 039):
+            #    hooks -> free selection -> explicit compose -> apply -> undo.
 
-            # Check hooks were generated
-            hooks_visible = await page.locator("text=Wybierz Styl Otwarcia").is_visible()
-            assert hooks_visible
+            # Both cost-bearing buttons must advertise their LLM cost
+            gen_btn = page.locator('[data-testid="generate-hooks-btn"]')
+            assert "(1 LLM)" in await gen_btn.inner_text()
+            print("[OK] Generate button label exposes '(1 LLM)'")
+
+            # 4a. Generate hooks — must NOT mutate the post
+            await gen_btn.click()
+            await page.wait_for_selector(".grid button:has-text('Sytuacyjny')", timeout=10000)
             print("[OK] Hooks generated successfully")
 
-            # Select a hook (Sytuacyjny is one of the hook labels)
+            post_data = backend_post()
+            assert post_data["generated_caption"] == PREEXISTING_CAPTION, \
+                f"hooks generation mutated post: {post_data['generated_caption']!r}"
+            print("[OK] Hook generation did not mutate backend post")
+
+            # 4b. Selecting a hook is free/local — no compose, no writes
             first_hook = page.locator(".grid button:has-text('Sytuacyjny')").first
             await first_hook.click()
-            await page.wait_for_timeout(500)
+            await page.wait_for_timeout(1000)
+            post_data = backend_post()
+            assert post_data["generated_caption"] == PREEXISTING_CAPTION, \
+                f"hook selection mutated post: {post_data['generated_caption']!r}"
+            assert await page.locator('[data-testid="caption-proposal"]').count() == 0
+            print("[OK] Hook selection is local — post unchanged, no proposal composed")
 
-            # Check caption preview in phone chassis has content
-            phone_caption = await page.locator(".whitespace-pre-line").first.inner_text()
-            assert len(phone_caption) > 20
-            print("[OK] Caption composed and displayed in Instagram preview phone chassis")
+            # 4c. Explicit compose — staged only, still no backend mutation
+            compose_btn = page.locator('[data-testid="compose-caption-btn"]')
+            assert "(1 LLM)" in await compose_btn.inner_text()
+            print("[OK] Compose button label exposes '(1 LLM)'")
+            await compose_btn.click()
+            await page.wait_for_selector('[data-testid="caption-proposal"]', timeout=10000)
+            post_data = backend_post()
+            assert post_data["generated_caption"] == PREEXISTING_CAPTION, \
+                f"compose mutated post before apply: {post_data['generated_caption']!r}"
+            print("[OK] Composed caption is a staged proposal — post still unchanged")
 
-            # Check that backend post record was automatically updated!
-            post_res = httpx.get(f"{base_url}/api/posts/by-card/{card_id}")
-            assert post_res.status_code == 200
-            post_data = post_res.json()
-            assert post_data["generated_caption"] is not None
-            assert len(post_data["generated_caption"]) > 0
-            print("[OK] Card post record in database was auto-saved with generated caption!")
+            # 4d. Apply — NOW the post is written with generated content
+            await page.locator('[data-testid="apply-caption-proposal"]').click()
+            await page.wait_for_selector('[data-testid="undo-caption-apply"]', timeout=5000)
+            deadline = time.time() + 5
+            post_data = backend_post()
+            while post_data["generated_caption"] == PREEXISTING_CAPTION and time.time() < deadline:
+                await page.wait_for_timeout(250)
+                post_data = backend_post()
+            assert post_data["generated_caption"] != PREEXISTING_CAPTION
+            assert post_data["generated_caption"] and len(post_data["generated_caption"]) > 0
+            assert post_data["caption"] == post_data["generated_caption"]
+            print("[OK] Apply wrote generated caption to backend post")
+
+            # 4e. Undo — restores the exact pre-apply text state
+            await page.locator('[data-testid="undo-caption-apply"]').click()
+            await page.wait_for_timeout(1000)
+            deadline = time.time() + 5
+            post_data = backend_post()
+            while post_data["generated_caption"] != PREEXISTING_CAPTION and time.time() < deadline:
+                await page.wait_for_timeout(250)
+                post_data = backend_post()
+            assert post_data["caption"] == PREEXISTING_CAPTION, f"undo caption: {post_data['caption']!r}"
+            assert post_data["generated_caption"] == PREEXISTING_CAPTION
+            assert post_data["threads_caption"] is None, f"undo threads: {post_data['threads_caption']!r}"
+            assert post_data["hook_type"] is None, f"undo hook_type: {post_data['hook_type']!r}"
+            print("[OK] Undo restored exact pre-apply caption/threads/hook state")
 
             # Approval is gated server-side by the media preflight (Plan 021+):
             # a post without valid Instagram media cannot be approved, so attach

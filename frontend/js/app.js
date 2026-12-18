@@ -667,6 +667,8 @@ const app = createApp({
       generatedHooks.value = null;
       renderedMockupUrl.value = null;
       validationMessage.value = '';
+      pendingCaptionProposal.value = null;
+      captionUndoSnapshot.value = null;
 
       // Ensure post object exists on card
       if (!card.post && card.id) {
@@ -1575,6 +1577,50 @@ const app = createApp({
     const copyEngineStatus = ref(null);
     const selectedProvider = ref('');  // '' = auto
 
+    // Staged copy generation state (plan 039): hooks are proposals,
+    // composing is explicit, and the result is only staged until applied.
+    const isComposingCaption = ref(false);
+    const generationPhase = ref(null);  // null | 'hooks' | 'compose'
+    const generationElapsed = ref(0);
+    const pendingCaptionProposal = ref(null);
+    const captionUndoSnapshot = ref(null);
+    let generationTimer = null;
+
+    const startGenerationPhase = (phase) => {
+      generationPhase.value = phase;
+      generationElapsed.value = 0;
+      if (generationTimer) clearInterval(generationTimer);
+      generationTimer = setInterval(() => {
+        generationElapsed.value += 1;
+      }, 1000);
+    };
+
+    const stopGenerationPhase = () => {
+      if (generationTimer) {
+        clearInterval(generationTimer);
+        generationTimer = null;
+      }
+      generationPhase.value = null;
+    };
+
+    const clearPendingCaptionProposal = () => {
+      pendingCaptionProposal.value = null;
+    };
+
+    // Caption writes to /api/posts/{id} are serialized through a FIFO chain:
+    // HTTP requests can complete out of order, and a stale autosave must never
+    // overwrite an explicit apply/undo write.
+    let captionWriteChain = Promise.resolve();
+    const enqueueCaptionWrite = (postId, payload) => {
+      const run = captionWriteChain.then(() => apiFetch(`/api/posts/${postId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }));
+      captionWriteChain = run.catch(() => {});
+      return run;
+    };
+
     const fetchCopyEngineStatus = async () => {
       try {
         const res = await apiFetch('/api/copy/engine-status');
@@ -1868,6 +1914,9 @@ const app = createApp({
     const onCaptionInput = () => {
       const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
       activeHashtagCount.value = tags.length;
+      // Manual editing invalidates the one-step undo — the text state no
+      // longer matches what apply wrote.
+      captionUndoSnapshot.value = null;
       clearTimeout(captionSaveTimer);
       captionSaveTimer = setTimeout(() => {
         saveCaptionToActiveCard();
@@ -1878,13 +1927,9 @@ const app = createApp({
       const postId = await getActivePostId();
       if (postId) {
         try {
-          await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              caption: activeCaption.value,
-              generated_caption: activeCaption.value,
-            }),
+          await enqueueCaptionWrite(postId, {
+            caption: activeCaption.value,
+            generated_caption: activeCaption.value,
           });
           if (activeKanbanCard.value && activeKanbanCard.value.post) {
             activeKanbanCard.value.post.caption = activeCaption.value;
@@ -1934,13 +1979,11 @@ const app = createApp({
           if (data.changed) {
             target.value = data.cleaned;
             changedAny = true;
+            // Sanitizing is a manual edit — invalidate the apply undo snapshot.
+            captionUndoSnapshot.value = null;
             const postId = await getActivePostId();
             if (postId) {
-              await apiFetch(`/api/posts/${postId}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ [field]: data.cleaned, ...(field === 'caption' ? { generated_caption: data.cleaned } : {}) }),
-              });
+              await enqueueCaptionWrite(postId, { [field]: data.cleaned, ...(field === 'caption' ? { generated_caption: data.cleaned } : {}) });
             }
           }
         }
@@ -1963,6 +2006,7 @@ const app = createApp({
       if (notesWordCount.value < 5) return;
       isGeneratingHooks.value = true;
       validationMessage.value = '';
+      startGenerationPhase('hooks');
       // Save draft notes
       await saveNotesToActiveCard();
       try {
@@ -1985,29 +2029,37 @@ const app = createApp({
         const data = await res.json();
         generatedHooks.value = data.hooks;
         if (data.engine) {
-          copyEngineStatus.value = { engine: data.engine };
+          copyEngineStatus.value = { ...copyEngineStatus.value, engine: data.engine };
         }
-        await composeFullCaption();
+        // Hooks are proposals only — a stale staged caption from an earlier
+        // run no longer matches the current hook set.
+        clearPendingCaptionProposal();
       } catch (err) {
         console.error('Error generating hooks:', err);
       } finally {
+        stopGenerationPhase();
         isGeneratingHooks.value = false;
         await refreshAuthQuotas();
       }
     };
 
-    const selectHook = async (variantKey) => {
+    // Selecting a hook is free/local — no LLM call, no writes.
+    const selectHook = (variantKey) => {
       selectedHookVariant.value = variantKey;
-      await composeFullCaption();
+      pendingCaptionProposal.value = null;
     };
 
-    const onToneChange = async () => {
-      if (generatedHooks.value) {
-        await composeFullCaption();
-      }
+    // Tone changes never auto-compose (that would silently spend LLM quota);
+    // they only invalidate a pending proposal built with the previous tone.
+    const onToneChange = () => {
+      pendingCaptionProposal.value = null;
     };
 
-    const composeFullCaption = async () => {
+    const composeSelectedCaption = async () => {
+      if (!generatedHooks.value || notesWordCount.value < 5) return;
+      if (isComposingCaption.value) return;
+      isComposingCaption.value = true;
+      startGenerationPhase('compose');
       try {
         const res = await apiFetch('/api/copy/compose', {
           method: 'POST',
@@ -2026,45 +2078,121 @@ const app = createApp({
         });
         if (res.ok) {
           const data = await res.json();
-          activeCaption.value = data.caption;
-          threadsCaption.value = data.threads_caption || '';
-          activeHashtagCount.value = parseInt(data.hashtag_count || '0');
+          // Staged only — nothing is written to the post until the user
+          // explicitly applies the proposal.
+          pendingCaptionProposal.value = {
+            caption: data.caption,
+            threads_caption: data.threads_caption || '',
+            hashtag_count: parseInt(data.hashtag_count || '0'),
+            hook_type: data.hook_type || selectedHookVariant.value,
+            engine: data.engine || null,
+            persona_version: data.persona_version || null,
+            created_at: new Date().toISOString(),
+          };
           if (data.engine) {
-            copyEngineStatus.value = { engine: data.engine };
+            copyEngineStatus.value = { ...copyEngineStatus.value, engine: data.engine };
           }
-
-          // Auto-save generated caption to active card's post!
-          const postId = await getActivePostId();
-          if (postId) {
-            await apiFetch(`/api/posts/${postId}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                draft_notes: creatorNotes.value,
-                generated_caption: data.caption,
-                caption: data.caption,
-                threads_caption: data.threads_caption || null,
-                hook_type: selectedHookVariant.value,
-              }),
-            });
-            if (activeKanbanCard.value) {
-              if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
-              activeKanbanCard.value.post.draft_notes = creatorNotes.value;
-              activeKanbanCard.value.post.generated_caption = data.caption;
-              activeKanbanCard.value.post.caption = data.caption;
-              activeKanbanCard.value.post.hook_type = selectedHookVariant.value;
-              if (activeKanbanCard.value.status === 'ideas') {
-                await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
-              } else {
-                await fetchKanban();
-              }
-            }
-          }
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          showToast(`Składanie captiona: ${errData.detail || 'błąd'}`);
         }
       } catch (err) {
         console.error('Error composing caption:', err);
       } finally {
+        stopGenerationPhase();
+        isComposingCaption.value = false;
         await refreshAuthQuotas();
+      }
+    };
+
+    const applyCaptionProposal = async () => {
+      const proposal = pendingCaptionProposal.value;
+      if (!proposal) return;
+      const postId = await getActivePostId();
+      if (!postId) return;
+      const post = (activeKanbanCard.value && activeKanbanCard.value.post) || {};
+      // Capture the exact pre-apply text state so apply is undoable.
+      captionUndoSnapshot.value = {
+        caption: post.caption ?? null,
+        generated_caption: post.generated_caption ?? null,
+        threads_caption: post.threads_caption ?? null,
+        hook_type: post.hook_type ?? null,
+      };
+      // A stale autosave timer must not fire after the explicit write.
+      clearTimeout(captionSaveTimer);
+      try {
+        const res = await enqueueCaptionWrite(postId, {
+          draft_notes: creatorNotes.value,
+          generated_caption: proposal.caption,
+          caption: proposal.caption,
+          threads_caption: proposal.threads_caption || null,
+          hook_type: proposal.hook_type,
+        });
+        if (!res.ok) {
+          captionUndoSnapshot.value = null;
+          showToast('Nie udało się zapisać propozycji w poście');
+          return;
+        }
+        activeCaption.value = proposal.caption;
+        threadsCaption.value = proposal.threads_caption || '';
+        activeHashtagCount.value = proposal.hashtag_count;
+        if (activeKanbanCard.value) {
+          if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+          activeKanbanCard.value.post.draft_notes = creatorNotes.value;
+          activeKanbanCard.value.post.generated_caption = proposal.caption;
+          activeKanbanCard.value.post.caption = proposal.caption;
+          activeKanbanCard.value.post.threads_caption = proposal.threads_caption || null;
+          activeKanbanCard.value.post.hook_type = proposal.hook_type;
+          if (activeKanbanCard.value.status === 'ideas') {
+            await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
+          } else {
+            await fetchKanban();
+          }
+        }
+        pendingCaptionProposal.value = null;
+        showToast('Zastosowano propozycję captiona — zapisano w poście');
+      } catch (err) {
+        captionUndoSnapshot.value = null;
+        console.error('Error applying caption proposal:', err);
+        showToast('Błąd zastosowania propozycji');
+      }
+    };
+
+    const undoCaptionApply = async () => {
+      const snapshot = captionUndoSnapshot.value;
+      if (!snapshot) return;
+      const postId = await getActivePostId();
+      if (!postId) return;
+      clearTimeout(captionSaveTimer);
+      try {
+        const res = await enqueueCaptionWrite(postId, {
+          caption: snapshot.caption,
+          generated_caption: snapshot.generated_caption,
+          threads_caption: snapshot.threads_caption,
+          hook_type: snapshot.hook_type,
+        });
+        if (!res.ok) {
+          showToast('Nie udało się cofnąć zastosowania');
+          return;
+        }
+        activeCaption.value = snapshot.generated_caption || snapshot.caption || '';
+        threadsCaption.value = snapshot.threads_caption || '';
+        const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
+        activeHashtagCount.value = tags.length;
+        if (snapshot.hook_type) {
+          selectedHookVariant.value = snapshot.hook_type;
+        }
+        if (activeKanbanCard.value && activeKanbanCard.value.post) {
+          activeKanbanCard.value.post.caption = snapshot.caption;
+          activeKanbanCard.value.post.generated_caption = snapshot.generated_caption;
+          activeKanbanCard.value.post.threads_caption = snapshot.threads_caption;
+          activeKanbanCard.value.post.hook_type = snapshot.hook_type;
+        }
+        captionUndoSnapshot.value = null;
+        showToast('Cofnięto zastosowanie propozycji');
+      } catch (err) {
+        console.error('Error undoing caption apply:', err);
+        showToast('Błąd cofania zastosowania');
       }
     };
 
@@ -2829,6 +2957,8 @@ const app = createApp({
     const personaLoading = ref(false);
 
     const fetchPersona = async () => {
+      // /api/persona is admin-only; agents would hit an intentional 403.
+      if (isAgent.value) return;
       try {
         const res = await apiFetch('/api/persona');
         persona.value = await res.json();
@@ -3517,6 +3647,15 @@ const app = createApp({
       validationMessage,
       generateHooks,
       selectHook,
+      isComposingCaption,
+      generationPhase,
+      generationElapsed,
+      pendingCaptionProposal,
+      captionUndoSnapshot,
+      composeSelectedCaption,
+      applyCaptionProposal,
+      undoCaptionApply,
+      clearPendingCaptionProposal,
       sanitizeCaption,
       copyCaptionToClipboard,
       copyText,

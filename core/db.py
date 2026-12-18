@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -16,6 +17,7 @@ from core.models import (
     KanbanCardCreate,
     KanbanCardUpdate,
     KanbanStatus,
+    PersonaBrief,
     PersonaVersion,
     Post,
     PostAuditEvent,
@@ -24,6 +26,7 @@ from core.models import (
     PublisherMap,
     PublisherMapCreate,
     PublisherMapUpdate,
+    SecurityAuditEvent,
     Signature,
     SignatureCreate,
     SignatureUpdate,
@@ -298,6 +301,39 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_persona_versions_version_no "
             "ON persona_versions(version_no);"
+        )
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS persona_briefs (
+            id TEXT PRIMARY KEY,
+            persona_version_no INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('draft','approved','superseded')),
+            brief_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            approved_at TEXT
+        );
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_persona_briefs_version_status "
+            "ON persona_briefs(persona_version_no, status);"
+        )
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS security_audit_log (
+            id TEXT PRIMARY KEY,
+            actor_role TEXT NOT NULL,
+            auth_method TEXT,
+            action TEXT NOT NULL,
+            object_type TEXT,
+            object_ref TEXT,
+            client_ip TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_security_audit_action_created "
+            "ON security_audit_log(action, created_at);"
         )
 
 
@@ -1968,3 +2004,254 @@ def rollback_persona_to(
         db_path=db_path,
     )
     return activate_persona_version(new_version.version_no, db_path=db_path)
+
+
+logger = logging.getLogger(__name__)
+
+
+# ==========================================
+# Persona Briefs (operator-approved agent projection)
+# ==========================================
+
+def _persona_brief_from_row(row: sqlite3.Row) -> PersonaBrief:
+    try:
+        brief = json.loads(row["brief_json"] or "{}")
+    except Exception:
+        brief = {}
+    return PersonaBrief(
+        id=row["id"],
+        persona_version_no=row["persona_version_no"],
+        status=row["status"],
+        brief=brief if isinstance(brief, dict) else {},
+        created_at=row["created_at"],
+        approved_at=row["approved_at"],
+    )
+
+
+def create_persona_brief(
+    persona_version_no: int,
+    brief: Dict[str, Any],
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> PersonaBrief:
+    """Stores a new draft brief; existing drafts for the same version are superseded."""
+    now = utc_now_iso()
+    brief_id = uuid4().hex
+    with db_session(db_path) as conn:
+        conn.execute(
+            "UPDATE persona_briefs SET status = 'superseded' "
+            "WHERE persona_version_no = ? AND status = 'draft'",
+            (persona_version_no,),
+        )
+        conn.execute(
+            """
+            INSERT INTO persona_briefs (
+                id, persona_version_no, status, brief_json, created_at, approved_at
+            ) VALUES (?, ?, 'draft', ?, ?, NULL)
+            """,
+            (
+                brief_id,
+                persona_version_no,
+                json.dumps(brief, ensure_ascii=False),
+                now,
+            ),
+        )
+    return PersonaBrief(
+        id=brief_id,
+        persona_version_no=persona_version_no,
+        status="draft",
+        brief=dict(brief),
+        created_at=now,
+        approved_at=None,
+    )
+
+
+def get_persona_brief(
+    brief_id: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaBrief]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_briefs WHERE id = ?", (brief_id,)
+        ).fetchone()
+    return _persona_brief_from_row(row) if row else None
+
+
+def get_approved_brief_for_version(
+    version_no: int,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaBrief]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_briefs WHERE persona_version_no = ? AND status = 'approved' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (version_no,),
+        ).fetchone()
+    return _persona_brief_from_row(row) if row else None
+
+
+def get_latest_approved_brief(
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaBrief]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_briefs WHERE status = 'approved' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+    return _persona_brief_from_row(row) if row else None
+
+
+def approve_persona_brief(
+    brief_id: str,
+    edited_brief: Optional[Dict[str, Any]] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaBrief]:
+    """
+    Marks the brief approved and atomically supersedes other approved rows
+    for the same persona version in one transaction. When `edited_brief` is
+    given it replaces the stored content in the same step (validation is the
+    caller's responsibility — see services/persona_brief.validate_brief).
+    """
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT persona_version_no, status FROM persona_briefs WHERE id = ?",
+            (brief_id,),
+        ).fetchone()
+        if not row:
+            return None
+        version_no = int(row["persona_version_no"])
+        conn.execute(
+            "UPDATE persona_briefs SET status = 'superseded' "
+            "WHERE persona_version_no = ? AND status = 'approved' AND id != ?",
+            (version_no, brief_id),
+        )
+        if edited_brief is not None:
+            conn.execute(
+                "UPDATE persona_briefs SET status = 'approved', approved_at = ?, brief_json = ? "
+                "WHERE id = ?",
+                (now, json.dumps(edited_brief, ensure_ascii=False), brief_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE persona_briefs SET status = 'approved', approved_at = ? WHERE id = ?",
+                (now, brief_id),
+            )
+    return get_persona_brief(brief_id, db_path=db_path)
+
+
+def list_persona_briefs(
+    version_no: Optional[int] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> List[PersonaBrief]:
+    """Newest first; optionally filtered by persona version."""
+    with db_session(db_path) as conn:
+        if version_no is None:
+            rows = conn.execute(
+                "SELECT * FROM persona_briefs ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM persona_briefs WHERE persona_version_no = ? "
+                "ORDER BY created_at DESC, rowid DESC",
+                (version_no,),
+            ).fetchall()
+    return [_persona_brief_from_row(r) for r in rows]
+
+
+# ==========================================
+# Security audit log (shared sink — content is never logged, only metadata)
+# ==========================================
+
+def _security_audit_event_from_row(row: sqlite3.Row) -> SecurityAuditEvent:
+    try:
+        metadata = json.loads(row["metadata_json"] or "{}")
+    except Exception:
+        metadata = {}
+    return SecurityAuditEvent(
+        id=row["id"],
+        actor_role=row["actor_role"],
+        auth_method=row["auth_method"],
+        action=row["action"],
+        object_type=row["object_type"],
+        object_ref=row["object_ref"],
+        client_ip=row["client_ip"],
+        metadata=metadata if isinstance(metadata, dict) else {},
+        created_at=row["created_at"],
+    )
+
+
+def append_security_audit_event(
+    actor_role: str,
+    action: str,
+    auth_method: Optional[str] = None,
+    object_type: Optional[str] = None,
+    object_ref: Optional[str] = None,
+    client_ip: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[SecurityAuditEvent]:
+    """
+    Appends a security audit entry. NEVER raises — audit must not break the
+    request path; failures degrade to a logged warning.
+    """
+    event = SecurityAuditEvent(
+        id=uuid4().hex,
+        actor_role=actor_role,  # type: ignore[arg-type]
+        auth_method=auth_method,
+        action=action,
+        object_type=object_type,
+        object_ref=object_ref,
+        client_ip=client_ip,
+        metadata=dict(metadata or {}),
+        created_at=utc_now_iso(),
+    )
+    try:
+        with db_session(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO security_audit_log (
+                    id, actor_role, auth_method, action, object_type,
+                    object_ref, client_ip, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.id,
+                    event.actor_role,
+                    event.auth_method,
+                    event.action,
+                    event.object_type,
+                    event.object_ref,
+                    event.client_ip,
+                    json.dumps(event.metadata, ensure_ascii=False),
+                    event.created_at,
+                ),
+            )
+    except Exception:
+        logger.warning(
+            "security audit write failed for action=%s role=%s",
+            action, actor_role, exc_info=True,
+        )
+        return None
+    return event
+
+
+def list_security_audit_events(
+    action: Optional[str] = None,
+    limit: int = 100,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> List[SecurityAuditEvent]:
+    """Newest first; optionally filtered by action."""
+    with db_session(db_path) as conn:
+        if action:
+            rows = conn.execute(
+                "SELECT * FROM security_audit_log WHERE action = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (action, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM security_audit_log "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+    return [_security_audit_event_from_row(r) for r in rows]
