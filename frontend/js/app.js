@@ -2837,22 +2837,64 @@ const app = createApp({
       }
     };
 
+    let personaPollTimer = null;
+    const stopPersonaPoll = () => {
+      if (personaPollTimer) {
+        clearTimeout(personaPollTimer);
+        personaPollTimer = null;
+      }
+    };
+
+    const pollPersonaRefresh = async (pollsLeft = 300) => {
+      // ~5s interval, 25min cap — a full refresh is 50+ LLM calls
+      if (pollsLeft <= 0) {
+        personaLoading.value = false;
+        stopPersonaPoll();
+        showToast('Przekroczono czas oczekiwania — sprawdź status później');
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/persona/refresh-status');
+        const data = await res.json();
+        if (data.status === 'done') {
+          personaLoading.value = false;
+          stopPersonaPoll();
+          await fetchPersona();
+          showToast(`Persona wypracowana (${data.result?.analysis_engine || '?'}) — copywriter pisze Twoim głosem`);
+        } else if (data.status === 'failed') {
+          personaLoading.value = false;
+          stopPersonaPoll();
+          showToast(`Persona: ${data.error || 'błąd'}`);
+        } else {
+          personaPollTimer = setTimeout(() => pollPersonaRefresh(pollsLeft - 1), 5000);
+        }
+      } catch (err) {
+        personaLoading.value = false;
+        stopPersonaPoll();
+        console.error('Persona status poll error:', err);
+        showToast('Błąd sprawdzania statusu persony');
+      }
+    };
+
     const refreshPersona = async () => {
       personaLoading.value = true;
+      stopPersonaPoll();
       try {
         const res = await apiFetch('/api/persona/refresh', { method: 'POST' });
         const data = await res.json();
-        if (res.ok) {
-          persona.value = { exists: true, ...data };
-          showToast(`Persona wypracowana (${data.analysis_engine}) — copywriter pisze Twoim głosem`);
+        if (res.status === 202 || res.status === 409) {
+          // 202 = started; 409 = a refresh is already running — poll either way
+          showToast('Analityzuję personę w tle — to może potrwać kilka minut');
+          pollPersonaRefresh();
         } else {
+          personaLoading.value = false;
           showToast(`Persona: ${data.detail || 'błąd'}`);
         }
       } catch (err) {
+        personaLoading.value = false;
+        stopPersonaPoll();
         console.error('Persona refresh error:', err);
         showToast('Błąd analizy persony');
-      } finally {
-        personaLoading.value = false;
       }
     };
 
