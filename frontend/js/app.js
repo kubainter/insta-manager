@@ -665,6 +665,8 @@ const app = createApp({
 
       // Reset transitory UI states to prevent leakage across cards
       generatedHooks.value = null;
+      hookDiversityWarnings.value = [];
+      maxHookSimilarity.value = 0;
       renderedMockupUrl.value = null;
       validationMessage.value = '';
       pendingCaptionProposal.value = null;
@@ -1568,6 +1570,8 @@ const app = createApp({
     const creatorNotes = ref('');
     const isGeneratingHooks = ref(false);
     const generatedHooks = ref(null);
+    const hookDiversityWarnings = ref([]);
+    const maxHookSimilarity = ref(0);
     const selectedHookVariant = ref('situational');
     const activeCaption = ref('');
     const threadsCaption = ref('');
@@ -2006,6 +2010,8 @@ const app = createApp({
       if (notesWordCount.value < 5) return;
       isGeneratingHooks.value = true;
       validationMessage.value = '';
+      hookDiversityWarnings.value = [];
+      maxHookSimilarity.value = 0;
       startGenerationPhase('hooks');
       // Save draft notes
       await saveNotesToActiveCard();
@@ -2028,6 +2034,8 @@ const app = createApp({
         }
         const data = await res.json();
         generatedHooks.value = data.hooks;
+        hookDiversityWarnings.value = Array.isArray(data.diversity_warnings) ? data.diversity_warnings : [];
+        maxHookSimilarity.value = Number(data.max_hook_similarity) || 0;
         if (data.engine) {
           copyEngineStatus.value = { ...copyEngineStatus.value, engine: data.engine };
         }
@@ -3617,6 +3625,8 @@ const app = createApp({
       notesWordCount,
       isGeneratingHooks,
       generatedHooks,
+      hookDiversityWarnings,
+      maxHookSimilarity,
       selectedHookVariant,
       hookLabels,
       selectedTone,

@@ -6,6 +6,7 @@ import os
 import re
 import time
 import uuid
+from difflib import SequenceMatcher
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -25,6 +26,14 @@ from core.models import BoardGame
 logger = logging.getLogger(__name__)
 
 HOOK_VARIANTS: Tuple[str, ...] = ("situational", "dilemma", "mechanic", "community")
+
+HOOK_SIMILARITY_WARN_THRESHOLD = 0.65
+HOOK_NEAR_IDENTICAL_RATIO = 0.85
+_HOOK_STOPWORDS = frozenset({
+    "i", "w", "na", "do", "że", "to", "się", "a", "z", "o", "po",
+    "jest", "był", "była", "ale", "nie", "jak", "za", "mi", "mnie",
+    "mój", "moja", "the",
+})
 
 # Additional banned phrases mandated by DEVIN_PR_SPEC (on top of core blacklist).
 SPEC_BANNED_PHRASES: Tuple[str, ...] = (
@@ -67,6 +76,8 @@ NOTATKI TWÓRCY:
 {notes}
 
 {game_context}
+
+TWARDY ZAKAZ PARAFRAZOWANIA: każdy wariant musi używać innego kąta i innego rodzaju informacji. Nie wolno opisywać tej samej sceny czterema różnymi sformułowaniami. Jeśli notatki nie dają materiału na dany kąt, użyj definicyjnej funkcji wariantu (np. mechanikę, decyzję albo pytanie do społeczności) zamiast przepisywać scenę z innego wariantu.
 
 WARIANTY (każdy 1-2 zdania, max ~200 znaków) — adaptuj je do tego, o czym są notatki (partia, zapowiedź, unboxing, recenzja):
 - "situational": klimatyczne otwarcie — konkretna scena lub emocja z notatek (napięcie przy stole LUB oczekiwanie na paczkę, unboxing — zależnie od kontekstu)
@@ -821,18 +832,25 @@ class LLMCopywriter(LLMCopywriterContract):
                 hooks[variant] = text
 
             slop_score = min(1.0, len(set(flagged)) / len(HOOK_VARIANTS))
+            diversity_warnings, max_hook_similarity = self._hook_diversity_analysis(hooks)
             return HookGenerationResult(
                 hooks=hooks,
                 slop_score=round(slop_score, 3),
                 flagged_phrases=sorted(set(flagged)),
+                diversity_warnings=diversity_warnings,
+                max_hook_similarity=max_hook_similarity,
             )
         except Exception as e:
             logger.warning(f"LLM hook generation failed ({e}); using deterministic fallback")
             self._last_provider = "template-fallback"
+            fallback_hooks = self.fallback.generate_hooks(notes, game=core_game)
+            diversity_warnings, max_hook_similarity = self._hook_diversity_analysis(fallback_hooks)
             return HookGenerationResult(
-                hooks=self.fallback.generate_hooks(notes, game=core_game),
+                hooks=fallback_hooks,
                 slop_score=0.0,
                 flagged_phrases=[],
+                diversity_warnings=diversity_warnings,
+                max_hook_similarity=max_hook_similarity,
             )
 
     async def compose_caption(
@@ -969,6 +987,48 @@ class LLMCopywriter(LLMCopywriterContract):
         if last_stop > cls.THREADS_LIMIT // 3:
             return cut[: last_stop + 1]
         return cut.rstrip() + "…"
+
+    @staticmethod
+    def _hook_content_tokens(text: str) -> set[str]:
+        tokens = re.findall(r"[^\W_]+", (text or "").lower(), flags=re.UNICODE)
+        return {token for token in tokens if token not in _HOOK_STOPWORDS}
+
+    @staticmethod
+    def _jaccard_similarity(a: set[str], b: set[str]) -> float:
+        union = a | b
+        return len(a & b) / len(union) if union else 0.0
+
+    @staticmethod
+    def _normalize_hook_text(text: str) -> str:
+        normalized = (text or "").lower()
+        normalized = re.sub(r"[^\w\s]+", " ", normalized, flags=re.UNICODE)
+        return re.sub(r"\s+", " ", normalized).strip()
+
+    @classmethod
+    def _hook_diversity_analysis(cls, hooks: Dict[str, str]) -> Tuple[List[str], float]:
+        warnings: List[str] = []
+        max_similarity = 0.0
+        present = [variant for variant in HOOK_VARIANTS if variant in hooks]
+        for idx, left in enumerate(present):
+            left_text = str(hooks.get(left) or "")
+            left_tokens = cls._hook_content_tokens(left_text)
+            left_norm = cls._normalize_hook_text(left_text)
+            for right in present[idx + 1:]:
+                right_text = str(hooks.get(right) or "")
+                jaccard = cls._jaccard_similarity(left_tokens, cls._hook_content_tokens(right_text))
+                ratio = SequenceMatcher(None, left_norm, cls._normalize_hook_text(right_text)).ratio()
+                pair_similarity = max(jaccard, ratio)
+                max_similarity = max(max_similarity, pair_similarity)
+                if jaccard >= HOOK_SIMILARITY_WARN_THRESHOLD or ratio >= HOOK_NEAR_IDENTICAL_RATIO:
+                    warnings.append(
+                        f"Hooki „{left}” i „{right}” są zbyt podobne "
+                        f"(Jaccard {jaccard:.2f}, tekst {ratio:.2f})."
+                    )
+        return warnings, round(max_similarity, 3)
+
+    @classmethod
+    def _hook_diversity_warnings(cls, hooks: Dict[str, str]) -> List[str]:
+        return cls._hook_diversity_analysis(hooks)[0]
 
     def audit_anti_slop(self, text: str) -> Tuple[bool, List[str]]:
         """Audits text against banned AI buzzwords. Returns (is_clean, violations)."""

@@ -1736,6 +1736,19 @@
             <div v-if="generatedHooks" class="space-y-3 pt-2">
               <div class="text-[13px] font-semibold text-neutral-300">Wybierz styl otwarcia:</div>
               <p class="text-xs text-neutral-400">Wybór hooka jest darmowy — pełny caption powstaje dopiero po „Złóż caption”.</p>
+              <div
+                v-if="hookDiversityWarnings.length"
+                data-testid="hook-diversity-warning"
+                role="status"
+                class="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-200 space-y-1.5"
+              >
+                <div class="font-semibold text-amber-300">Uwaga: część hooków jest bardzo podobna.</div>
+                <p class="text-amber-200/80">Możesz wybrać najlepszy albo świadomie wygenerować ponownie — ponowna generacja kosztuje 1 LLM.</p>
+                <ul class="list-disc pl-4 space-y-0.5 text-amber-200/70">
+                  <li v-for="(warning, idx) in hookDiversityWarnings" :key="idx">{{ warning }}</li>
+                </ul>
+                <div class="text-[11px] text-amber-200/60 font-mono">max. podobieństwo par: {{ maxHookSimilarity.toFixed(2) }}</div>
+              </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button 
                   type="button"
