@@ -250,9 +250,12 @@ class LLMCopywriter(LLMCopywriterContract):
         reachability AND that the agent-scoped token is accepted.
         """
         now = time.monotonic()
+        # Positive results cache for 60s; failures only 15s — a single
+        # transient timeout on a busy gateway must not block the chain.
+        ttl = 60.0 if self._botex_cloud_state is True else 15.0
         if (
             self._botex_cloud_state is not None
-            and (now - self._botex_cloud_checked_at) < 60.0
+            and (now - self._botex_cloud_checked_at) < ttl
         ):
             return self._botex_cloud_state, self._botex_cloud_detail
 
@@ -264,7 +267,7 @@ class LLMCopywriter(LLMCopywriterContract):
             url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
             token = os.getenv("BOTEX_CLOUD_TOKEN", "")
             try:
-                timeout = aiohttp.ClientTimeout(total=5, connect=5)
+                timeout = aiohttp.ClientTimeout(total=15, connect=5)
                 async with aiohttp.ClientSession(timeout=timeout) as probe:
                     async with probe.get(
                         f"{url}/api/chat/sessions",

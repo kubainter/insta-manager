@@ -1991,7 +1991,7 @@ async def api_health_llm(_admin_actor: ActorContext = Depends(require_admin)):
         ollama_detail = str(e)[:80]
     results["ollama"] = {"configured": True, "ok": ollama_ok, "detail": ollama_detail}
 
-    # --- BoteX Cloud (own gateway; live probe via /api/chat/sessions, cached 60s) ---
+    # --- BoteX Cloud (own gateway; live probe via /api/chat/sessions, cached 60s ok / 15s fail) ---
     botex_ok, botex_detail = await llm_copywriter._botex_cloud_health_ok()
     results["botex_cloud"] = {
         "configured": llm_copywriter._botex_cloud_configured(),
@@ -2422,38 +2422,116 @@ def api_security_audit_log(
     return {"events": [e.model_dump() for e in events]}
 
 
-@app.post("/api/persona/refresh")
+_PERSONA_REFRESH_STATE: Dict[str, Any] = {
+    "status": "idle",  # idle | running | done | failed
+    "started_at": None,
+    "finished_at": None,
+    "error": None,
+    "result": None,
+}
+_PERSONA_REFRESH_TASK: Optional[asyncio.Task] = None
+
+
+async def _run_persona_refresh_background(limit: int) -> None:
+    """
+    Background persona refresh: shared IG media fetch -> style mining ->
+    per-game memory can take minutes (50+ LLM calls), so the endpoint
+    returns 202 and the UI polls GET /api/persona/refresh-status.
+    """
+    try:
+        try:
+            memory_limit = int(os.getenv("GAME_MEMORY_MAX_POSTS", "100"))
+        except ValueError:
+            memory_limit = 100
+        fetch_limit = max(limit, memory_limit)
+        media = await meta_publisher.fetch_recent_media(limit=fetch_limit)
+        profile = await persona_service.refresh(meta_publisher, limit=limit, media=media)
+
+        if os.getenv("GAME_MEMORY_ENABLED", "1") != "0":
+            try:
+                profile["game_memory"] = await refresh_game_memory(
+                    meta_publisher,
+                    llm_copywriter,
+                    limit=memory_limit,
+                    media=media[:memory_limit],
+                )
+            except Exception as e:
+                logger.warning("Game memory refresh failed during persona refresh: %s", e)
+                profile["game_memory"] = {"enabled": True, "errors": 1}
+        _PERSONA_REFRESH_STATE.update(
+            status="done", finished_at=utc_now_iso(), result=profile
+        )
+    except asyncio.CancelledError:
+        _PERSONA_REFRESH_STATE.update(
+            status="idle", finished_at=utc_now_iso(), error="interrupted"
+        )
+        raise
+    except Exception as e:
+        logger.warning("Persona refresh failed: %s", e)
+        _PERSONA_REFRESH_STATE.update(
+            status="failed", finished_at=utc_now_iso(), error=str(e)
+        )
+
+
+@app.post("/api/persona/refresh", status_code=202)
 async def api_persona_refresh(
     limit: int = 25,
     _admin_actor: ActorContext = Depends(require_admin),
 ):
     """
-    Fetches own IG media captions and re-mines the creator persona.
-    The same media fetch also refreshes per-game memory when enabled.
+    Kick off a background persona refresh (style mining + game memory).
+    Returns 202 immediately — poll GET /api/persona/refresh-status.
+    Single-flight: a second call while one is running gets 409.
     """
-    try:
-        memory_limit = int(os.getenv("GAME_MEMORY_MAX_POSTS", "100"))
-    except ValueError:
-        memory_limit = 100
-    fetch_limit = max(limit, memory_limit)
-    try:
-        media = await meta_publisher.fetch_recent_media(limit=fetch_limit)
-        profile = await persona_service.refresh(meta_publisher, limit=limit, media=media)
-    except MetaPublisherError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+    global _PERSONA_REFRESH_TASK
+    task = _PERSONA_REFRESH_TASK
+    if (
+        _PERSONA_REFRESH_STATE["status"] == "running"
+        and task is not None
+        and not task.done()
+    ):
+        raise HTTPException(status_code=409, detail="Persona refresh already running")
+    started = utc_now_iso()
+    _PERSONA_REFRESH_STATE.update(
+        status="running",
+        started_at=started,
+        finished_at=None,
+        error=None,
+        result=None,
+    )
+    _PERSONA_REFRESH_TASK = asyncio.create_task(
+        _run_persona_refresh_background(limit)
+    )
+    return {"status": "running", "started_at": started}
 
-    if os.getenv("GAME_MEMORY_ENABLED", "1") != "0":
+
+@app.get("/api/persona/refresh-status")
+def api_persona_refresh_status(_admin_actor: ActorContext = Depends(require_admin)):
+    """
+    Poll target for the async persona refresh. `result` carries the profile
+    payload (same shape the old synchronous endpoint returned) only when done.
+    """
+    state = dict(_PERSONA_REFRESH_STATE)
+    task = _PERSONA_REFRESH_TASK
+    if state["status"] == "running" and task is not None and task.done():
         try:
-            profile["game_memory"] = await refresh_game_memory(
-                meta_publisher,
-                llm_copywriter,
-                limit=memory_limit,
-                media=media[:memory_limit],
-            )
-        except Exception as e:
-            logger.warning("Game memory refresh failed during persona refresh: %s", e)
-            profile["game_memory"] = {"enabled": True, "errors": 1}
-    return profile
+            exc = task.exception()
+        except asyncio.CancelledError:
+            exc = None
+        state.update(
+            status="failed",
+            finished_at=utc_now_iso(),
+            error=str(exc) if exc else "interrupted",
+        )
+    out = {
+        "status": state["status"],
+        "started_at": state["started_at"],
+        "finished_at": state["finished_at"],
+        "error": state["error"],
+    }
+    if state["status"] == "done":
+        out["result"] = state["result"]
+    return out
 
 
 class SchedulePostPayload(BaseModel):
