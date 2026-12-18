@@ -1980,7 +1980,7 @@ async def api_health_llm(_admin_actor: ActorContext = Depends(require_admin)):
         ollama_detail = str(e)[:80]
     results["ollama"] = {"configured": True, "ok": ollama_ok, "detail": ollama_detail}
 
-    # --- BoteX Cloud (own gateway; live probe via /api/chat/sessions, cached 60s) ---
+    # --- BoteX Cloud (own gateway; live probe via /api/chat/sessions, cached 60s ok / 15s fail) ---
     botex_ok, botex_detail = await llm_copywriter._botex_cloud_health_ok()
     results["botex_cloud"] = {
         "configured": llm_copywriter._botex_cloud_configured(),
