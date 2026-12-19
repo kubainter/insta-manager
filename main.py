@@ -25,7 +25,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from dotenv import load_dotenv
 
@@ -45,15 +45,18 @@ from core.db import (
     append_security_audit_event,
     approve_persona_brief,
     claim_post_for_publish,
+    count_pending_suggestions,
     count_recent_publishes,
     create_card,
     create_persona_brief,
+    create_persona_suggestion,
     create_persona_version,
     create_post,
     create_signature,
     delete_card,
     delete_publisher,
     delete_signature,
+    find_suggestion_by_hash,
     get_active_persona_version,
     get_approved_brief_for_version,
     get_board_game,
@@ -61,6 +64,7 @@ from core.db import (
     get_game_memory,
     get_latest_approved_brief,
     get_persona_brief,
+    get_persona_suggestion,
     get_persona_version,
     get_post,
     get_post_audit_event,
@@ -71,6 +75,7 @@ from core.db import (
     list_board_games,
     list_cards,
     list_persona_briefs,
+    list_persona_suggestions,
     list_persona_versions,
     list_populated_idea_refs,
     list_post_audit_events,
@@ -93,6 +98,7 @@ from core.db import (
     update_post_insights,
     update_publisher,
     update_signature,
+    update_suggestion_status,
     upsert_board_game,
     upsert_publisher_map,
     verify_publisher,
@@ -108,6 +114,7 @@ from core.models import (
     KanbanCardCreate,
     KanbanCardUpdate,
     KanbanStatus,
+    PersonaSuggestion,
     Post,
     PostCreate,
     PostUpdate,
@@ -128,6 +135,7 @@ from services.auth import (
     SESSION_COOKIE_NAME,
     check_agent_llm_quota,
     check_agent_persona_read_quota,
+    check_agent_suggestion_quota,
     check_agent_upload_quota,
     get_agent_quota_status,
     get_agent_token,
@@ -164,6 +172,15 @@ from services.media_links import media_links
 from services.meta_publisher_impl import MetaPublisher, MetaPublisherError, REQUIRED_UNIFIED_SCOPES
 from services.persona import PersonaService, load_legacy_persona_file, load_persona
 from services.persona_brief import build_brief_projection, validate_brief
+from services.persona_schema import validate_persona_profile
+from services.persona_suggestions import (
+    PersonaSuggestionPayload,
+    SuggestionOperation,
+    apply_operations,
+    compute_payload_hash,
+    operations_patch,
+    validate_suggestion,
+)
 from services.proactive_radar_impl import URGENCY_ORDER, ProactiveRadar, _normalize_name
 from services.rss_radar import PublisherNewsRadar
 from services.scheduler import PublishScheduler, build_publish_media, execute_publish_pipeline
@@ -479,6 +496,8 @@ AUDIT_TRACKED_FIELDS = (
     "generated_caption",
     "threads_caption",
     "first_comment",
+    "persona_version",
+    "copy_engine",
     "draft_notes",
     "handoff_state",
     "operator_note",
@@ -2411,6 +2430,201 @@ def api_persona_brief_approve(
     return approved.model_dump()
 
 
+# ---------- Plan 031: write-only structured persona suggestions ----------
+
+PERSONA_SUGGESTION_BODY_CAP_BYTES = 16 * 1024
+PERSONA_SUGGESTION_QUEUE_CAP = 10
+_PERSONA_SUGGESTION_STATUSES = {"pending", "accepted", "rejected", "conflicted"}
+
+
+@app.post("/api/persona/suggestions", status_code=201)
+async def api_persona_suggestion_create(
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    """
+    Agent-writeable but agent-unreadable structured suggestion intake.
+    Validation is deterministic; no LLM is invoked and submitted content is
+    never echoed back in either responses or validation errors.
+    """
+    check_agent_suggestion_quota(actor)
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > PERSONA_SUGGESTION_BODY_CAP_BYTES:
+                raise HTTPException(status_code=413, detail="suggestion_payload_too_large")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid_content_length")
+
+    raw_body = await request.body()
+    if len(raw_body) > PERSONA_SUGGESTION_BODY_CAP_BYTES:
+        raise HTTPException(status_code=413, detail="suggestion_payload_too_large")
+    try:
+        raw_payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=422, detail="invalid_suggestion_payload")
+    try:
+        payload = PersonaSuggestionPayload.model_validate(raw_payload)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="invalid_suggestion_payload")
+
+    hard_errors, flags = validate_suggestion(payload)
+    if hard_errors:
+        raise HTTPException(status_code=422, detail="invalid_suggestion")
+
+    if count_pending_suggestions() >= PERSONA_SUGGESTION_QUEUE_CAP:
+        raise HTTPException(status_code=429, detail="queue_full")
+
+    payload_hash = compute_payload_hash(payload)
+    duplicate = find_suggestion_by_hash(payload_hash)
+    if duplicate is not None and duplicate.status == "pending":
+        raise HTTPException(status_code=409, detail="duplicate")
+
+    active = get_active_persona_version()
+    conflicted = active is None or active.version_no != payload.base_version
+    suggestion = PersonaSuggestion(
+        base_version_no=payload.base_version,
+        patch=operations_patch(payload),
+        rationale=payload.rationale,
+        evidence=payload.evidence,
+        flags=flags,
+        payload_hash=payload_hash,
+        status="conflicted" if conflicted else "pending",
+        created_by=actor.role,
+    )
+    stored = create_persona_suggestion(suggestion)
+    append_security_audit_event(
+        actor_role=actor.role,
+        auth_method=actor.auth_method,
+        action="persona_suggestion_create",
+        object_type="persona_suggestion",
+        object_ref=str(stored.id),
+        client_ip=get_client_ip(request),
+        metadata={
+            "flags": list(flags),
+            "base_version": payload.base_version,
+            "conflicted": conflicted,
+        },
+    )
+    return {"id": stored.id, "status": stored.status, "flags": stored.flags}
+
+
+@app.get("/api/persona/suggestions")
+def api_persona_suggestions_list(
+    status: Optional[str] = None,
+    limit: int = 100,
+    _admin_actor: ActorContext = Depends(require_admin),
+):
+    """Admin-only review queue. Agents intentionally have no read endpoint."""
+    if status is not None and status not in _PERSONA_SUGGESTION_STATUSES:
+        raise HTTPException(status_code=422, detail="invalid_suggestion_status")
+    rows = list_persona_suggestions(status=status, limit=limit)
+    return {"suggestions": [row.model_dump() for row in rows], "count": len(rows)}
+
+
+@app.post("/api/persona/suggestions/{suggestion_id}/accept")
+def api_persona_suggestion_accept(
+    suggestion_id: str,
+    request: Request,
+    admin_actor: ActorContext = Depends(require_admin),
+):
+    suggestion = get_persona_suggestion(suggestion_id)
+    if suggestion is None:
+        raise HTTPException(status_code=404, detail="Persona suggestion not found")
+    if suggestion.status not in {"pending", "conflicted"}:
+        raise HTTPException(status_code=409, detail="suggestion_already_reviewed")
+
+    active = get_active_persona_version()
+    if active is None:
+        raise HTTPException(status_code=409, detail="No active persona version")
+    if active.version_no != suggestion.base_version_no:
+        if suggestion.status == "pending":
+            update_suggestion_status(suggestion.id, "conflicted")
+        raise HTTPException(status_code=409, detail="base_version_conflict")
+
+    try:
+        operations = [
+            SuggestionOperation.model_validate(op)
+            for op in (suggestion.patch or {}).get("operations", [])
+        ]
+        if not operations:
+            raise ValueError("empty suggestion patch")
+        patched_profile = apply_operations(active.profile, operations)
+    except (ValidationError, ValueError):
+        raise HTTPException(status_code=409, detail="suggestion_operations_conflict")
+
+    cleaned_profile, validation_flags = validate_persona_profile(patched_profile)
+    cleaned_profile["validation_flags"] = validation_flags
+    new_version = create_persona_version(
+        cleaned_profile,
+        source_type="suggestion",
+        created_by="admin",
+        status="candidate",
+        parent_version_no=active.version_no,
+        note=f"suggestion {suggestion.id}",
+    )
+    activated = activate_persona_version(new_version.version_no)
+    if activated is None:
+        raise HTTPException(status_code=500, detail="persona_version_activation_failed")
+    reviewed = update_suggestion_status(
+        suggestion.id,
+        "accepted",
+        resolution_version_no=activated.version_no,
+    )
+    append_security_audit_event(
+        actor_role=admin_actor.role,
+        auth_method=admin_actor.auth_method,
+        action="persona_suggestion_accept",
+        object_type="persona_suggestion",
+        object_ref=str(suggestion.id),
+        client_ip=get_client_ip(request),
+        metadata={
+            "base_version": suggestion.base_version_no,
+            "resolution_version_no": activated.version_no,
+            "flags": list(suggestion.flags),
+        },
+    )
+    return (reviewed or suggestion).model_dump()
+
+
+class RejectPersonaSuggestionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field(max_length=500)
+
+
+@app.post("/api/persona/suggestions/{suggestion_id}/reject")
+def api_persona_suggestion_reject(
+    suggestion_id: str,
+    request: Request,
+    payload: RejectPersonaSuggestionPayload,
+    admin_actor: ActorContext = Depends(require_admin),
+):
+    suggestion = get_persona_suggestion(suggestion_id)
+    if suggestion is None:
+        raise HTTPException(status_code=404, detail="Persona suggestion not found")
+    if suggestion.status not in {"pending", "conflicted"}:
+        raise HTTPException(status_code=409, detail="suggestion_already_reviewed")
+
+    note = payload.note
+    reviewed = update_suggestion_status(suggestion.id, "rejected", review_note=note)
+    append_security_audit_event(
+        actor_role=admin_actor.role,
+        auth_method=admin_actor.auth_method,
+        action="persona_suggestion_reject",
+        object_type="persona_suggestion",
+        object_ref=str(suggestion.id),
+        client_ip=get_client_ip(request),
+        metadata={
+            "base_version": suggestion.base_version_no,
+            "note_present": bool(note),
+            "flags": list(suggestion.flags),
+        },
+    )
+    return (reviewed or suggestion).model_dump()
+
+
 @app.get("/api/security/audit-log")
 def api_security_audit_log(
     action: Optional[str] = None,
@@ -3443,6 +3657,10 @@ async def api_copy_compose(
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
     versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
     game_memory = _memory_for_game(game_ctx)
+    persona_profile = load_persona()
+    persona_version = persona_profile.get("persona_version") if persona_profile else None
+    if not isinstance(persona_version, int):
+        persona_version = None
     pub_tag = None
     pub_name = None
     pub_names = (game.publishers if game else None) or (payload.game_ref or {}).get("publishers") or []
@@ -3486,6 +3704,8 @@ async def api_copy_compose(
             "hashtags": " ".join(result.hashtags),
             "hashtag_count": str(len(result.hashtags)),
             "engine": llm_copywriter.provider_name,
+            "persona_version": persona_version,
+            "copy_engine": llm_copywriter.provider_name,
             "publisher_tag": result.publisher_tag,
         }
     except ValueError as e:
