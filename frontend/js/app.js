@@ -865,7 +865,7 @@ const app = createApp({
       cropTouched.value = false;
       nextTick(() => {
         measureCropFrame();
-        schedulePhotoPreview();
+        schedulePreview();
       });
     };
 
@@ -873,20 +873,20 @@ const app = createApp({
       cropCx.value = 0.5;
       cropCy.value = 0.5;
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const nudgeCrop = (dx, dy) => {
       cropCx.value = Math.min(1, Math.max(0, +(cropCx.value + dx).toFixed(3)));
       cropCy.value = Math.min(1, Math.max(0, +(cropCy.value + dy).toFixed(3)));
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const stepCropZoom = (delta) => {
       cropZoom.value = Math.min(4, Math.max(1, +(cropZoom.value + delta).toFixed(2)));
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const onNumericCropInput = () => {
@@ -894,7 +894,7 @@ const app = createApp({
       cropCy.value = Math.min(1, Math.max(0, Number(cropCy.value) || 0.5));
       cropZoom.value = Math.min(4, Math.max(1, Number(cropZoom.value) || 1));
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const cropReadoutText = computed(() => {
