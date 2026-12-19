@@ -3037,6 +3037,158 @@ const app = createApp({
     };
 
     // ----------------------------------------------------
+    // AGENT BRIEF CONSOLE (Plan 044) — operator lifecycle for the
+    // minimized agent persona brief: import legacy, generate draft,
+    // edit, approve. Admin-only; agents never see this state.
+    // ----------------------------------------------------
+    const briefs = ref([]);
+    const briefsLoading = ref(false);
+    const briefDraftEdits = ref('');
+    const briefActionError = ref('');
+    const briefEditOpen = ref(false);
+    const briefApproveArmed = ref(false);
+    const personaVersions = ref([]);
+
+    const fetchPersonaVersions = async () => {
+      if (isAgent.value) return;
+      try {
+        const res = await apiFetch('/api/persona/versions');
+        if (res.ok) {
+          const data = await res.json();
+          personaVersions.value = data.versions || [];
+        }
+      } catch (err) {
+        console.error('Persona versions fetch error:', err);
+      }
+    };
+
+    const fetchBriefs = async () => {
+      if (isAgent.value) return;
+      briefsLoading.value = true;
+      try {
+        const res = await apiFetch('/api/persona/briefs');
+        if (res.ok) {
+          const data = await res.json();
+          briefs.value = data.briefs || [];
+        }
+      } catch (err) {
+        console.error('Briefs fetch error:', err);
+      } finally {
+        briefsLoading.value = false;
+      }
+    };
+
+    const activeBrief = computed(() => briefs.value.find(b => b.status === 'approved') || null);
+    const draftBrief = computed(() => briefs.value.find(b => b.status === 'draft') || null);
+    const activePersonaVersionNo = computed(() => {
+      const active = personaVersions.value.find(v => v.status === 'active');
+      if (active) return active.version_no;
+      return (persona.value && persona.value.persona_version) || null;
+    });
+    const briefIsStale = computed(() =>
+      !!(activeBrief.value && activePersonaVersionNo.value &&
+        activeBrief.value.persona_version_no !== activePersonaVersionNo.value)
+    );
+    const briefStatusKey = computed(() => {
+      if (activeBrief.value) return 'zatwierdzony';
+      if (draftBrief.value) return 'draft';
+      return 'brak';
+    });
+    const briefNeedsLegacyImport = computed(() =>
+      personaVersions.value.length === 0 ||
+      briefActionError.value.includes('No active persona version')
+    );
+
+    const generateBriefDraft = async () => {
+      briefActionError.value = '';
+      briefApproveArmed.value = false;
+      briefsLoading.value = true;
+      try {
+        const res = await apiFetch('/api/persona/briefs/generate', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          briefActionError.value = data.detail || 'Nie udało się wygenerować draftu';
+          return;
+        }
+        briefDraftEdits.value = JSON.stringify(data.brief, null, 2);
+        showToast('Wygenerowano draft briefu — sprawdź i zatwierdź');
+        await fetchBriefs();
+      } catch (err) {
+        console.error('Brief generate error:', err);
+        briefActionError.value = 'Błąd generowania draftu briefu';
+      } finally {
+        briefsLoading.value = false;
+      }
+    };
+
+    const approveBrief = async (briefId) => {
+      if (!briefId) return;
+      // Two-step confirm: first click arms, second executes.
+      if (!briefApproveArmed.value) {
+        briefApproveArmed.value = true;
+        return;
+      }
+      briefApproveArmed.value = false;
+      briefActionError.value = '';
+      let body = null;
+      if (briefDraftEdits.value.trim()) {
+        try {
+          body = { brief: JSON.parse(briefDraftEdits.value) };
+        } catch (err) {
+          briefActionError.value = 'Edycja JSON jest nieparsowalna — popraw składnię albo wyczyść pole';
+          return;
+        }
+      }
+      briefsLoading.value = true;
+      try {
+        const res = await apiFetch(`/api/persona/briefs/${briefId}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          briefActionError.value = data.detail || 'Zatwierdzenie odrzucone';
+          return;
+        }
+        showToast('Brief zatwierdzony — agent widzi teraz tę projekcję');
+        await fetchBriefs();
+      } catch (err) {
+        console.error('Brief approve error:', err);
+        briefActionError.value = 'Błąd zatwierdzania briefu';
+      } finally {
+        briefsLoading.value = false;
+      }
+    };
+
+    const toggleBriefEdit = () => {
+      briefEditOpen.value = !briefEditOpen.value;
+      // Prefill with the stored draft when the operator opens the editor on
+      // an existing draft (generate pre-fills it itself).
+      if (briefEditOpen.value && !briefDraftEdits.value.trim() && draftBrief.value) {
+        briefDraftEdits.value = JSON.stringify(draftBrief.value.brief, null, 2);
+      }
+    };
+
+    const importLegacyPersona = async () => {
+      briefActionError.value = '';
+      try {
+        const res = await apiFetch('/api/persona/import-legacy', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          briefActionError.value = data.detail || 'Import legacy nie powiódł się';
+          return;
+        }
+        showToast(`Zaimportowano personę jako v${data.version_no} — możesz wygenerować brief`);
+        await fetchPersonaVersions();
+        await fetchPersona();
+      } catch (err) {
+        console.error('Import legacy error:', err);
+        briefActionError.value = 'Błąd importu legacy persony';
+      }
+    };
+
+    // ----------------------------------------------------
     // API HEALTH (IG / FB Page / Threads) — status modal
     // ----------------------------------------------------
     const showHealthModal = ref(false);
@@ -3393,6 +3545,8 @@ const app = createApp({
       }
       await fetchCopyEngineStatus();
       await fetchPersona();
+      await fetchPersonaVersions();
+      await fetchBriefs();
       await applyHashFromLocation();
       appReady.value = true;
     };
@@ -3749,6 +3903,26 @@ const app = createApp({
       persona,
       personaLoading,
       fetchPersona,
+      // Agent brief console (Plan 044)
+      briefs,
+      briefsLoading,
+      briefDraftEdits,
+      briefActionError,
+      briefEditOpen,
+      briefApproveArmed,
+      personaVersions,
+      activeBrief,
+      draftBrief,
+      activePersonaVersionNo,
+      briefIsStale,
+      briefStatusKey,
+      briefNeedsLegacyImport,
+      fetchBriefs,
+      fetchPersonaVersions,
+      generateBriefDraft,
+      approveBrief,
+      toggleBriefEdit,
+      importLegacyPersona,
       refreshPersona,
       publishError,
       openPublishError,
