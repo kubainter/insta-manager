@@ -846,9 +846,18 @@ const app = createApp({
     const isDraggingPhoto = ref(false);
     const uploadStatusText = ref('');
     const uploadErrorText = ref('');
+    const detailPreview = ref(null);
+    const detailLoading = ref(false);
+    const detailPosition = ref({ x: 0.5, y: 0.5 });
+    const detailSplit = ref(50);
+    const detailOpen = ref(false);
 
     // Plan 021: Deterministic cropper helpers & pixel readout
     const setAutoCropPreset = (ratio) => {
+      if (ratio === '1.91:1' && studioMode.value === 'spotlight') {
+        showToast('Format poziomy nie jest obsługiwany w kompozycji spotlight — dostępny w trybie feed');
+        return;
+      }
       photoSettings.value.aspectRatio = ratio;
       cropCx.value = 0.5;
       cropCy.value = 0.5;
@@ -1212,6 +1221,9 @@ const app = createApp({
     }, { deep: true });
 
     watch(studioMode, () => {
+      if (studioMode.value === 'spotlight' && photoSettings.value.aspectRatio === '1.91:1') {
+        photoSettings.value.aspectRatio = '4:5';
+      }
       nextTick(measureCropFrame);
       clampCrop();
       schedulePreview();
@@ -1359,6 +1371,20 @@ const app = createApp({
       }
     };
 
+    const buildPhotoPayload = () => ({
+      image_path: uploadedImagePath.value,
+      clahe_clip: photoSettings.value.claheClip,
+      apply_clahe: photoSettings.value.claheClip > 1.0,
+      sharpen_amount: photoSettings.value.sharpenAmount,
+      denoise_strength: photoSettings.value.denoiseStrength,
+      wb_shift: photoSettings.value.wbShift,
+      aspect_ratio: photoSettings.value.aspectRatio,
+      crop_aspect: cropAspectStr.value,
+      ...(cropTouched.value
+        ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
+        : {}),
+    });
+
     const processPhotoPreview = async () => {
       if (!uploadedImagePath.value) return;
       isProcessingPhoto.value = true;
@@ -1366,19 +1392,7 @@ const app = createApp({
         const res = await apiFetch('/api/photo/process-preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            image_path: uploadedImagePath.value,
-            clahe_clip: photoSettings.value.claheClip,
-            apply_clahe: photoSettings.value.claheClip > 1.0,
-            sharpen_amount: photoSettings.value.sharpenAmount,
-            denoise_strength: photoSettings.value.denoiseStrength,
-            wb_shift: photoSettings.value.wbShift,
-            aspect_ratio: photoSettings.value.aspectRatio,
-            crop_aspect: cropAspectStr.value,
-            ...(cropTouched.value
-              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
-              : {}),
-          }),
+          body: JSON.stringify(buildPhotoPayload()),
         });
         const data = await res.json();
         photoPreviewUrl.value = data.preview_url + '?t=' + Date.now();
@@ -1386,6 +1400,56 @@ const app = createApp({
         console.error('Preview error:', err);
       } finally {
         isProcessingPhoto.value = false;
+      }
+    };
+
+    const refreshDetailPreview = async () => {
+      if (!uploadedImagePath.value) return;
+      detailLoading.value = true;
+      try {
+        const res = await apiFetch('/api/photo/detail-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...buildPhotoPayload(),
+            detail_cx: detailPosition.value.x,
+            detail_cy: detailPosition.value.y,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd podglądu 100%: ${data.detail || 'nieznany'}`);
+          return;
+        }
+        const stamp = Date.now();
+        detailPreview.value = {
+          before_url: `${data.before_url}?t=${stamp}`,
+          after_url: `${data.after_url}?t=${stamp}`,
+          size: data.size,
+        };
+      } catch (err) {
+        console.error('Detail preview error:', err);
+        showToast('Błąd podglądu 100%');
+      } finally {
+        detailLoading.value = false;
+      }
+    };
+
+    const openDetailPreview = async () => {
+      if (!uploadedImagePath.value) return;
+      detailOpen.value = true;
+      await refreshDetailPreview();
+    };
+
+    const pickDetailPosition = async (e) => {
+      const target = e.currentTarget;
+      if (!target || !target.clientWidth || !target.clientHeight) return;
+      detailPosition.value = {
+        x: Math.min(1, Math.max(0, e.offsetX / target.clientWidth)),
+        y: Math.min(1, Math.max(0, e.offsetY / target.clientHeight)),
+      };
+      if (detailOpen.value) {
+        await refreshDetailPreview();
       }
     };
 
@@ -1472,19 +1536,7 @@ const app = createApp({
         const res = await apiFetch('/api/photo/process-final', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            image_path: uploadedImagePath.value,
-            clahe_clip: photoSettings.value.claheClip,
-            apply_clahe: photoSettings.value.claheClip > 1.0,
-            sharpen_amount: photoSettings.value.sharpenAmount,
-            denoise_strength: photoSettings.value.denoiseStrength,
-            wb_shift: photoSettings.value.wbShift,
-            aspect_ratio: photoSettings.value.aspectRatio,
-            crop_aspect: cropAspectStr.value,
-            ...(cropTouched.value
-              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
-              : {}),
-          }),
+          body: JSON.stringify(buildPhotoPayload()),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -3621,6 +3673,14 @@ const app = createApp({
       handlePhotoDrop,
       processPhotoFile,
       processPhotoPreview,
+      detailPreview,
+      detailLoading,
+      detailPosition,
+      detailSplit,
+      detailOpen,
+      openDetailPreview,
+      refreshDetailPreview,
+      pickDetailPosition,
       renderSpotlight4K,
       customGameTitle,
       uploadedImageUrl,

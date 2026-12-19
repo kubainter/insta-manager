@@ -1176,8 +1176,11 @@
                   1:1
                 </button>
                 <button 
+                  data-testid="aspect-btn-191"
                   @click="photoSettings.aspectRatio = '1.91:1'"
-                  :class="['py-2 text-xs font-semibold rounded-full transition', photoSettings.aspectRatio === '1.91:1' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
+                  :disabled="studioMode === 'spotlight'"
+                  :title="studioMode === 'spotlight' ? 'Format poziomy nie jest obsługiwany w kompozycji spotlight (layout jest pionowy). Dostępny w trybie feed.' : ''"
+                  :class="['py-2 text-xs font-semibold rounded-full transition', photoSettings.aspectRatio === '1.91:1' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200', studioMode === 'spotlight' ? 'opacity-40 cursor-not-allowed' : '']"
                 >
                   1.91:1
                 </button>
@@ -1188,10 +1191,22 @@
                   9:16
                 </button>
               </div>
+              <div v-if="studioMode === 'feed' && photoSettings.aspectRatio === '9:16'" data-testid="aspect-916-feed-warning" class="mt-2 px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold">
+                Format 9:16 nie jest legalny dla zdjęć w feedzie Instagrama — post nie przejdzie preflight. Używaj tylko do ręcznego eksportu Stories/Reels.
+              </div>
             </div>
 
             <!-- Action Buttons -->
             <div class="pt-2 flex flex-col gap-2.5">
+              <button
+                type="button"
+                data-testid="detail-preview-btn"
+                @click="openDetailPreview"
+                :disabled="!uploadedImagePath || detailLoading"
+                class="w-full py-2.5 bg-elevated hover:bg-subtle text-neutral-200 font-semibold text-xs rounded-lg transition disabled:opacity-40"
+              >
+                {{ detailLoading ? 'Liczenie porównania 100%…' : 'Porównanie 100%' }}
+              </button>
               <button
                 v-if="studioMode === 'feed'"
                 @click="useProcessedPhoto(false)"
@@ -1313,9 +1328,43 @@
               <!-- Processed preview (auto-refreshes after changes) -->
               <div v-if="photoPreviewUrl" class="flex flex-col items-center">
                 <div class="text-xs text-neutral-400 mb-1.5">
-                  Podgląd CLAHE + kadru {{ isProcessingPhoto ? '· przetwarzanie…' : '' }}
+                  Podgląd CLAHE + kadru {{ isProcessingPhoto ? '· przetwarzanie…' : '' }} — kliknij, aby wybrać wycinek 100%
                 </div>
-                <img :src="photoPreviewUrl" :style="{ aspectRatio: cropAspectCss }" class="w-full max-w-[360px] object-cover rounded-lg border border-subtle bg-black/60" alt="Podgląd po obróbce">
+                <div class="relative w-full max-w-[360px]">
+                  <img :src="photoPreviewUrl" :style="{ aspectRatio: cropAspectCss }" @click="pickDetailPosition" class="w-full object-cover rounded-lg border border-subtle bg-black/60 cursor-crosshair" alt="Podgląd po obróbce">
+                  <div
+                    v-if="detailOpen"
+                    class="absolute w-4 h-4 -ml-2 -mt-2 rounded-full border-2 border-ig-bright bg-white/25 pointer-events-none"
+                    :style="{ left: (detailPosition.x * 100) + '%', top: (detailPosition.y * 100) + '%' }"
+                  ></div>
+                </div>
+              </div>
+
+              <!-- Full-resolution before/after detail comparison -->
+              <div v-if="detailOpen" class="w-full max-w-[720px] bg-surface/80 border border-subtle rounded-xl p-3 space-y-3 transition-opacity" :class="detailLoading ? 'opacity-50' : ''">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="text-xs font-semibold text-neutral-200">
+                    Porównanie 100% <span v-if="detailPreview" class="text-neutral-400 font-mono">· wycinek {{ detailPreview.size }} px</span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" @click="refreshDetailPreview" :disabled="detailLoading" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200 disabled:opacity-40">Odśwież</button>
+                    <button type="button" @click="detailOpen = false" aria-label="Zamknij porównanie 100%" class="px-2 py-1 text-xs rounded bg-elevated hover:bg-subtle text-neutral-200">Zamknij</button>
+                  </div>
+                </div>
+                <div class="relative h-[320px] sm:h-[420px] bg-black/70 rounded-lg overflow-hidden border border-subtle">
+                  <template v-if="detailPreview">
+                    <img :src="detailPreview.before_url" class="absolute inset-0 w-full h-full object-contain" alt="Wycinek przed obróbką">
+                    <img :src="detailPreview.after_url" class="absolute inset-0 w-full h-full object-contain" :style="{ clipPath: `inset(0 0 0 ${detailSplit}%)` }" alt="Wycinek po obróbce">
+                    <div class="absolute left-2 top-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] font-semibold text-neutral-200">przed</div>
+                    <div class="absolute right-2 top-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] font-semibold text-ig-bright">po</div>
+                  </template>
+                  <div v-else class="absolute inset-0 flex items-center justify-center text-xs text-neutral-400">Liczenie wycinka w pełnej rozdzielczości…</div>
+                </div>
+                <label class="block text-[11px] font-semibold text-neutral-400">
+                  przed / po
+                  <input type="range" min="0" max="100" step="1" v-model.number="detailSplit" class="w-full mt-1" aria-label="Porównanie przed i po">
+                </label>
+                <p class="text-xs text-neutral-400">Wycinek w pełnej rozdzielczości — dokładnie te piksele trafią do publikacji.</p>
               </div>
             </div>
 
@@ -1455,7 +1504,7 @@
           <!-- Right: Live 1:1 Instagram & Threads Preview -->
           <div class="lg:col-span-5 bg-surface border border-subtle rounded-2xl p-5 space-y-3">
             <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-white">Podgląd 1:1</h3>
+              <h3 class="text-sm font-semibold text-white">Podgląd na żywo</h3>
               <div class="flex gap-1 bg-canvas p-1 rounded-full border border-subtle">
                 <button type="button" @click="previewPlatform = 'instagram'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'instagram' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Instagram</button>
                 <button type="button" @click="previewPlatform = 'threads'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'threads' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Threads</button>
@@ -1467,7 +1516,7 @@
                 <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5</span>
               </div>
               <div :style="{ aspectRatio: cropAspectCss }" class="w-full bg-black/70 flex items-center justify-center overflow-hidden">
-                <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd 1:1 Instagram">
+                <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd posta Instagram">
                 <span v-else class="text-xs text-neutral-500">Brak zdjęcia</span>
               </div>
               <div class="p-3 text-xs text-neutral-200 space-y-1.5">
@@ -2083,7 +2132,7 @@
           <!-- Right: Live 1:1 Instagram & Threads Preview -->
           <div class="lg:col-span-5 bg-surface border border-subtle rounded-2xl p-5 space-y-3">
             <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-white">Podgląd 1:1</h3>
+              <h3 class="text-sm font-semibold text-white">Podgląd na żywo</h3>
               <div class="flex gap-1 bg-canvas p-1 rounded-full border border-subtle">
                 <button type="button" @click="previewPlatform = 'instagram'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'instagram' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Instagram</button>
                 <button type="button" @click="previewPlatform = 'threads'" :class="['px-2.5 py-1 text-xs rounded-full', previewPlatform === 'threads' ? 'bg-elevated text-white font-semibold' : 'text-neutral-400']">Threads</button>
@@ -2095,7 +2144,7 @@
                 <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5</span>
               </div>
               <div :style="{ aspectRatio: cropAspectCss }" class="w-full bg-black/70 flex items-center justify-center overflow-hidden">
-                <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd 1:1 Instagram">
+                <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd posta Instagram">
                 <span v-else class="text-xs text-neutral-500">Brak zdjęcia</span>
               </div>
               <div class="p-3 text-xs text-neutral-200 space-y-1.5">
