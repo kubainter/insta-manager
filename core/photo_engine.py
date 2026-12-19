@@ -9,6 +9,11 @@ import numpy as np
 from PIL import Image
 
 
+# Operator calibration 2026-12: clip >= 3.5 visibly degrades tabletop photos
+# (banding/halo); 3.0 is the hard ceiling for every emission path.
+AUTO_PLAN_CLAHE_CAP = 3.0
+
+
 @dataclass
 class PhotoConfig:
     clahe_clip: float = 2.5
@@ -285,7 +290,7 @@ class PhotoEngine:
 
         # CLAHE earns its keep when shadows are crushed (dark tabletop shots).
         apply_clahe = l_mean < 110
-        clahe_clip = float(round(min(4.0, max(1.5, 2.0 + (110 - l_mean) / 40)), 1)) if apply_clahe else 1.0
+        clahe_clip = float(round(min(AUTO_PLAN_CLAHE_CAP, max(1.5, 2.0 + (110 - l_mean) / 40)), 1)) if apply_clahe else 1.0
 
         # Laplacian variance as blur proxy — softer shots get more unsharp.
         blur_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())

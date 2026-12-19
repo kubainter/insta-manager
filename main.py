@@ -3073,7 +3073,7 @@ def _parse_crop_aspect(value: Optional[str]) -> Optional[tuple]:
 
 class PhotoProcessPayload(BaseModel):
     image_path: str
-    clahe_clip: float = Field(1.5, ge=1.0, le=4.5)
+    clahe_clip: float = Field(1.5, ge=1.0, le=3.0)
     apply_clahe: bool = True
     sharpen_amount: float = Field(0.6, ge=0.0, le=2.5)
     denoise_strength: int = Field(0, ge=0, le=10)  # 0 = off; 1-10 -> fastNlMeans h
@@ -3187,6 +3187,85 @@ async def api_photo_process_final(payload: PhotoProcessPayload):
         return await asyncio.to_thread(_run_photo_process_final, payload)
 
 
+class DetailPreviewPayload(PhotoProcessPayload):
+    detail_cx: float = Field(0.5, ge=0.0, le=1.0)   # normalized center on the FINAL framing
+    detail_cy: float = Field(0.5, ge=0.0, le=1.0)
+    detail_size: int = Field(480, ge=128, le=1024)  # px square edge in output pixels
+
+
+def _run_photo_detail_preview(payload: DetailPreviewPayload) -> Dict[str, Any]:
+    """Renders a same-pixel before/after crop from the publishable full-res output."""
+    img_path = validate_upload_path(payload.image_path)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Input image not found")
+
+    try:
+        raw_img = safe_cv2_read(img_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+
+    ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
+    after = _apply_photo_pipeline(raw_img, payload, ratio)
+
+    target_w, target_h = _feed_target_dims(ratio)
+    if after.shape[1] > target_w:
+        after = cv2.resize(after, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+    # Unenhanced reference: repeat ONLY the crop-framing first stage of
+    # _apply_photo_pipeline, then apply the same publish-time downscale. The
+    # enhancement chain itself must stay shared and untouched.
+    if payload.crop_zoom is not None:
+        before = photo_engine.manual_crop(
+            raw_img, ratio,
+            zoom=payload.crop_zoom,
+            center_x=payload.crop_cx if payload.crop_cx is not None else 0.5,
+            center_y=payload.crop_cy if payload.crop_cy is not None else 0.5,
+        )
+    else:
+        before = photo_engine.smart_crop(raw_img, ratio)
+    if before.shape[1] > target_w:
+        before = cv2.resize(before, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+    if before.shape[:2] != after.shape[:2]:
+        raise HTTPException(status_code=500, detail="Detail preview before/after dimensions diverged")
+
+    h, w = before.shape[:2]
+    edge = min(payload.detail_size, w, h)
+    cx = int(round(payload.detail_cx * w))
+    cy = int(round(payload.detail_cy * h))
+    half = edge // 2
+    # Keep a square window inside the frame. When the frame itself is smaller
+    # than detail_size, edge above shrinks the crop — never upscale or pad.
+    x1 = max(0, min(w - edge, cx - half))
+    y1 = max(0, min(h - edge, cy - half))
+    x2 = x1 + edge
+    y2 = y1 + edge
+    before_crop = before[y1:y2, x1:x2]
+    after_crop = after[y1:y2, x1:x2]
+
+    stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+    suffix = uuid4().hex[:8]
+    before_name = f"detail_before_{stamp}_{suffix}.png"
+    after_name = f"detail_after_{stamp}_{suffix}.png"
+    out_dir = Path("assets/uploads")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_cv2_write(out_dir / before_name, before_crop)
+    safe_cv2_write(out_dir / after_name, after_crop)
+
+    return {
+        "before_url": f"/assets/uploads/{before_name}",
+        "after_url": f"/assets/uploads/{after_name}",
+        "size": int(edge),
+    }
+
+
+@app.post("/api/photo/detail-preview")
+async def api_photo_detail_preview(payload: DetailPreviewPayload):
+    """Full-resolution 100% before/after region; expensive denoise stays off the event loop."""
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(_run_photo_detail_preview, payload)
+
+
 class AutoPlanPayload(BaseModel):
     image_path: str
     aspect_ratio: str = "4:5"
@@ -3242,6 +3321,11 @@ class RenderSpotlightPayload(BaseModel):
 
 
 def _run_render_spotlight(payload: RenderSpotlightPayload) -> Dict[str, Any]:
+    if payload.aspect_ratio not in _ASPECT_RATIOS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Nieobsługiwany format kompozycji spotlight: {payload.aspect_ratio}. Dostępne: 4:5, 1:1, 9:16",
+        )
     game = get_board_game(payload.game_id) if payload.game_id else None
     if not game:
         # Games still in transit / outside the collection render with a
