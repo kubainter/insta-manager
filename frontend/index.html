@@ -1596,6 +1596,14 @@
             <span v-if="activeKanbanCard.board_game" class="font-mono text-xs text-neutral-300 bg-elevated px-2 py-0.5 rounded-full border border-subtle">
               {{ activeKanbanCard.board_game.name }}
             </span>
+            <span
+              v-if="activeKanbanCard.post && (activeKanbanCard.post.persona_version || activeKanbanCard.post.copy_engine)"
+              data-testid="post-copy-provenance"
+              class="font-mono text-xs text-neutral-400 bg-elevated px-2 py-0.5 rounded-full border border-subtle"
+              title="Metadane generacji — bez treści persony"
+            >
+              persona v{{ activeKanbanCard.post.persona_version || '?' }} · {{ activeKanbanCard.post.copy_engine || 'nieznany silnik' }}
+            </span>
           </div>
           <span v-if="activeKanbanCard.status !== 'published'" class="text-xs text-neutral-400 italic">
             Zapis automatyczny do karty Kanban (notatki i wygenerowany opis)

@@ -158,6 +158,8 @@ class Post(BaseModel):
     threads_caption: Optional[str] = None
     first_comment: Optional[str] = None
     hook_type: Optional[str] = None
+    persona_version: Optional[int] = None
+    copy_engine: Optional[str] = None
     media_paths: List[str] = Field(default_factory=list)
     thumbnail_url: Optional[str] = None
     is_approved: bool = False
@@ -243,6 +245,8 @@ class PostUpdate(BaseModel):
     threads_caption: Optional[str] = None
     first_comment: Optional[str] = None
     hook_type: Optional[str] = None
+    persona_version: Optional[int] = None
+    copy_engine: Optional[str] = None
     media_paths: Optional[List[str]] = None
     thumbnail_url: Optional[str] = None
     is_approved: Optional[bool] = None

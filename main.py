@@ -479,6 +479,8 @@ AUDIT_TRACKED_FIELDS = (
     "generated_caption",
     "threads_caption",
     "first_comment",
+    "persona_version",
+    "copy_engine",
     "draft_notes",
     "handoff_state",
     "operator_note",
@@ -3359,6 +3361,10 @@ async def api_copy_compose(
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
     versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
     game_memory = _memory_for_game(game_ctx)
+    persona_profile = load_persona()
+    persona_version = persona_profile.get("persona_version") if persona_profile else None
+    if not isinstance(persona_version, int):
+        persona_version = None
     pub_tag = None
     pub_name = None
     pub_names = (game.publishers if game else None) or (payload.game_ref or {}).get("publishers") or []
@@ -3402,6 +3408,8 @@ async def api_copy_compose(
             "hashtags": " ".join(result.hashtags),
             "hashtag_count": str(len(result.hashtags)),
             "engine": llm_copywriter.provider_name,
+            "persona_version": persona_version,
+            "copy_engine": llm_copywriter.provider_name,
             "publisher_tag": result.publisher_tag,
         }
     except ValueError as e:

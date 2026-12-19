@@ -2094,6 +2094,7 @@ const app = createApp({
             hashtag_count: parseInt(data.hashtag_count || '0'),
             hook_type: data.hook_type || selectedHookVariant.value,
             engine: data.engine || null,
+            copy_engine: data.copy_engine || data.engine || null,
             persona_version: data.persona_version || null,
             created_at: new Date().toISOString(),
           };
@@ -2125,6 +2126,8 @@ const app = createApp({
         generated_caption: post.generated_caption ?? null,
         threads_caption: post.threads_caption ?? null,
         hook_type: post.hook_type ?? null,
+        persona_version: post.persona_version ?? null,
+        copy_engine: post.copy_engine ?? null,
       };
       // A stale autosave timer must not fire after the explicit write.
       clearTimeout(captionSaveTimer);
@@ -2135,6 +2138,8 @@ const app = createApp({
           caption: proposal.caption,
           threads_caption: proposal.threads_caption || null,
           hook_type: proposal.hook_type,
+          persona_version: proposal.persona_version,
+          copy_engine: proposal.copy_engine || proposal.engine || null,
         });
         if (!res.ok) {
           captionUndoSnapshot.value = null;
@@ -2151,6 +2156,8 @@ const app = createApp({
           activeKanbanCard.value.post.caption = proposal.caption;
           activeKanbanCard.value.post.threads_caption = proposal.threads_caption || null;
           activeKanbanCard.value.post.hook_type = proposal.hook_type;
+          activeKanbanCard.value.post.persona_version = proposal.persona_version;
+          activeKanbanCard.value.post.copy_engine = proposal.copy_engine || proposal.engine || null;
           if (activeKanbanCard.value.status === 'ideas') {
             await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
           } else {
@@ -2178,6 +2185,8 @@ const app = createApp({
           generated_caption: snapshot.generated_caption,
           threads_caption: snapshot.threads_caption,
           hook_type: snapshot.hook_type,
+          persona_version: snapshot.persona_version,
+          copy_engine: snapshot.copy_engine,
         });
         if (!res.ok) {
           showToast('Nie udało się cofnąć zastosowania');
@@ -2195,6 +2204,8 @@ const app = createApp({
           activeKanbanCard.value.post.generated_caption = snapshot.generated_caption;
           activeKanbanCard.value.post.threads_caption = snapshot.threads_caption;
           activeKanbanCard.value.post.hook_type = snapshot.hook_type;
+          activeKanbanCard.value.post.persona_version = snapshot.persona_version;
+          activeKanbanCard.value.post.copy_engine = snapshot.copy_engine;
         }
         captionUndoSnapshot.value = null;
         showToast('Cofnięto zastosowanie propozycji');

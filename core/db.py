@@ -112,6 +112,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             draft_notes       TEXT,
             generated_caption TEXT,
             hook_type         TEXT,
+            persona_version   INTEGER,
+            copy_engine       TEXT,
             media_paths       TEXT,
             thumbnail_url     TEXT,
             is_approved       INTEGER NOT NULL DEFAULT 0,
@@ -256,6 +258,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             ("operator_note", "TEXT"),
             ("operator_note_author", "TEXT"),
             ("operator_note_at", "TEXT"),
+            ("persona_version", "INTEGER"),
+            ("copy_engine", "TEXT"),
         ):
             if col not in post_cols:
                 conn.execute(f"ALTER TABLE posts ADD COLUMN {col} {ddl}")
