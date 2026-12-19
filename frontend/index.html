@@ -1585,6 +1585,112 @@
           <span v-else class="text-xs text-neutral-400">Brak persony — kliknij, aby wypracować styl z Twoich postów</span>
         </div>
 
+        <!-- Agent brief console (Plan 044) — admin-only lifecycle of the
+             minimized operator-approved projection the agent receives -->
+        <div v-if="!isAgent" class="bg-surface border border-subtle rounded-2xl p-5 space-y-3 border-l-2 border-l-violet-400/60">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <h3 class="text-sm font-semibold text-white">Agent brief — zatwierdzona projekcja persony</h3>
+            <span
+              data-testid="brief-status-chip"
+              :class="[
+                'px-2.5 py-1 rounded-full text-xs font-semibold',
+                briefStatusKey === 'zatwierdzony' ? 'bg-emerald-500/10 text-emerald-400' :
+                briefStatusKey === 'draft' ? 'bg-amber-500/15 text-amber-400' :
+                'bg-subtle text-neutral-400'
+              ]"
+            >
+              {{ briefStatusKey }}<template v-if="activeBrief"> · v{{ activeBrief.persona_version_no }} · {{ activeBrief.id.slice(0, 8) }}</template><template v-if="briefIsStale"> · STALE</template>
+            </span>
+          </div>
+
+          <div v-if="briefNeedsLegacyImport" class="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 space-y-2">
+            <p>Persona nie istnieje w wersjonowanym magazynie — plik legacy nigdy nie został zmigrowany. Bez aktywnej wersji wygenerowanie briefu jest niemożliwe (409).</p>
+            <button type="button" data-testid="brief-import-legacy-btn" @click="importLegacyPersona" class="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold rounded-lg transition">
+              Importuj legacy personę jako v1
+            </button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              data-testid="brief-generate-btn"
+              @click="generateBriefDraft"
+              :disabled="briefsLoading"
+              class="px-3.5 py-1.5 bg-ig hover:bg-ig-hover text-white text-xs font-semibold rounded-full transition disabled:opacity-50"
+            >
+              {{ briefsLoading ? 'Pracuję…' : 'Generuj draft briefu' }}
+            </button>
+            <span class="text-xs text-neutral-400">Agent widzi wyłącznie zatwierdzoną projekcję — bez signature phrases i surowych statystyk.</span>
+          </div>
+
+          <div v-if="briefActionError" role="alert" class="text-xs text-red-400">{{ briefActionError }}</div>
+
+          <!-- Draft preview + edit + approve -->
+          <div v-if="draftBrief" class="space-y-2.5 border-t border-subtle pt-3">
+            <div class="text-xs font-semibold text-amber-300">Draft (niezatwierdzony) — agent go jeszcze NIE widzi:</div>
+            <div class="bg-canvas rounded-lg p-3 text-xs space-y-1.5 max-h-64 overflow-y-auto custom-scrollbar">
+              <template v-for="(value, key) in draftBrief.brief" :key="key">
+                <div v-if="!String(key).startsWith('_')">
+                  <span class="font-mono text-[10px] text-violet-300 uppercase">{{ key }}</span>
+                  <ul v-if="Array.isArray(value)" class="list-disc pl-5 text-neutral-300">
+                    <li v-for="(item, idx) in value" :key="idx">{{ item }}</li>
+                  </ul>
+                  <p v-else class="text-neutral-300 whitespace-pre-line">{{ value }}</p>
+                </div>
+              </template>
+              <p v-if="draftBrief.brief._projection_warnings && draftBrief.brief._projection_warnings.length" class="text-[11px] text-amber-400/80 pt-1 border-t border-subtle">
+                Ostrzeżenia projekcji: {{ draftBrief.brief._projection_warnings.join(', ') }}
+              </p>
+            </div>
+            <button type="button" @click="toggleBriefEdit" class="text-xs font-semibold text-ig-bright hover:text-ig-hover">
+              {{ briefEditOpen ? 'Ukryj edycję JSON' : 'Edytuj JSON przed zatwierdzeniem (opcjonalnie)' }}
+            </button>
+            <textarea
+              v-if="briefEditOpen"
+              data-testid="brief-draft-json"
+              v-model="briefDraftEdits"
+              rows="10"
+              class="w-full bg-canvas text-xs text-neutral-200 font-mono border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"
+            ></textarea>
+            <div class="flex items-center gap-2.5">
+              <button
+                type="button"
+                data-testid="brief-approve-btn"
+                @click="approveBrief(draftBrief.id)"
+                :disabled="briefsLoading"
+                :class="[
+                  'px-3.5 py-1.5 text-xs font-semibold rounded-full transition disabled:opacity-50',
+                  briefApproveArmed ? 'bg-emerald-500 hover:bg-emerald-600 text-white' : 'bg-elevated hover:bg-subtle text-neutral-200'
+                ]"
+              >
+                {{ briefApproveArmed ? 'Na pewno? Kliknij ponownie, aby zatwierdzić' : 'Zatwierdź brief' }}
+              </button>
+              <span v-if="briefDraftEdits.trim() && briefEditOpen" class="text-[11px] text-neutral-400">z edycją JSON</span>
+            </div>
+          </div>
+
+          <!-- Approved preview -->
+          <div v-if="activeBrief" class="space-y-2 border-t border-subtle pt-3">
+            <div class="text-xs font-semibold text-emerald-400">
+              Zatwierdzony brief — dokładnie to zobaczy agent przez GET /api/persona/agent-brief (minus pola techniczne):
+            </div>
+            <div class="bg-canvas rounded-lg p-3 text-xs space-y-1.5 max-h-48 overflow-y-auto custom-scrollbar">
+              <template v-for="(value, key) in activeBrief.brief" :key="key">
+                <div v-if="!String(key).startsWith('_')">
+                  <span class="font-mono text-[10px] text-violet-300 uppercase">{{ key }}</span>
+                  <ul v-if="Array.isArray(value)" class="list-disc pl-5 text-neutral-300">
+                    <li v-for="(item, idx) in value" :key="idx">{{ item }}</li>
+                  </ul>
+                  <p v-else class="text-neutral-300 whitespace-pre-line">{{ value }}</p>
+                </div>
+              </template>
+            </div>
+            <p v-if="briefIsStale" class="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-2">
+              Brief jest STALE — zatwierdzono go dla innej wersji persony niż aktywna. Wygeneruj i zatwierdź nowy draft.
+            </p>
+          </div>
+        </div>
+
         <!-- Active Card Project Context Card -->
         <div v-if="activeKanbanCard" class="bg-surface rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 ig-ring">
           <div class="flex items-center gap-2.5">
