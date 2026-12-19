@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -178,9 +179,12 @@ async def run_e2e() -> None:
                 f"hooks generation mutated post: {post_data['generated_caption']!r}"
             print("[OK] Hook generation did not mutate backend post")
 
-            # 4b. Selecting a hook is free/local — no compose, no writes
-            first_hook = page.locator(".grid button:has-text('Sytuacyjny')").first
-            await first_hook.click()
+            # 4b. Selecting a hook is free/local — no compose, no writes.
+            # Pick a NON-default variant (Dylemat) so the undo-symmetry
+            # assertions below can tell the operator-visible selection apart
+            # from the 'situational' fallback default (plan 047).
+            dilemma_hook = page.locator(".grid button:has-text('Dylemat')").first
+            await dilemma_hook.click()
             await page.wait_for_timeout(1000)
             post_data = backend_post()
             assert post_data["generated_caption"] == PREEXISTING_CAPTION, \
@@ -199,6 +203,14 @@ async def run_e2e() -> None:
                 f"compose mutated post before apply: {post_data['generated_caption']!r}"
             print("[OK] Composed caption is a staged proposal — post still unchanged")
 
+            # Plan 047: while a proposal is staged, the preview hashtag counter
+            # reflects the PROPOSAL and carries the '(propozycja)' honesty suffix.
+            counter = page.locator("text=/\\(propozycja\\)/").first
+            assert await counter.is_visible(), "staged proposal must mark the counter with '(propozycja)'"
+            counter_text = await counter.inner_text()
+            assert re.search(r"hashtagi: \d+/5 \(propozycja\)", counter_text), f"counter: {counter_text!r}"
+            print(f"[OK] Staged proposal drives the hashtag counter: '{counter_text.strip()}'")
+
             # 4d. Apply — NOW the post is written with generated content
             await page.locator('[data-testid="apply-caption-proposal"]').click()
             await page.wait_for_selector('[data-testid="undo-caption-apply"]', timeout=5000)
@@ -211,6 +223,21 @@ async def run_e2e() -> None:
             assert post_data["generated_caption"] and len(post_data["generated_caption"]) > 0
             assert post_data["caption"] == post_data["generated_caption"]
             print("[OK] Apply wrote generated caption to backend post")
+
+            # Plan 047 counter honesty: after apply the proposal is gone, so the
+            # '(propozycja)' suffix must disappear from the counter.
+            await page.wait_for_timeout(500)
+            assert await page.locator("text=/\\(propozycja\\)/").count() == 0, \
+                "applied proposal must not keep the '(propozycja)' counter suffix"
+            print("[OK] Counter suffix gone after apply")
+
+            # Plan 047 undo symmetry trap: change the visible hook selection
+            # AFTER apply. Undo must restore what the operator saw BEFORE apply
+            # (Dylemat), not merely the persisted hook_type (null here).
+            situational_hook = page.locator(".grid button:has-text('Sytuacyjny')").first
+            if await situational_hook.count() > 0:
+                await situational_hook.click()
+                await page.wait_for_timeout(300)
 
             # 4e. Undo — restores the exact pre-apply text state
             await page.locator('[data-testid="undo-caption-apply"]').click()
@@ -225,6 +252,17 @@ async def run_e2e() -> None:
             assert post_data["threads_caption"] is None, f"undo threads: {post_data['threads_caption']!r}"
             assert post_data["hook_type"] is None, f"undo hook_type: {post_data['hook_type']!r}"
             print("[OK] Undo restored exact pre-apply caption/threads/hook state")
+
+            # Plan 047: undo restores the operator-VISIBLE hook selection (what
+            # they saw before apply — Dylemat), not the post-apply fiddle
+            # (Sytuacyjny) and not only the persisted hook_type.
+            dilemma_cls = await page.locator(".grid button:has-text('Dylemat')").first.get_attribute("class") or ""
+            assert "ig-ring" in dilemma_cls, \
+                f"undo must restore the pre-apply visible hook selection (Dylemat); class={dilemma_cls!r}"
+            situational_cls = await page.locator(".grid button:has-text('Sytuacyjny')").first.get_attribute("class") or ""
+            assert "ig-ring" not in situational_cls, \
+                f"post-apply selection fiddle must not survive undo; class={situational_cls!r}"
+            print("[OK] Undo restored the operator-visible hook selection (Dylemat)")
 
             # Approval is gated server-side by the media preflight (Plan 021+):
             # a post without valid Instagram media cannot be approved, so attach

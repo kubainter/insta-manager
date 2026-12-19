@@ -784,14 +784,40 @@ const app = createApp({
         const rounded = Math.round(n / step) * step;
         return Math.min(max, Math.max(min, Number(rounded.toFixed(2))));
       };
-      s.claheClip = clampNum(s.claheClip, 1.0, 4.5, 0.1, 1.5);
+      s.claheClip = clampNum(s.claheClip, 1.0, 3.0, 0.1, 1.5);
       s.sharpenAmount = clampNum(s.sharpenAmount, 0.0, 2.5, 0.1, 0.6);
       s.denoiseStrength = Math.round(clampNum(s.denoiseStrength, 0, 10, 1, 0));
-      s.wbShift = Math.round(clampNum(s.wbShift, -30, 30, 1, 0));
+      s.wbShift = Math.round(clampNum(s.wbShift, -30, 30, 5, 0) / 5) * 5;
     };
+
+    const ENHANCEMENT_PRESETS = {
+      table:   { label: 'Zdjęcie stołu',  claheClip: 1.5, sharpenAmount: 0.6, denoiseStrength: 2, wbShift: 0 },
+      graphic: { label: 'Grafika/tekst',  claheClip: 1.0, sharpenAmount: 0.4, denoiseStrength: 0, wbShift: 0 },
+      lowlight:{ label: 'Słabe światło',  claheClip: 2.0, sharpenAmount: 0.8, denoiseStrength: 5, wbShift: 0 },
+    };
+    const applyEnhancementPreset = (key) => {
+      const p = ENHANCEMENT_PRESETS[key];
+      if (!p) return;
+      photoSettings.value.claheClip = p.claheClip;
+      photoSettings.value.sharpenAmount = p.sharpenAmount;
+      photoSettings.value.denoiseStrength = p.denoiseStrength;
+      photoSettings.value.wbShift = p.wbShift;
+      clampPhotoSettings();
+      // The deep photoSettings watcher already schedules the same preview path
+      // used by manual slider changes, so avoid a duplicate direct request here.
+      showToast(`Preset: ${p.label}`);
+    };
+
     const customGameTitle = ref('');
     // 'feed' = processed photo straight to the post; 'spotlight' = 4K composition
     const studioMode = ref('feed');
+    const studioSteps = computed(() => {
+      // feed mode: 1 upload, 2 CLAHE, 3 sharpen, 4 denoise, 5 WB, 6 format
+      // spotlight mode: 1 upload, 2 game, 3 CLAHE, 4 sharpen, 5 format
+      const feed = studioMode.value === 'feed';
+      if (feed) return { clahe: 2, sharpen: 3, denoise: 4, wb: 5, format: 6 };
+      return { game: 2, clahe: 3, sharpen: 4, format: 5 };
+    });
     // Hero-box aspect inside each canvas size (from Composer4K geometry:
     // hero_w = 0.84w, hero_h = 0.52h for 4:5 and 0.48h otherwise)
     const HERO_ASPECTS = { '4:5': 1.2923, '1:1': 1.75, '1.91:1': 1.91, '9:16': 0.9844 };
@@ -820,9 +846,18 @@ const app = createApp({
     const isDraggingPhoto = ref(false);
     const uploadStatusText = ref('');
     const uploadErrorText = ref('');
+    const detailPreview = ref(null);
+    const detailLoading = ref(false);
+    const detailPosition = ref({ x: 0.5, y: 0.5 });
+    const detailSplit = ref(50);
+    const detailOpen = ref(false);
 
     // Plan 021: Deterministic cropper helpers & pixel readout
     const setAutoCropPreset = (ratio) => {
+      if (ratio === '1.91:1' && studioMode.value === 'spotlight') {
+        showToast('Format poziomy nie jest obsługiwany w kompozycji spotlight — dostępny w trybie feed');
+        return;
+      }
       photoSettings.value.aspectRatio = ratio;
       cropCx.value = 0.5;
       cropCy.value = 0.5;
@@ -830,7 +865,7 @@ const app = createApp({
       cropTouched.value = false;
       nextTick(() => {
         measureCropFrame();
-        schedulePhotoPreview();
+        schedulePreview();
       });
     };
 
@@ -838,20 +873,20 @@ const app = createApp({
       cropCx.value = 0.5;
       cropCy.value = 0.5;
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const nudgeCrop = (dx, dy) => {
       cropCx.value = Math.min(1, Math.max(0, +(cropCx.value + dx).toFixed(3)));
       cropCy.value = Math.min(1, Math.max(0, +(cropCy.value + dy).toFixed(3)));
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const stepCropZoom = (delta) => {
       cropZoom.value = Math.min(4, Math.max(1, +(cropZoom.value + delta).toFixed(2)));
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const onNumericCropInput = () => {
@@ -859,7 +894,7 @@ const app = createApp({
       cropCy.value = Math.min(1, Math.max(0, Number(cropCy.value) || 0.5));
       cropZoom.value = Math.min(4, Math.max(1, Number(cropZoom.value) || 1));
       cropTouched.value = true;
-      schedulePhotoPreview();
+      schedulePreview();
     };
 
     const cropReadoutText = computed(() => {
@@ -892,7 +927,15 @@ const app = createApp({
       return (p?.threads_caption || '').trim();
     });
 
+    // Display-only counter: while a caption proposal is staged it reflects the
+    // PROPOSAL's hashtag count (what the operator is evaluating); otherwise it
+    // counts hashtags in the post's current preview text. Approval-gate logic
+    // must keep using hashtagCountValid/activeHashtagCount (post state), never
+    // this display counter.
     const activePreviewHashtagCount = computed(() => {
+      if (pendingCaptionProposal.value) {
+        return pendingCaptionProposal.value.hashtag_count;
+      }
       const m = activePreviewCaption.value.match(/#[A-Za-z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g);
       return m ? m.length : 0;
     });
@@ -1186,6 +1229,9 @@ const app = createApp({
     }, { deep: true });
 
     watch(studioMode, () => {
+      if (studioMode.value === 'spotlight' && photoSettings.value.aspectRatio === '1.91:1') {
+        photoSettings.value.aspectRatio = '4:5';
+      }
       nextTick(measureCropFrame);
       clampCrop();
       schedulePreview();
@@ -1333,6 +1379,20 @@ const app = createApp({
       }
     };
 
+    const buildPhotoPayload = () => ({
+      image_path: uploadedImagePath.value,
+      clahe_clip: photoSettings.value.claheClip,
+      apply_clahe: photoSettings.value.claheClip > 1.0,
+      sharpen_amount: photoSettings.value.sharpenAmount,
+      denoise_strength: photoSettings.value.denoiseStrength,
+      wb_shift: photoSettings.value.wbShift,
+      aspect_ratio: photoSettings.value.aspectRatio,
+      crop_aspect: cropAspectStr.value,
+      ...(cropTouched.value
+        ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
+        : {}),
+    });
+
     const processPhotoPreview = async () => {
       if (!uploadedImagePath.value) return;
       isProcessingPhoto.value = true;
@@ -1340,19 +1400,7 @@ const app = createApp({
         const res = await apiFetch('/api/photo/process-preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            image_path: uploadedImagePath.value,
-            clahe_clip: photoSettings.value.claheClip,
-            apply_clahe: photoSettings.value.claheClip > 1.0,
-            sharpen_amount: photoSettings.value.sharpenAmount,
-            denoise_strength: photoSettings.value.denoiseStrength,
-            wb_shift: photoSettings.value.wbShift,
-            aspect_ratio: photoSettings.value.aspectRatio,
-            crop_aspect: cropAspectStr.value,
-            ...(cropTouched.value
-              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
-              : {}),
-          }),
+          body: JSON.stringify(buildPhotoPayload()),
         });
         const data = await res.json();
         photoPreviewUrl.value = data.preview_url + '?t=' + Date.now();
@@ -1360,6 +1408,56 @@ const app = createApp({
         console.error('Preview error:', err);
       } finally {
         isProcessingPhoto.value = false;
+      }
+    };
+
+    const refreshDetailPreview = async () => {
+      if (!uploadedImagePath.value) return;
+      detailLoading.value = true;
+      try {
+        const res = await apiFetch('/api/photo/detail-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...buildPhotoPayload(),
+            detail_cx: detailPosition.value.x,
+            detail_cy: detailPosition.value.y,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd podglądu 100%: ${data.detail || 'nieznany'}`);
+          return;
+        }
+        const stamp = Date.now();
+        detailPreview.value = {
+          before_url: `${data.before_url}?t=${stamp}`,
+          after_url: `${data.after_url}?t=${stamp}`,
+          size: data.size,
+        };
+      } catch (err) {
+        console.error('Detail preview error:', err);
+        showToast('Błąd podglądu 100%');
+      } finally {
+        detailLoading.value = false;
+      }
+    };
+
+    const openDetailPreview = async () => {
+      if (!uploadedImagePath.value) return;
+      detailOpen.value = true;
+      await refreshDetailPreview();
+    };
+
+    const pickDetailPosition = async (e) => {
+      const target = e.currentTarget;
+      if (!target || !target.clientWidth || !target.clientHeight) return;
+      detailPosition.value = {
+        x: Math.min(1, Math.max(0, e.offsetX / target.clientWidth)),
+        y: Math.min(1, Math.max(0, e.offsetY / target.clientHeight)),
+      };
+      if (detailOpen.value) {
+        await refreshDetailPreview();
       }
     };
 
@@ -1385,6 +1483,7 @@ const app = createApp({
           photoSettings.value.sharpenAmount = p.unsharp_strength;
           photoSettings.value.denoiseStrength = p.denoise_strength;
           photoSettings.value.wbShift = p.color_temperature_shift;
+          clampPhotoSettings();
           if (Array.isArray(p.crop_box_normalized) && p.crop_box_normalized.length === 4) {
             const [ymin, xmin, ymax, xmax] = p.crop_box_normalized;
             const { w: iw, h: ih } = cropImgNatural.value;
@@ -1423,7 +1522,8 @@ const app = createApp({
         const data = await res.json();
         if (res.ok && data.plan) {
           photoSettings.value.wbShift = data.plan.color_temperature_shift;
-          const s = data.plan.color_temperature_shift;
+          clampPhotoSettings();
+          const s = photoSettings.value.wbShift;
           showToast(`Auto-WB: ${s > 0 ? '+' : ''}${s}${s === 0 ? ' (obraz neutralny)' : ''}`);
         }
       } catch (err) {
@@ -1444,19 +1544,7 @@ const app = createApp({
         const res = await apiFetch('/api/photo/process-final', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            image_path: uploadedImagePath.value,
-            clahe_clip: photoSettings.value.claheClip,
-            apply_clahe: photoSettings.value.claheClip > 1.0,
-            sharpen_amount: photoSettings.value.sharpenAmount,
-            denoise_strength: photoSettings.value.denoiseStrength,
-            wb_shift: photoSettings.value.wbShift,
-            aspect_ratio: photoSettings.value.aspectRatio,
-            crop_aspect: cropAspectStr.value,
-            ...(cropTouched.value
-              ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
-              : {}),
-          }),
+          body: JSON.stringify(buildPhotoPayload()),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -1580,6 +1668,18 @@ const app = createApp({
     const validationMessage = ref('');
     const copyEngineStatus = ref(null);
     const selectedProvider = ref('');  // '' = auto
+
+    // Single source for the engine status string — the dot's title/aria-label
+    // AND the visible text all bind this computed so they can never diverge.
+    const copyEngineStatusText = computed(() => {
+      const s = copyEngineStatus.value;
+      if (!s) return '';
+      return s.engine === 'template-fallback'
+        ? 'Szablon offline — żaden provider LLM nie był dostępny'
+        : selectedProvider.value
+          ? `Provider wymuszony: ${s.engine}`
+          : `Auto — chain wybrał ${s.engine}`;
+    });
 
     // Staged copy generation state (plan 039): hooks are proposals,
     // composing is explicit, and the result is only staged until applied.
@@ -2094,6 +2194,7 @@ const app = createApp({
             hashtag_count: parseInt(data.hashtag_count || '0'),
             hook_type: data.hook_type || selectedHookVariant.value,
             engine: data.engine || null,
+            copy_engine: data.copy_engine || data.engine || null,
             persona_version: data.persona_version || null,
             created_at: new Date().toISOString(),
           };
@@ -2119,12 +2220,17 @@ const app = createApp({
       const postId = await getActivePostId();
       if (!postId) return;
       const post = (activeKanbanCard.value && activeKanbanCard.value.post) || {};
-      // Capture the exact pre-apply text state so apply is undoable.
+      // Capture the exact pre-apply state so apply is undoable — both the
+      // persisted post fields AND what the operator SAW (the visible hook
+      // selection), not only what was persisted.
       captionUndoSnapshot.value = {
         caption: post.caption ?? null,
         generated_caption: post.generated_caption ?? null,
         threads_caption: post.threads_caption ?? null,
         hook_type: post.hook_type ?? null,
+        persona_version: post.persona_version ?? null,
+        copy_engine: post.copy_engine ?? null,
+        selected_hook_variant: selectedHookVariant.value ?? null,
       };
       // A stale autosave timer must not fire after the explicit write.
       clearTimeout(captionSaveTimer);
@@ -2135,6 +2241,8 @@ const app = createApp({
           caption: proposal.caption,
           threads_caption: proposal.threads_caption || null,
           hook_type: proposal.hook_type,
+          persona_version: proposal.persona_version,
+          copy_engine: proposal.copy_engine || proposal.engine || null,
         });
         if (!res.ok) {
           captionUndoSnapshot.value = null;
@@ -2151,6 +2259,8 @@ const app = createApp({
           activeKanbanCard.value.post.caption = proposal.caption;
           activeKanbanCard.value.post.threads_caption = proposal.threads_caption || null;
           activeKanbanCard.value.post.hook_type = proposal.hook_type;
+          activeKanbanCard.value.post.persona_version = proposal.persona_version;
+          activeKanbanCard.value.post.copy_engine = proposal.copy_engine || proposal.engine || null;
           if (activeKanbanCard.value.status === 'ideas') {
             await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
           } else {
@@ -2178,6 +2288,8 @@ const app = createApp({
           generated_caption: snapshot.generated_caption,
           threads_caption: snapshot.threads_caption,
           hook_type: snapshot.hook_type,
+          persona_version: snapshot.persona_version,
+          copy_engine: snapshot.copy_engine,
         });
         if (!res.ok) {
           showToast('Nie udało się cofnąć zastosowania');
@@ -2187,7 +2299,12 @@ const app = createApp({
         threadsCaption.value = snapshot.threads_caption || '';
         const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
         activeHashtagCount.value = tags.length;
-        if (snapshot.hook_type) {
+        // Restore the operator-visible selection first (what they saw before
+        // apply); fall back to the persisted hook_type for older snapshots.
+        // The backend write payload above is unchanged — this is UI-state only.
+        if (snapshot.selected_hook_variant) {
+          selectedHookVariant.value = snapshot.selected_hook_variant;
+        } else if (snapshot.hook_type) {
           selectedHookVariant.value = snapshot.hook_type;
         }
         if (activeKanbanCard.value && activeKanbanCard.value.post) {
@@ -2195,6 +2312,8 @@ const app = createApp({
           activeKanbanCard.value.post.generated_caption = snapshot.generated_caption;
           activeKanbanCard.value.post.threads_caption = snapshot.threads_caption;
           activeKanbanCard.value.post.hook_type = snapshot.hook_type;
+          activeKanbanCard.value.post.persona_version = snapshot.persona_version;
+          activeKanbanCard.value.post.copy_engine = snapshot.copy_engine;
         }
         captionUndoSnapshot.value = null;
         showToast('Cofnięto zastosowanie propozycji');
@@ -2310,7 +2429,7 @@ const app = createApp({
           }),
         });
         if (res.ok) {
-          showToast('Wygenerowano pakiet publikacyjny w exports/!');
+          showToast('Wygenerowano pakiet publikacyjny w exports/! Karta przeniesiona do Zaplanowanych.');
           activeTab.value = 'export';
           await fetchExports();
           await fetchKanban();
@@ -2368,9 +2487,66 @@ const app = createApp({
     // Shelf DOM cap (Plan 024): rendering ~200 games at once produces hundreds
     // of interactive nodes; show 48 by default, all when searching.
     const shelfDisplayLimit = ref(48);
-    const visibleGames = computed(() =>
-      searchQuery.value.trim() ? games.value : games.value.slice(0, shelfDisplayLimit.value)
+    // Client-side shelf filters + sorting (Plan 048). 0 = filter inactive.
+    const shelfSort = ref('name');
+    const shelfFilterPlayers = ref(0);
+    const shelfFilterMaxTime = ref(0);
+    const shelfFilterMinRating = ref(0);
+    const shelfFiltersActive = computed(() =>
+      shelfSort.value !== 'name' ||
+      shelfFilterPlayers.value > 0 ||
+      shelfFilterMaxTime.value > 0 ||
+      shelfFilterMinRating.value > 0
     );
+    const clearShelfFilters = () => {
+      shelfSort.value = 'name';
+      shelfFilterPlayers.value = 0;
+      shelfFilterMaxTime.value = 0;
+      shelfFilterMinRating.value = 0;
+    };
+    const visibleGames = computed(() => {
+      let list = games.value.slice();
+      // Active filters: missing metadata never matches an active filter.
+      if (shelfFilterPlayers.value > 0) {
+        const n = shelfFilterPlayers.value;
+        list = list.filter((g) =>
+          g.min_players && g.max_players && g.min_players <= n && n <= g.max_players
+        );
+      }
+      if (shelfFilterMaxTime.value > 0) {
+        const t = shelfFilterMaxTime.value;
+        list = list.filter((g) => g.playing_time && g.playing_time <= t);
+      }
+      if (shelfFilterMinRating.value > 0) {
+        const r = shelfFilterMinRating.value;
+        list = list.filter((g) => g.rating_avg && g.rating_avg >= r);
+      }
+      // Sorting: missing values always go last.
+      const missingLast = (v) => (v === null || v === undefined || v === 0 || v === '');
+      if (shelfSort.value === 'rating') {
+        list.sort((a, b) => {
+          if (missingLast(a.rating_avg)) return 1;
+          if (missingLast(b.rating_avg)) return -1;
+          return b.rating_avg - a.rating_avg;
+        });
+      } else if (shelfSort.value === 'time') {
+        list.sort((a, b) => {
+          if (missingLast(a.playing_time)) return 1;
+          if (missingLast(b.playing_time)) return -1;
+          return a.playing_time - b.playing_time;
+        });
+      } else if (shelfSort.value === 'players') {
+        list.sort((a, b) => {
+          if (missingLast(a.max_players)) return 1;
+          if (missingLast(b.max_players)) return -1;
+          return a.max_players - b.max_players;
+        });
+      } else {
+        list.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pl'));
+      }
+      if (searchQuery.value.trim() || shelfFiltersActive.value) return list;
+      return list.slice(0, shelfDisplayLimit.value);
+    });
     const showMoreGames = () => {
       shelfDisplayLimit.value += 48;
     };
@@ -2408,6 +2584,14 @@ const app = createApp({
       fetchForumThreads(false);
     };
     
+    const forumHasFilters = computed(() => !!(forumCategory.value || forumFilterGame.value || forumFilterSolo.value));
+    const clearForumFilters = () => {
+      forumCategory.value = '';
+      forumFilterGame.value = '';
+      forumFilterSolo.value = false;
+      fetchForumThreads(false);
+    };
+
     const fetchForumThreads = async (refresh = false) => {
       isFetchingForum.value = true;
       try {
@@ -3037,6 +3221,158 @@ const app = createApp({
     };
 
     // ----------------------------------------------------
+    // AGENT BRIEF CONSOLE (Plan 044) — operator lifecycle for the
+    // minimized agent persona brief: import legacy, generate draft,
+    // edit, approve. Admin-only; agents never see this state.
+    // ----------------------------------------------------
+    const briefs = ref([]);
+    const briefsLoading = ref(false);
+    const briefDraftEdits = ref('');
+    const briefActionError = ref('');
+    const briefEditOpen = ref(false);
+    const briefApproveArmed = ref(false);
+    const personaVersions = ref([]);
+
+    const fetchPersonaVersions = async () => {
+      if (isAgent.value) return;
+      try {
+        const res = await apiFetch('/api/persona/versions');
+        if (res.ok) {
+          const data = await res.json();
+          personaVersions.value = data.versions || [];
+        }
+      } catch (err) {
+        console.error('Persona versions fetch error:', err);
+      }
+    };
+
+    const fetchBriefs = async () => {
+      if (isAgent.value) return;
+      briefsLoading.value = true;
+      try {
+        const res = await apiFetch('/api/persona/briefs');
+        if (res.ok) {
+          const data = await res.json();
+          briefs.value = data.briefs || [];
+        }
+      } catch (err) {
+        console.error('Briefs fetch error:', err);
+      } finally {
+        briefsLoading.value = false;
+      }
+    };
+
+    const activeBrief = computed(() => briefs.value.find(b => b.status === 'approved') || null);
+    const draftBrief = computed(() => briefs.value.find(b => b.status === 'draft') || null);
+    const activePersonaVersionNo = computed(() => {
+      const active = personaVersions.value.find(v => v.status === 'active');
+      if (active) return active.version_no;
+      return (persona.value && persona.value.persona_version) || null;
+    });
+    const briefIsStale = computed(() =>
+      !!(activeBrief.value && activePersonaVersionNo.value &&
+        activeBrief.value.persona_version_no !== activePersonaVersionNo.value)
+    );
+    const briefStatusKey = computed(() => {
+      if (activeBrief.value) return 'zatwierdzony';
+      if (draftBrief.value) return 'draft';
+      return 'brak';
+    });
+    const briefNeedsLegacyImport = computed(() =>
+      personaVersions.value.length === 0 ||
+      briefActionError.value.includes('No active persona version')
+    );
+
+    const generateBriefDraft = async () => {
+      briefActionError.value = '';
+      briefApproveArmed.value = false;
+      briefsLoading.value = true;
+      try {
+        const res = await apiFetch('/api/persona/briefs/generate', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          briefActionError.value = data.detail || 'Nie udało się wygenerować draftu';
+          return;
+        }
+        briefDraftEdits.value = JSON.stringify(data.brief, null, 2);
+        showToast('Wygenerowano draft briefu — sprawdź i zatwierdź');
+        await fetchBriefs();
+      } catch (err) {
+        console.error('Brief generate error:', err);
+        briefActionError.value = 'Błąd generowania draftu briefu';
+      } finally {
+        briefsLoading.value = false;
+      }
+    };
+
+    const approveBrief = async (briefId) => {
+      if (!briefId) return;
+      // Two-step confirm: first click arms, second executes.
+      if (!briefApproveArmed.value) {
+        briefApproveArmed.value = true;
+        return;
+      }
+      briefApproveArmed.value = false;
+      briefActionError.value = '';
+      let body = null;
+      if (briefDraftEdits.value.trim()) {
+        try {
+          body = { brief: JSON.parse(briefDraftEdits.value) };
+        } catch (err) {
+          briefActionError.value = 'Edycja JSON jest nieparsowalna — popraw składnię albo wyczyść pole';
+          return;
+        }
+      }
+      briefsLoading.value = true;
+      try {
+        const res = await apiFetch(`/api/persona/briefs/${briefId}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          briefActionError.value = data.detail || 'Zatwierdzenie odrzucone';
+          return;
+        }
+        showToast('Brief zatwierdzony — agent widzi teraz tę projekcję');
+        await fetchBriefs();
+      } catch (err) {
+        console.error('Brief approve error:', err);
+        briefActionError.value = 'Błąd zatwierdzania briefu';
+      } finally {
+        briefsLoading.value = false;
+      }
+    };
+
+    const toggleBriefEdit = () => {
+      briefEditOpen.value = !briefEditOpen.value;
+      // Prefill with the stored draft when the operator opens the editor on
+      // an existing draft (generate pre-fills it itself).
+      if (briefEditOpen.value && !briefDraftEdits.value.trim() && draftBrief.value) {
+        briefDraftEdits.value = JSON.stringify(draftBrief.value.brief, null, 2);
+      }
+    };
+
+    const importLegacyPersona = async () => {
+      briefActionError.value = '';
+      try {
+        const res = await apiFetch('/api/persona/import-legacy', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          briefActionError.value = data.detail || 'Import legacy nie powiódł się';
+          return;
+        }
+        showToast(`Zaimportowano personę jako v${data.version_no} — możesz wygenerować brief`);
+        await fetchPersonaVersions();
+        await fetchPersona();
+      } catch (err) {
+        console.error('Import legacy error:', err);
+        briefActionError.value = 'Błąd importu legacy persony';
+      }
+    };
+
+    // ----------------------------------------------------
     // API HEALTH (IG / FB Page / Threads) — status modal
     // ----------------------------------------------------
     const showHealthModal = ref(false);
@@ -3393,6 +3729,8 @@ const app = createApp({
       }
       await fetchCopyEngineStatus();
       await fetchPersona();
+      await fetchPersonaVersions();
+      await fetchBriefs();
       await applyHashFromLocation();
       appReady.value = true;
     };
@@ -3546,6 +3884,8 @@ const app = createApp({
       boardLoaded,
       appReady,
       clampPhotoSettings,
+      ENHANCEMENT_PRESETS,
+      applyEnhancementPreset,
       visibleGames,
       shelfDisplayLimit,
       showMoreGames,
@@ -3591,10 +3931,19 @@ const app = createApp({
       handlePhotoDrop,
       processPhotoFile,
       processPhotoPreview,
+      detailPreview,
+      detailLoading,
+      detailPosition,
+      detailSplit,
+      detailOpen,
+      openDetailPreview,
+      refreshDetailPreview,
+      pickDetailPosition,
       renderSpotlight4K,
       customGameTitle,
       uploadedImageUrl,
       studioMode,
+      studioSteps,
       cropAspectCss,
       isSavingPhoto,
       useProcessedPhoto,
@@ -3688,12 +4037,20 @@ const app = createApp({
       hotnessMeta,
       hotnessSourceLabel,
       hotnessIsFallback,
+      shelfSort,
+      shelfFilterPlayers,
+      shelfFilterMaxTime,
+      shelfFilterMinRating,
+      shelfFiltersActive,
+      clearShelfFilters,
       forumThreads,
       isFetchingForum,
       forumFilterSolo,
       forumFilterGame,
       forumCategory,
       setForumCategory,
+      forumHasFilters,
+      clearForumFilters,
       fetchForumThreads,
       synthesizeThread,
       publishers,
@@ -3749,6 +4106,26 @@ const app = createApp({
       persona,
       personaLoading,
       fetchPersona,
+      // Agent brief console (Plan 044)
+      briefs,
+      briefsLoading,
+      briefDraftEdits,
+      briefActionError,
+      briefEditOpen,
+      briefApproveArmed,
+      personaVersions,
+      activeBrief,
+      draftBrief,
+      activePersonaVersionNo,
+      briefIsStale,
+      briefStatusKey,
+      briefNeedsLegacyImport,
+      fetchBriefs,
+      fetchPersonaVersions,
+      generateBriefDraft,
+      approveBrief,
+      toggleBriefEdit,
+      importLegacyPersona,
       refreshPersona,
       publishError,
       openPublishError,
@@ -3764,6 +4141,7 @@ const app = createApp({
       openHealthModal,
       // Copy engine
       copyEngineStatus,
+      copyEngineStatusText,
       fetchCopyEngineStatus,
       selectedProvider,
       setProvider,

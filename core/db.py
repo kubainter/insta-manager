@@ -18,6 +18,7 @@ from core.models import (
     KanbanCardUpdate,
     KanbanStatus,
     PersonaBrief,
+    PersonaSuggestion,
     PersonaVersion,
     Post,
     PostAuditEvent,
@@ -112,6 +113,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             draft_notes       TEXT,
             generated_caption TEXT,
             hook_type         TEXT,
+            persona_version   INTEGER,
+            copy_engine       TEXT,
             media_paths       TEXT,
             thumbnail_url     TEXT,
             is_approved       INTEGER NOT NULL DEFAULT 0,
@@ -256,6 +259,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             ("operator_note", "TEXT"),
             ("operator_note_author", "TEXT"),
             ("operator_note_at", "TEXT"),
+            ("persona_version", "INTEGER"),
+            ("copy_engine", "TEXT"),
         ):
             if col not in post_cols:
                 conn.execute(f"ALTER TABLE posts ADD COLUMN {col} {ddl}")
@@ -316,6 +321,32 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_persona_briefs_version_status "
             "ON persona_briefs(persona_version_no, status);"
+        )
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS persona_suggestions (
+            id TEXT PRIMARY KEY,
+            base_version_no INTEGER NOT NULL,
+            patch_json TEXT NOT NULL DEFAULT '{}',
+            rationale TEXT NOT NULL DEFAULT '',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            flags_json TEXT NOT NULL DEFAULT '[]',
+            payload_hash TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending','accepted','rejected','conflicted')),
+            created_by TEXT NOT NULL CHECK (created_by IN ('agent','admin')),
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            review_note TEXT,
+            resolution_version_no INTEGER
+        );
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_persona_suggestions_status_created "
+            "ON persona_suggestions(status, created_at);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_persona_suggestions_payload_hash "
+            "ON persona_suggestions(payload_hash);"
         )
 
         conn.execute("""
@@ -2156,6 +2187,148 @@ def list_persona_briefs(
                 (version_no,),
             ).fetchall()
     return [_persona_brief_from_row(r) for r in rows]
+
+
+# ==========================================
+# Persona Suggestions (write-only structured agent queue)
+# ==========================================
+
+def _json_list(value: Optional[str]) -> List[Any]:
+    try:
+        parsed = json.loads(value or "[]")
+    except Exception:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _persona_suggestion_from_row(row: sqlite3.Row) -> PersonaSuggestion:
+    try:
+        patch = json.loads(row["patch_json"] or "{}")
+    except Exception:
+        patch = {}
+    return PersonaSuggestion(
+        id=row["id"],
+        base_version_no=int(row["base_version_no"]),
+        patch=patch if isinstance(patch, dict) else {},
+        rationale=row["rationale"] or "",
+        evidence=_json_list(row["evidence_json"]),
+        flags=[str(f) for f in _json_list(row["flags_json"])],
+        payload_hash=row["payload_hash"] or "",
+        status=row["status"],
+        created_by=row["created_by"],
+        created_at=row["created_at"],
+        reviewed_at=row["reviewed_at"],
+        review_note=row["review_note"],
+        resolution_version_no=row["resolution_version_no"],
+    )
+
+
+def create_persona_suggestion(
+    suggestion: PersonaSuggestion,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> PersonaSuggestion:
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO persona_suggestions (
+                id, base_version_no, patch_json, rationale, evidence_json,
+                flags_json, payload_hash, status, created_by, created_at,
+                reviewed_at, review_note, resolution_version_no
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                suggestion.id,
+                suggestion.base_version_no,
+                json.dumps(suggestion.patch, ensure_ascii=False),
+                suggestion.rationale,
+                json.dumps(suggestion.evidence, ensure_ascii=False),
+                json.dumps(suggestion.flags, ensure_ascii=False),
+                suggestion.payload_hash,
+                suggestion.status,
+                suggestion.created_by,
+                suggestion.created_at,
+                suggestion.reviewed_at,
+                suggestion.review_note,
+                suggestion.resolution_version_no,
+            ),
+        )
+    stored = get_persona_suggestion(suggestion.id, db_path=db_path)
+    return stored or suggestion
+
+
+def get_persona_suggestion(
+    suggestion_id: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaSuggestion]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_suggestions WHERE id = ?",
+            (suggestion_id,),
+        ).fetchone()
+    return _persona_suggestion_from_row(row) if row else None
+
+
+def list_persona_suggestions(
+    status: Optional[str] = None,
+    limit: int = 100,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> List[PersonaSuggestion]:
+    """Newest first; optionally filtered by exact status."""
+    with db_session(db_path) as conn:
+        if status is None:
+            rows = conn.execute(
+                "SELECT * FROM persona_suggestions ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM persona_suggestions WHERE status = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (status, max(1, int(limit))),
+            ).fetchall()
+    return [_persona_suggestion_from_row(r) for r in rows]
+
+
+def count_pending_suggestions(db_path: Path | str = DEFAULT_DB_PATH) -> int:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM persona_suggestions WHERE status = 'pending'"
+        ).fetchone()
+    return int(row["c"]) if row else 0
+
+
+def find_suggestion_by_hash(
+    payload_hash: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaSuggestion]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM persona_suggestions WHERE payload_hash = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (payload_hash,),
+        ).fetchone()
+    return _persona_suggestion_from_row(row) if row else None
+
+
+def update_suggestion_status(
+    suggestion_id: str,
+    status: str,
+    review_note: Optional[str] = None,
+    resolution_version_no: Optional[int] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaSuggestion]:
+    """The only mutation permitted on an immutable suggestion row."""
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE persona_suggestions
+            SET status = ?, reviewed_at = ?, review_note = ?, resolution_version_no = ?
+            WHERE id = ?
+            """,
+            (status, now, review_note, resolution_version_no, suggestion_id),
+        )
+    return get_persona_suggestion(suggestion_id, db_path=db_path)
 
 
 # ==========================================

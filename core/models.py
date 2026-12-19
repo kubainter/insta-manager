@@ -158,6 +158,8 @@ class Post(BaseModel):
     threads_caption: Optional[str] = None
     first_comment: Optional[str] = None
     hook_type: Optional[str] = None
+    persona_version: Optional[int] = None
+    copy_engine: Optional[str] = None
     media_paths: List[str] = Field(default_factory=list)
     thumbnail_url: Optional[str] = None
     is_approved: bool = False
@@ -243,6 +245,8 @@ class PostUpdate(BaseModel):
     threads_caption: Optional[str] = None
     first_comment: Optional[str] = None
     hook_type: Optional[str] = None
+    persona_version: Optional[int] = None
+    copy_engine: Optional[str] = None
     media_paths: Optional[List[str]] = None
     thumbnail_url: Optional[str] = None
     is_approved: Optional[bool] = None
@@ -297,6 +301,22 @@ class PersonaBrief(BaseModel):
     brief: Dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
     approved_at: Optional[str] = None
+
+
+class PersonaSuggestion(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    base_version_no: int
+    patch: Dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    evidence: List[Dict[str, Any]] = Field(default_factory=list)
+    flags: List[str] = Field(default_factory=list)
+    payload_hash: str = ""
+    status: Literal["pending", "accepted", "rejected", "conflicted"] = "pending"
+    created_by: Literal["agent", "admin"] = "agent"
+    created_at: str = Field(default_factory=utc_now_iso)
+    reviewed_at: Optional[str] = None
+    review_note: Optional[str] = None
+    resolution_version_no: Optional[int] = None
 
 
 class SecurityAuditEvent(BaseModel):

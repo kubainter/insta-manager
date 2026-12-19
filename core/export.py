@@ -51,6 +51,7 @@ class ExportPipeline:
         feed_image: Optional[Image.Image] = None,
         story_image: Optional[Image.Image] = None,
         date_str: Optional[str] = None,
+        story_derived_from_feed: bool = False,
     ) -> Dict[str, Any]:
         """Exports all assets of a post into an organized directory."""
         now_date = date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -109,6 +110,8 @@ class ExportPipeline:
             "export_timestamp": datetime.now(timezone.utc).isoformat(),
             "files": exported_files,
         }
+        if story_derived_from_feed:
+            meta_dict["story_derived_from_feed"] = True
         meta_path.write_text(json.dumps(meta_dict, indent=2, ensure_ascii=False), encoding="utf-8")
         exported_files["metadata_file"] = str(meta_path)
 
