@@ -2310,7 +2310,7 @@ const app = createApp({
           }),
         });
         if (res.ok) {
-          showToast('Wygenerowano pakiet publikacyjny w exports/!');
+          showToast('Wygenerowano pakiet publikacyjny w exports/! Karta przeniesiona do Zaplanowanych.');
           activeTab.value = 'export';
           await fetchExports();
           await fetchKanban();
@@ -2368,9 +2368,66 @@ const app = createApp({
     // Shelf DOM cap (Plan 024): rendering ~200 games at once produces hundreds
     // of interactive nodes; show 48 by default, all when searching.
     const shelfDisplayLimit = ref(48);
-    const visibleGames = computed(() =>
-      searchQuery.value.trim() ? games.value : games.value.slice(0, shelfDisplayLimit.value)
+    // Client-side shelf filters + sorting (Plan 048). 0 = filter inactive.
+    const shelfSort = ref('name');
+    const shelfFilterPlayers = ref(0);
+    const shelfFilterMaxTime = ref(0);
+    const shelfFilterMinRating = ref(0);
+    const shelfFiltersActive = computed(() =>
+      shelfSort.value !== 'name' ||
+      shelfFilterPlayers.value > 0 ||
+      shelfFilterMaxTime.value > 0 ||
+      shelfFilterMinRating.value > 0
     );
+    const clearShelfFilters = () => {
+      shelfSort.value = 'name';
+      shelfFilterPlayers.value = 0;
+      shelfFilterMaxTime.value = 0;
+      shelfFilterMinRating.value = 0;
+    };
+    const visibleGames = computed(() => {
+      let list = games.value.slice();
+      // Active filters: missing metadata never matches an active filter.
+      if (shelfFilterPlayers.value > 0) {
+        const n = shelfFilterPlayers.value;
+        list = list.filter((g) =>
+          g.min_players && g.max_players && g.min_players <= n && n <= g.max_players
+        );
+      }
+      if (shelfFilterMaxTime.value > 0) {
+        const t = shelfFilterMaxTime.value;
+        list = list.filter((g) => g.playing_time && g.playing_time <= t);
+      }
+      if (shelfFilterMinRating.value > 0) {
+        const r = shelfFilterMinRating.value;
+        list = list.filter((g) => g.rating_avg && g.rating_avg >= r);
+      }
+      // Sorting: missing values always go last.
+      const missingLast = (v) => (v === null || v === undefined || v === 0 || v === '');
+      if (shelfSort.value === 'rating') {
+        list.sort((a, b) => {
+          if (missingLast(a.rating_avg)) return 1;
+          if (missingLast(b.rating_avg)) return -1;
+          return b.rating_avg - a.rating_avg;
+        });
+      } else if (shelfSort.value === 'time') {
+        list.sort((a, b) => {
+          if (missingLast(a.playing_time)) return 1;
+          if (missingLast(b.playing_time)) return -1;
+          return a.playing_time - b.playing_time;
+        });
+      } else if (shelfSort.value === 'players') {
+        list.sort((a, b) => {
+          if (missingLast(a.max_players)) return 1;
+          if (missingLast(b.max_players)) return -1;
+          return a.max_players - b.max_players;
+        });
+      } else {
+        list.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pl'));
+      }
+      if (searchQuery.value.trim() || shelfFiltersActive.value) return list;
+      return list.slice(0, shelfDisplayLimit.value);
+    });
     const showMoreGames = () => {
       shelfDisplayLimit.value += 48;
     };
@@ -2408,6 +2465,14 @@ const app = createApp({
       fetchForumThreads(false);
     };
     
+    const forumHasFilters = computed(() => !!(forumCategory.value || forumFilterGame.value || forumFilterSolo.value));
+    const clearForumFilters = () => {
+      forumCategory.value = '';
+      forumFilterGame.value = '';
+      forumFilterSolo.value = false;
+      fetchForumThreads(false);
+    };
+
     const fetchForumThreads = async (refresh = false) => {
       isFetchingForum.value = true;
       try {
@@ -3842,12 +3907,20 @@ const app = createApp({
       hotnessMeta,
       hotnessSourceLabel,
       hotnessIsFallback,
+      shelfSort,
+      shelfFilterPlayers,
+      shelfFilterMaxTime,
+      shelfFilterMinRating,
+      shelfFiltersActive,
+      clearShelfFilters,
       forumThreads,
       isFetchingForum,
       forumFilterSolo,
       forumFilterGame,
       forumCategory,
       setForumCategory,
+      forumHasFilters,
+      clearForumFilters,
       fetchForumThreads,
       synthesizeThread,
       publishers,

@@ -2323,8 +2323,61 @@
                 >
               </div>
               <div class="text-xs text-neutral-400 whitespace-nowrap">
-                Razem: {{ games.length }} pozycji
+                <template v-if="searchQuery.trim() || shelfFiltersActive">Wyświetlane: {{ visibleGames.length }} z {{ games.length }}</template>
+                <template v-else>Razem: {{ games.length }} pozycji</template>
               </div>
+            </div>
+
+            <!-- Shelf filters & sorting -->
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                v-model="shelfSort"
+                aria-label="Sortuj kolekcję"
+                class="bg-surface text-xs text-neutral-200 border border-subtle rounded-lg px-2 py-1.5 focus:border-ig-bright focus:outline-none"
+              >
+                <option value="name">Nazwa</option>
+                <option value="rating">Ocena</option>
+                <option value="time">Czas gry</option>
+                <option value="players">Liczba graczy</option>
+              </select>
+              <select
+                v-model.number="shelfFilterPlayers"
+                aria-label="Filtruj po liczbie graczy"
+                class="bg-surface text-xs text-neutral-200 border border-subtle rounded-lg px-2 py-1.5 focus:border-ig-bright focus:outline-none"
+              >
+                <option :value="0">Gracze: dowolna</option>
+                <option v-for="n in 10" :key="n" :value="n">{{ n }} {{ n === 1 ? 'gracz' : 'graczy' }}</option>
+              </select>
+              <select
+                v-model.number="shelfFilterMaxTime"
+                aria-label="Filtruj po maksymalnym czasie gry"
+                class="bg-surface text-xs text-neutral-200 border border-subtle rounded-lg px-2 py-1.5 focus:border-ig-bright focus:outline-none"
+              >
+                <option :value="0">Czas: dowolny</option>
+                <option :value="30">≤ 30 min</option>
+                <option :value="60">≤ 60 min</option>
+                <option :value="90">≤ 90 min</option>
+                <option :value="120">≤ 120 min</option>
+              </select>
+              <select
+                v-model.number="shelfFilterMinRating"
+                aria-label="Filtruj po minimalnej ocenie"
+                class="bg-surface text-xs text-neutral-200 border border-subtle rounded-lg px-2 py-1.5 focus:border-ig-bright focus:outline-none"
+              >
+                <option :value="0">Ocena: dowolna</option>
+                <option :value="6">≥ 6</option>
+                <option :value="7">≥ 7</option>
+                <option :value="8">≥ 8</option>
+              </select>
+              <button
+                v-if="shelfFiltersActive"
+                type="button"
+                data-testid="shelf-clear-filters"
+                @click="clearShelfFilters"
+                class="px-2.5 py-1.5 bg-elevated hover:bg-subtle border border-subtle text-xs font-semibold text-neutral-200 rounded-lg transition"
+              >
+                Wyczyść filtry
+              </button>
             </div>
 
             <!-- Games Grid -->
@@ -2335,16 +2388,32 @@
                 class="bg-surface rounded-xl p-3.5 border border-subtle hover:border-neutral-600 transition flex flex-col justify-between space-y-3 group"
               >
                 <div>
+                  <div class="aspect-[4/3] overflow-hidden rounded-lg bg-elevated mb-2.5 flex items-center justify-center">
+                    <img
+                      v-if="game.thumbnail_url || game.image_url"
+                      :src="game.thumbnail_url || game.image_url"
+                      loading="lazy"
+                      class="w-full h-full object-cover"
+                      :alt="'Okładka: ' + game.name"
+                    >
+                    <div v-else class="w-full h-full flex items-center justify-center text-neutral-600">
+                      <svg class="w-10 h-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12h8M12 8v8"/></svg>
+                    </div>
+                  </div>
                   <div class="flex items-start justify-between gap-2">
                     <h3 class="text-sm font-semibold text-neutral-100 group-hover:text-ig-bright transition leading-snug">{{ game.name }}</h3>
                     <span class="font-mono text-xs font-bold text-ig-bright bg-ig-faint px-2 py-0.5 rounded-full">★ {{ game.rating_avg || '—' }}</span>
                   </div>
                   <div class="font-mono text-xs text-neutral-400 mt-1 flex items-center gap-1.5">
                     <span>{{ game.year_published || 'N/A' }}</span>
-                    <span>•</span>
-                    <span>{{ game.min_players }}-{{ game.max_players }} graczy</span>
-                    <span>•</span>
-                    <span>{{ game.playing_time }} min</span>
+                    <template v-if="game.min_players || game.max_players">
+                      <span>•</span>
+                      <span>{{ game.min_players }}-{{ game.max_players }} graczy</span>
+                    </template>
+                    <template v-if="game.playing_time">
+                      <span>•</span>
+                      <span>{{ game.playing_time }} min</span>
+                    </template>
                   </div>
                   <div v-if="game.weight" class="font-mono text-xs text-neutral-400 mt-1">
                     Trudność: <span class="text-neutral-200 font-bold">{{ game.weight }}/5</span>
@@ -2366,7 +2435,7 @@
                 </button>
               </div>
             </div>
-            <div v-if="!searchQuery.trim() && visibleGames.length < games.length" class="pt-2 text-center">
+            <div v-if="!searchQuery.trim() && !shelfFiltersActive && visibleGames.length < games.length" class="pt-2 text-center">
               <button type="button" data-testid="shelf-show-more" @click="showMoreGames" class="px-4 py-2 rounded-lg bg-elevated hover:bg-subtle border border-subtle text-xs font-semibold text-neutral-200 transition">Pokaż więcej gier ({{ visibleGames.length }} z {{ games.length }})</button>
             </div>
           </div>
@@ -2660,13 +2729,31 @@
             </div>
             <div class="flex items-center gap-2">
               <input type="text" aria-label="Filtruj wątki po tytule gry" v-model="forumFilterGame" @keydown.enter="fetchForumThreads(false)" placeholder="Szukaj po tytule gry..." class="w-48 bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle px-3 py-2 focus:border-ig-bright focus:outline-none placeholder:text-neutral-400" />
+              <button
+                v-if="forumHasFilters"
+                type="button"
+                data-testid="forum-clear-filters"
+                @click="clearForumFilters"
+                class="px-3 py-2 bg-elevated hover:bg-subtle text-neutral-200 font-semibold text-xs rounded-lg border border-subtle transition"
+              >
+                Wyczyść filtry
+              </button>
               <button @click="fetchForumThreads(true)" :disabled="isFetchingForum" class="px-3 py-2 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition disabled:opacity-50">
                 {{ isFetchingForum ? 'Szukam...' : 'Odśwież' }}
               </button>
             </div>
           </div>
-          
-          <div class="space-y-3">
+
+          <div v-if="!isFetchingForum" data-testid="forum-result-count" class="text-xs text-neutral-400 mb-3">
+            {{ forumThreads.length }} {{ forumThreads.length === 1 ? 'wątek' : 'wątków' }}<span v-if="forumCategory"> · filtr: {{ forumCategory }}</span><span v-if="forumFilterGame"> · gra: "{{ forumFilterGame }}"</span>
+          </div>
+
+          <div class="relative" :class="isFetchingForum ? 'min-h-32' : ''">
+            <div v-if="isFetchingForum" class="absolute inset-0 z-10 flex items-center justify-center gap-2 text-neutral-300 text-xs font-semibold">
+              <svg class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 10 10"/></svg>
+              <span>Szukam wątków…</span>
+            </div>
+          <div class="space-y-3 transition-opacity" :class="isFetchingForum ? 'opacity-40 pointer-events-none' : ''">
             <div v-for="thread in forumThreads" :key="thread.thread_id" class="bg-elevated rounded-lg p-4 border border-subtle flex flex-col gap-3">
               <div class="flex justify-between items-start gap-4">
                 <div class="flex-1">
@@ -2696,6 +2783,7 @@
                 Odśwież forum
               </button>
             </div>
+          </div>
           </div>
         </div>
       </section>
@@ -2769,19 +2857,58 @@
               </button>
             </div>
 
-            <!-- Previews -->
+            <!-- Previews: fixed aspect containers so the grid never jumps -->
             <div class="grid grid-cols-3 gap-3">
-              <div v-if="pkg.feed_url" class="space-y-1">
+              <div class="space-y-1">
                 <span class="text-xs text-neutral-400 block">Feed 4:5</span>
-                <img :src="pkg.feed_url" class="rounded-lg max-h-48 w-full object-cover" alt="Render feed 4:5" loading="lazy">
+                <div class="relative aspect-[4/5] bg-elevated rounded-lg overflow-hidden flex items-center justify-center">
+                  <img v-if="pkg.feed_url" :src="pkg.feed_url" class="object-cover w-full h-full" alt="Render feed 4:5" loading="lazy">
+                  <span v-else class="text-xs text-neutral-500 text-center px-1">Brak feed</span>
+                  <a
+                    v-if="pkg.feed_url"
+                    :href="pkg.feed_url"
+                    download
+                    title="Pobierz feed PNG"
+                    class="absolute bottom-1 right-1 px-1.5 py-1 rounded-md bg-black/60 hover:bg-ig text-white text-[10px] font-semibold transition flex items-center gap-1"
+                  >
+                    <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                    Pobierz
+                  </a>
+                </div>
               </div>
-              <div v-if="pkg.story_url" class="space-y-1">
+              <div class="space-y-1">
                 <span class="text-xs text-neutral-400 block">Story 9:16</span>
-                <img :src="pkg.story_url" class="rounded-lg max-h-48 w-full object-cover" alt="Render story 9:16" loading="lazy">
+                <div class="relative aspect-[9/16] bg-elevated rounded-lg overflow-hidden flex items-center justify-center">
+                  <img v-if="pkg.story_url" :src="pkg.story_url" class="object-cover w-full h-full" alt="Render story 9:16" loading="lazy">
+                  <span v-else class="text-xs text-neutral-500 text-center px-1">Brak story — pakiet nie miał żadnego obrazu</span>
+                  <a
+                    v-if="pkg.story_url"
+                    :href="pkg.story_url"
+                    download
+                    title="Pobierz story PNG"
+                    class="absolute bottom-1 right-1 px-1.5 py-1 rounded-md bg-black/60 hover:bg-ig text-white text-[10px] font-semibold transition flex items-center gap-1"
+                  >
+                    <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                    Pobierz
+                  </a>
+                </div>
               </div>
-              <div v-if="pkg.mockup_url" class="space-y-1">
+              <div class="space-y-1">
                 <span class="text-xs text-ig-bright font-semibold block">Mockup IG</span>
-                <img :src="pkg.mockup_url" class="rounded-lg max-h-48 w-full object-cover" alt="Mockup posta Instagram" loading="lazy">
+                <div class="relative aspect-[9/16] bg-elevated rounded-lg overflow-hidden flex items-center justify-center">
+                  <img v-if="pkg.mockup_url" :src="pkg.mockup_url" class="object-cover w-full h-full" alt="Mockup posta Instagram" loading="lazy">
+                  <span v-else class="text-xs text-neutral-500 text-center px-1">Brak mockupu</span>
+                  <a
+                    v-if="pkg.mockup_url"
+                    :href="pkg.mockup_url"
+                    download
+                    title="Pobierz mockup PNG"
+                    class="absolute bottom-1 right-1 px-1.5 py-1 rounded-md bg-black/60 hover:bg-ig text-white text-[10px] font-semibold transition flex items-center gap-1"
+                  >
+                    <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                    Pobierz
+                  </a>
+                </div>
               </div>
             </div>
 

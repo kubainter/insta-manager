@@ -3568,11 +3568,39 @@ def api_export_post(
             except Exception:
                 pass
 
+    # Derive a story 9:16 candidate from the feed render when no explicit
+    # story image was provided: center-crop to 9:16, downscale to 1080x1920
+    # only when larger (never upscale).
+    story_derived_from_feed = False
+    if story_pil is None and feed_pil is not None:
+        try:
+            fw, fh = feed_pil.size
+            if fw > 0 and fh > 0:
+                target_aspect = 9 / 16
+                src_aspect = fw / fh
+                if src_aspect > target_aspect:
+                    crop_w = int(fh * target_aspect)
+                    crop_h = fh
+                else:
+                    crop_w = fw
+                    crop_h = int(fw / target_aspect)
+                left = (fw - crop_w) // 2
+                top = (fh - crop_h) // 2
+                derived = feed_pil.crop((left, top, left + crop_w, top + crop_h))
+                if derived.width > 1080 or derived.height > 1920:
+                    derived = derived.resize((1080, 1920), Image.LANCZOS)
+                story_pil = derived
+                story_derived_from_feed = True
+        except Exception:
+            story_pil = None
+            story_derived_from_feed = False
+
     export_res = export_pipeline.export_post_package(
         post=post,
         game=game,
         feed_image=feed_pil,
         story_image=story_pil,
+        story_derived_from_feed=story_derived_from_feed,
     )
 
     # Mark card as scheduled if desired
