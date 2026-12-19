@@ -927,7 +927,15 @@ const app = createApp({
       return (p?.threads_caption || '').trim();
     });
 
+    // Display-only counter: while a caption proposal is staged it reflects the
+    // PROPOSAL's hashtag count (what the operator is evaluating); otherwise it
+    // counts hashtags in the post's current preview text. Approval-gate logic
+    // must keep using hashtagCountValid/activeHashtagCount (post state), never
+    // this display counter.
     const activePreviewHashtagCount = computed(() => {
+      if (pendingCaptionProposal.value) {
+        return pendingCaptionProposal.value.hashtag_count;
+      }
       const m = activePreviewCaption.value.match(/#[A-Za-z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g);
       return m ? m.length : 0;
     });
@@ -1661,6 +1669,18 @@ const app = createApp({
     const copyEngineStatus = ref(null);
     const selectedProvider = ref('');  // '' = auto
 
+    // Single source for the engine status string — the dot's title/aria-label
+    // AND the visible text all bind this computed so they can never diverge.
+    const copyEngineStatusText = computed(() => {
+      const s = copyEngineStatus.value;
+      if (!s) return '';
+      return s.engine === 'template-fallback'
+        ? 'Szablon offline — żaden provider LLM nie był dostępny'
+        : selectedProvider.value
+          ? `Provider wymuszony: ${s.engine}`
+          : `Auto — chain wybrał ${s.engine}`;
+    });
+
     // Staged copy generation state (plan 039): hooks are proposals,
     // composing is explicit, and the result is only staged until applied.
     const isComposingCaption = ref(false);
@@ -2200,7 +2220,9 @@ const app = createApp({
       const postId = await getActivePostId();
       if (!postId) return;
       const post = (activeKanbanCard.value && activeKanbanCard.value.post) || {};
-      // Capture the exact pre-apply text state so apply is undoable.
+      // Capture the exact pre-apply state so apply is undoable — both the
+      // persisted post fields AND what the operator SAW (the visible hook
+      // selection), not only what was persisted.
       captionUndoSnapshot.value = {
         caption: post.caption ?? null,
         generated_caption: post.generated_caption ?? null,
@@ -2208,6 +2230,7 @@ const app = createApp({
         hook_type: post.hook_type ?? null,
         persona_version: post.persona_version ?? null,
         copy_engine: post.copy_engine ?? null,
+        selected_hook_variant: selectedHookVariant.value ?? null,
       };
       // A stale autosave timer must not fire after the explicit write.
       clearTimeout(captionSaveTimer);
@@ -2276,7 +2299,12 @@ const app = createApp({
         threadsCaption.value = snapshot.threads_caption || '';
         const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
         activeHashtagCount.value = tags.length;
-        if (snapshot.hook_type) {
+        // Restore the operator-visible selection first (what they saw before
+        // apply); fall back to the persisted hook_type for older snapshots.
+        // The backend write payload above is unchanged — this is UI-state only.
+        if (snapshot.selected_hook_variant) {
+          selectedHookVariant.value = snapshot.selected_hook_variant;
+        } else if (snapshot.hook_type) {
           selectedHookVariant.value = snapshot.hook_type;
         }
         if (activeKanbanCard.value && activeKanbanCard.value.post) {
@@ -4113,6 +4141,7 @@ const app = createApp({
       openHealthModal,
       // Copy engine
       copyEngineStatus,
+      copyEngineStatusText,
       fetchCopyEngineStatus,
       selectedProvider,
       setProvider,

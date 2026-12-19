@@ -1451,13 +1451,27 @@
                 <ul v-if="(preflightData.warnings || []).length" class="list-disc pl-5 text-amber-300 space-y-0.5">
                   <li v-for="(warn, idx) in preflightData.warnings" :key="'wrn-' + idx">{{ warn }}</li>
                 </ul>
+                <details v-if="(preflightData.media_checks?.items || []).length" data-testid="preflight-checklist" class="pt-1">
+                  <summary class="cursor-pointer text-neutral-400 hover:text-neutral-200">Szczegóły kontroli ({{ preflightData.media_checks.items.length }} plików)</summary>
+                  <div class="mt-1 text-[11px] text-neutral-400">
+                    Tekst: {{ (preflightData.text_checks?.blocking_issues || []).length ? '✕ ' + preflightData.text_checks.blocking_issues.length + ' blokujących' : '✓ (0 blokujących)' }} · Media: {{ preflightData.media_checks.items.length }} plików · Wydawca: {{ preflightData.publisher?.checked ? 'zweryfikowany' : 'brak' }}
+                  </div>
+                  <ul class="mt-1 space-y-1">
+                    <li v-for="item in preflightData.media_checks.items" :key="item.index" class="flex items-start gap-1.5">
+                      <span :class="item.ok ? 'text-emerald-400' : 'text-red-400'">{{ item.ok ? '✓' : '✕' }}</span>
+                      <span class="font-mono text-neutral-400 truncate">{{ item.path.split('/').pop() }}</span>
+                      <span v-if="item.issues.length" class="text-red-300">{{ item.issues.join('; ') }}</span>
+                      <span v-else-if="item.warnings.length" class="text-amber-300">{{ item.warnings.join('; ') }}</span>
+                    </li>
+                  </ul>
+                </details>
               </div>
               <div v-if="dryRunResult" role="status" class="p-3 rounded-lg bg-elevated/60 border border-subtle text-xs space-y-1">
                 <div :class="dryRunResult.ok ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'">
                   Dry-run: {{ dryRunResult.ok ? 'OK (bez wywołań Meta API)' : 'Wykryto problemy' }}
                 </div>
                 <div v-if="dryRunResult.ran_at" class="text-neutral-400 font-mono text-[11px]">
-                  {{ dryRunResult.ran_at }} · rola: {{ dryRunResult.actor || authState.role }}
+                  {{ formatDateTimeWithSeconds(dryRunResult.ran_at) }} · rola: {{ dryRunResult.actor || authState.role }}
                 </div>
               </div>
             </div>
@@ -1513,7 +1527,7 @@
             <div v-if="previewPlatform === 'instagram'" class="rounded-xl border border-subtle bg-canvas overflow-hidden">
               <div class="px-3 py-2 flex items-center justify-between border-b border-subtle">
                 <span class="text-xs font-semibold text-white">@botan_gra_sam</span>
-                <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5</span>
+                <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5<template v-if="pendingCaptionProposal"> (propozycja)</template></span>
               </div>
               <div :style="{ aspectRatio: cropAspectCss }" class="w-full bg-black/70 flex items-center justify-center overflow-hidden">
                 <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd posta Instagram">
@@ -1565,17 +1579,10 @@
                   : selectedProvider
                     ? 'bg-emerald-400'
                     : 'bg-amber-400'"
-                :title="copyEngineStatus.engine === 'template-fallback'
-                  ? 'Szablon offline — żaden provider LLM nie był dostępny'
-                  : selectedProvider
-                    ? `Provider wymuszony przez operatora: ${copyEngineStatus.engine}`
-                    : `Auto — chain wybrał ${copyEngineStatus.engine}`"
-                :aria-label="copyEngineStatus.engine === 'template-fallback'
-                  ? 'Szablon offline — żaden provider LLM nie był dostępny'
-                  : selectedProvider
-                    ? `Provider wymuszony przez operatora: ${copyEngineStatus.engine}`
-                    : `Auto — chain wybrał ${copyEngineStatus.engine}`"
+                :title="copyEngineStatusText"
+                :aria-label="copyEngineStatusText"
               ></span>
+              <span data-testid="copy-engine-status-text" class="text-[11px] text-neutral-400">{{ copyEngineStatusText }}</span>
 
               <!-- selector only when we know which providers are healthy -->
               <template v-if="!isAgent && availableProviders.length > 1">
@@ -2193,13 +2200,27 @@
                 <ul v-if="(preflightData.warnings || []).length" class="list-disc pl-5 text-amber-300 space-y-0.5">
                   <li v-for="(warn, idx) in preflightData.warnings" :key="'wrn-' + idx">{{ warn }}</li>
                 </ul>
+                <details v-if="(preflightData.media_checks?.items || []).length" data-testid="preflight-checklist" class="pt-1">
+                  <summary class="cursor-pointer text-neutral-400 hover:text-neutral-200">Szczegóły kontroli ({{ preflightData.media_checks.items.length }} plików)</summary>
+                  <div class="mt-1 text-[11px] text-neutral-400">
+                    Tekst: {{ (preflightData.text_checks?.blocking_issues || []).length ? '✕ ' + preflightData.text_checks.blocking_issues.length + ' blokujących' : '✓ (0 blokujących)' }} · Media: {{ preflightData.media_checks.items.length }} plików · Wydawca: {{ preflightData.publisher?.checked ? 'zweryfikowany' : 'brak' }}
+                  </div>
+                  <ul class="mt-1 space-y-1">
+                    <li v-for="item in preflightData.media_checks.items" :key="item.index" class="flex items-start gap-1.5">
+                      <span :class="item.ok ? 'text-emerald-400' : 'text-red-400'">{{ item.ok ? '✓' : '✕' }}</span>
+                      <span class="font-mono text-neutral-400 truncate">{{ item.path.split('/').pop() }}</span>
+                      <span v-if="item.issues.length" class="text-red-300">{{ item.issues.join('; ') }}</span>
+                      <span v-else-if="item.warnings.length" class="text-amber-300">{{ item.warnings.join('; ') }}</span>
+                    </li>
+                  </ul>
+                </details>
               </div>
               <div v-if="dryRunResult" role="status" class="p-3 rounded-lg bg-elevated/60 border border-subtle text-xs space-y-1">
                 <div :class="dryRunResult.ok ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'">
                   Dry-run: {{ dryRunResult.ok ? 'OK (bez wywołań Meta API)' : 'Wykryto problemy' }}
                 </div>
                 <div v-if="dryRunResult.ran_at" class="text-neutral-400 font-mono text-[11px]">
-                  {{ dryRunResult.ran_at }} · rola: {{ dryRunResult.actor || authState.role }}
+                  {{ formatDateTimeWithSeconds(dryRunResult.ran_at) }} · rola: {{ dryRunResult.actor || authState.role }}
                 </div>
               </div>
             </div>
@@ -2255,7 +2276,7 @@
             <div v-if="previewPlatform === 'instagram'" class="rounded-xl border border-subtle bg-canvas overflow-hidden">
               <div class="px-3 py-2 flex items-center justify-between border-b border-subtle">
                 <span class="text-xs font-semibold text-white">@botan_gra_sam</span>
-                <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5</span>
+                <span class="text-[11px] font-mono text-neutral-400">znaki: {{ activePreviewCaption.length }}/2200 · hashtagi: {{ activePreviewHashtagCount }}/5<template v-if="pendingCaptionProposal"> (propozycja)</template></span>
               </div>
               <div :style="{ aspectRatio: cropAspectCss }" class="w-full bg-black/70 flex items-center justify-center overflow-hidden">
                 <img v-if="photoPreviewUrl || uploadedImageUrl" :src="photoPreviewUrl || uploadedImageUrl" class="w-full h-full object-cover" alt="Podgląd posta Instagram">
