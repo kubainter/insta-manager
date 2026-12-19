@@ -3073,7 +3073,7 @@ def _parse_crop_aspect(value: Optional[str]) -> Optional[tuple]:
 
 class PhotoProcessPayload(BaseModel):
     image_path: str
-    clahe_clip: float = Field(1.5, ge=1.0, le=4.5)
+    clahe_clip: float = Field(1.5, ge=1.0, le=3.0)
     apply_clahe: bool = True
     sharpen_amount: float = Field(0.6, ge=0.0, le=2.5)
     denoise_strength: int = Field(0, ge=0, le=10)  # 0 = off; 1-10 -> fastNlMeans h

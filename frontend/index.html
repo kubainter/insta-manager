@@ -1095,7 +1095,7 @@
 
             <!-- Game Selection -->
             <div v-if="studioMode === 'spotlight'">
-              <label class="block text-[13px] font-semibold text-neutral-300 mb-2" for="studio-game">2. Przypisana gra z półki</label>
+              <label class="block text-[13px] font-semibold text-neutral-300 mb-2" for="studio-game">{{ studioSteps.game }}. Przypisana gra z półki</label>
               <select id="studio-game" v-model="selectedGameId" @change="onStudioGameChange" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
                 <option value="">-- Wybierz grę planszową --</option>
                 <option v-for="g in games" :key="g.id" :value="g.id">{{ g.name }} ({{ g.year_published || 'N/A' }})</option>
@@ -1103,20 +1103,31 @@
               <input v-model="customGameTitle" type="text" aria-label="Tytuł gry poza kolekcją" placeholder="albo wpisz tytuł ręcznie (gra poza kolekcją / w drodze)" class="mt-2 w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none placeholder:text-neutral-400">
             </div>
 
+            <!-- Enhancement Presets -->
+            <div class="space-y-2">
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" data-testid="preset-table" @click="applyEnhancementPreset('table')" class="px-2.5 py-1.5 text-xs font-semibold rounded-full bg-elevated hover:bg-subtle text-neutral-200 border border-subtle transition">Zdjęcie stołu</button>
+                <button type="button" data-testid="preset-graphic" @click="applyEnhancementPreset('graphic')" class="px-2.5 py-1.5 text-xs font-semibold rounded-full bg-elevated hover:bg-subtle text-neutral-200 border border-subtle transition">Grafika/tekst</button>
+                <button type="button" data-testid="preset-lowlight" @click="applyEnhancementPreset('lowlight')" class="px-2.5 py-1.5 text-xs font-semibold rounded-full bg-elevated hover:bg-subtle text-neutral-200 border border-subtle transition">Słabe światło</button>
+              </div>
+              <p class="text-xs text-neutral-400">Presety ustawiają wszystkie suwaki naraz — możesz potem korygować ręcznie.</p>
+            </div>
+
             <!-- CLAHE Slider -->
             <div class="space-y-1.5">
               <div class="flex items-center justify-between">
-                <label for="clahe-clip" class="text-[13px] font-semibold text-neutral-300">3. CLAHE Mikrokontrast (L*)</label>
-                <input type="number" min="1.0" max="4.5" step="0.1" aria-label="Wartość liczbowa CLAHE Mikrokontrast" data-testid="input-clahe-number" v-model.number="photoSettings.claheClip" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
+                <label for="clahe-clip" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.clahe }}. CLAHE Mikrokontrast (L*)</label>
+                <input type="number" min="1.0" max="3.0" step="0.1" aria-label="Wartość liczbowa CLAHE Mikrokontrast" data-testid="input-clahe-number" v-model.number="photoSettings.claheClip" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
               </div>
-              <input id="clahe-clip" type="range" min="1.0" max="4.5" step="0.1" v-model.number="photoSettings.claheClip" class="w-full">
+              <input id="clahe-clip" type="range" min="1.0" max="3.0" step="0.1" v-model.number="photoSettings.claheClip" class="w-full">
               <p class="text-xs text-neutral-400">Wydobywa fakturę kart i żetonów bez zmiany nasycenia kolorów</p>
+              <p v-if="photoSettings.claheClip > 2.0" data-testid="clahe-warning" class="text-xs font-semibold text-amber-400">Uwaga: powyżej 2.0 CLAHE może dawać banding i halo wokół komponentów — dla zdjęć stołu zwykle wystarczy 1.0–1.5.</p>
             </div>
 
             <!-- Sharpen Slider -->
             <div class="space-y-1.5">
               <div class="flex items-center justify-between">
-                <label for="sharpen-amount" class="text-[13px] font-semibold text-neutral-300">4. Unsharp Mask</label>
+                <label for="sharpen-amount" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.sharpen }}. Unsharp Mask</label>
                 <input type="number" min="0.0" max="2.5" step="0.1" aria-label="Wartość liczbowa Unsharp Mask" data-testid="input-sharpen-number" v-model.number="photoSettings.sharpenAmount" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
               </div>
               <input id="sharpen-amount" type="range" min="0.0" max="2.5" step="0.1" v-model.number="photoSettings.sharpenAmount" class="w-full">
@@ -1125,7 +1136,7 @@
             <!-- Denoise Slider -->
             <div class="space-y-1.5" v-if="studioMode === 'feed'">
               <div class="flex items-center justify-between">
-                <label for="denoise-strength" class="text-[13px] font-semibold text-neutral-300">5. Odszumianie</label>
+                <label for="denoise-strength" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.denoise }}. Odszumianie</label>
                 <input type="number" min="0" max="10" step="1" aria-label="Wartość liczbowa Odszumianie" data-testid="input-denoise-number" v-model.number="photoSettings.denoiseStrength" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
               </div>
               <input id="denoise-strength" type="range" min="0" max="10" step="1" v-model.number="photoSettings.denoiseStrength" class="w-full">
@@ -1135,20 +1146,21 @@
             <!-- White Balance Slider + Auto-WB -->
             <div class="space-y-1.5" v-if="studioMode === 'feed'">
               <div class="flex items-center justify-between">
-                <label for="wb-shift" class="text-[13px] font-semibold text-neutral-300">6. Balans bieli</label>
+                <label for="wb-shift" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.wb }}. Balans bieli</label>
                 <div class="flex items-center gap-2">
                   <button @click="autoWhiteBalance" :disabled="!uploadedImagePath" class="text-xs font-semibold text-ig-bright hover:text-ig-hover disabled:opacity-40 disabled:cursor-not-allowed">auto</button>
-                  <input type="number" min="-30" max="30" step="1" aria-label="Wartość liczbowa Balans bieli" data-testid="input-wb-number" v-model.number="photoSettings.wbShift" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
+                  <span v-if="Math.abs(photoSettings.wbShift) >= 20" data-testid="wb-strong-warning" class="text-[11px] font-semibold text-amber-400">(silna korekta)</span>
+                  <input type="number" min="-30" max="30" step="5" aria-label="Wartość liczbowa Balans bieli" data-testid="input-wb-number" v-model.number="photoSettings.wbShift" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
                 </div>
               </div>
-              <input id="wb-shift" type="range" min="-30" max="30" step="1" v-model.number="photoSettings.wbShift" class="w-full">
+              <input id="wb-shift" type="range" min="-30" max="30" step="5" v-model.number="photoSettings.wbShift" class="w-full">
               <p class="text-xs text-neutral-400">Ujemne = chłodniej (więcej błękitu), dodatnie = cieplej (więcej żółci)</p>
             </div>
 
             <!-- Aspect Ratio Toggle -->
             <div>
               <label class="block text-[13px] font-semibold text-neutral-300 mb-2">
-                {{ studioMode === 'feed' ? '7. Format posta' : '5. Rozmiar kompozycji' }}
+                {{ studioSteps.format }}. {{ studioMode === 'feed' ? 'Format posta' : 'Rozmiar kompozycji' }}
               </label>
               <div class="grid grid-cols-4 gap-1 bg-canvas p-1 rounded-full border border-subtle">
                 <button 

@@ -784,14 +784,40 @@ const app = createApp({
         const rounded = Math.round(n / step) * step;
         return Math.min(max, Math.max(min, Number(rounded.toFixed(2))));
       };
-      s.claheClip = clampNum(s.claheClip, 1.0, 4.5, 0.1, 1.5);
+      s.claheClip = clampNum(s.claheClip, 1.0, 3.0, 0.1, 1.5);
       s.sharpenAmount = clampNum(s.sharpenAmount, 0.0, 2.5, 0.1, 0.6);
       s.denoiseStrength = Math.round(clampNum(s.denoiseStrength, 0, 10, 1, 0));
-      s.wbShift = Math.round(clampNum(s.wbShift, -30, 30, 1, 0));
+      s.wbShift = Math.round(clampNum(s.wbShift, -30, 30, 5, 0) / 5) * 5;
     };
+
+    const ENHANCEMENT_PRESETS = {
+      table:   { label: 'Zdjęcie stołu',  claheClip: 1.5, sharpenAmount: 0.6, denoiseStrength: 2, wbShift: 0 },
+      graphic: { label: 'Grafika/tekst',  claheClip: 1.0, sharpenAmount: 0.4, denoiseStrength: 0, wbShift: 0 },
+      lowlight:{ label: 'Słabe światło',  claheClip: 2.0, sharpenAmount: 0.8, denoiseStrength: 5, wbShift: 0 },
+    };
+    const applyEnhancementPreset = (key) => {
+      const p = ENHANCEMENT_PRESETS[key];
+      if (!p) return;
+      photoSettings.value.claheClip = p.claheClip;
+      photoSettings.value.sharpenAmount = p.sharpenAmount;
+      photoSettings.value.denoiseStrength = p.denoiseStrength;
+      photoSettings.value.wbShift = p.wbShift;
+      clampPhotoSettings();
+      // The deep photoSettings watcher already schedules the same preview path
+      // used by manual slider changes, so avoid a duplicate direct request here.
+      showToast(`Preset: ${p.label}`);
+    };
+
     const customGameTitle = ref('');
     // 'feed' = processed photo straight to the post; 'spotlight' = 4K composition
     const studioMode = ref('feed');
+    const studioSteps = computed(() => {
+      // feed mode: 1 upload, 2 CLAHE, 3 sharpen, 4 denoise, 5 WB, 6 format
+      // spotlight mode: 1 upload, 2 game, 3 CLAHE, 4 sharpen, 5 format
+      const feed = studioMode.value === 'feed';
+      if (feed) return { clahe: 2, sharpen: 3, denoise: 4, wb: 5, format: 6 };
+      return { game: 2, clahe: 3, sharpen: 4, format: 5 };
+    });
     // Hero-box aspect inside each canvas size (from Composer4K geometry:
     // hero_w = 0.84w, hero_h = 0.52h for 4:5 and 0.48h otherwise)
     const HERO_ASPECTS = { '4:5': 1.2923, '1:1': 1.75, '1.91:1': 1.91, '9:16': 0.9844 };
@@ -1385,6 +1411,7 @@ const app = createApp({
           photoSettings.value.sharpenAmount = p.unsharp_strength;
           photoSettings.value.denoiseStrength = p.denoise_strength;
           photoSettings.value.wbShift = p.color_temperature_shift;
+          clampPhotoSettings();
           if (Array.isArray(p.crop_box_normalized) && p.crop_box_normalized.length === 4) {
             const [ymin, xmin, ymax, xmax] = p.crop_box_normalized;
             const { w: iw, h: ih } = cropImgNatural.value;
@@ -1423,7 +1450,8 @@ const app = createApp({
         const data = await res.json();
         if (res.ok && data.plan) {
           photoSettings.value.wbShift = data.plan.color_temperature_shift;
-          const s = data.plan.color_temperature_shift;
+          clampPhotoSettings();
+          const s = photoSettings.value.wbShift;
           showToast(`Auto-WB: ${s > 0 ? '+' : ''}${s}${s === 0 ? ' (obraz neutralny)' : ''}`);
         }
       } catch (err) {
@@ -3546,6 +3574,8 @@ const app = createApp({
       boardLoaded,
       appReady,
       clampPhotoSettings,
+      ENHANCEMENT_PRESETS,
+      applyEnhancementPreset,
       visibleGames,
       shelfDisplayLimit,
       showMoreGames,
@@ -3595,6 +3625,7 @@ const app = createApp({
       customGameTitle,
       uploadedImageUrl,
       studioMode,
+      studioSteps,
       cropAspectCss,
       isSavingPhoto,
       useProcessedPhoto,
