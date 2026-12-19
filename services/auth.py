@@ -516,6 +516,12 @@ agent_persona_read_quota_limiter = SlidingQuotaLimiter(
     env_key="AGENT_PERSONA_READ_HOURLY_LIMIT",
     exceeded_detail="Przekroczono godzinny limit odczytów briefu persony dla roli agent.",
 )
+agent_suggestion_quota_limiter = SlidingQuotaLimiter(
+    default_limit=3,
+    window_s=3600,
+    env_key="AGENT_SUGGESTION_HOURLY_LIMIT",
+    exceeded_detail="Przekroczono godzinny limit propozycji persony dla roli agent.",
+)
 
 
 def _check_agent_quota(actor: ActorContext, limiter: SlidingQuotaLimiter) -> dict:
@@ -537,6 +543,11 @@ def check_agent_upload_quota(actor: ActorContext) -> dict:
 def check_agent_persona_read_quota(actor: ActorContext) -> dict:
     """Consumes one persona-brief read quota slot for the untrusted agent role."""
     return _check_agent_quota(actor, agent_persona_read_quota_limiter)
+
+
+def check_agent_suggestion_quota(actor: ActorContext) -> dict:
+    """Consumes one persona-suggestion write quota slot for the untrusted agent role."""
+    return _check_agent_quota(actor, agent_suggestion_quota_limiter)
 
 
 def get_agent_quota_status(actor: ActorContext) -> Optional[dict]:
@@ -613,4 +624,5 @@ def reset_agent_quotas() -> None:
     agent_llm_quota_limiter.reset()
     agent_upload_quota_limiter.reset()
     agent_persona_read_quota_limiter.reset()
+    agent_suggestion_quota_limiter.reset()
     idempotency_store.reset()

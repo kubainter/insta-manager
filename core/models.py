@@ -303,6 +303,22 @@ class PersonaBrief(BaseModel):
     approved_at: Optional[str] = None
 
 
+class PersonaSuggestion(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    base_version_no: int
+    patch: Dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    evidence: List[Dict[str, Any]] = Field(default_factory=list)
+    flags: List[str] = Field(default_factory=list)
+    payload_hash: str = ""
+    status: Literal["pending", "accepted", "rejected", "conflicted"] = "pending"
+    created_by: Literal["agent", "admin"] = "agent"
+    created_at: str = Field(default_factory=utc_now_iso)
+    reviewed_at: Optional[str] = None
+    review_note: Optional[str] = None
+    resolution_version_no: Optional[int] = None
+
+
 class SecurityAuditEvent(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     actor_role: Literal["admin", "agent", "system"]
