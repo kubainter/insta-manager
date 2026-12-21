@@ -419,17 +419,20 @@ def validate_media_for_instagram(
 
     This function reports instead of raising: every path problem lands in
     blocking_issues, while softer publishing concerns land in warnings.
-    publish_targets is accepted now so target-specific rules can be added
-    without changing the endpoint contract.
+    publish_targets controls whether media are mandatory: Instagram cannot
+    publish without media and the Facebook Page publisher requires it too,
+    while text-only cross-post targets such as Threads can. When media are
+    supplied they are still validated with Instagram's
+    strictest common denominator rules.
     """
-    del publish_targets  # currently Instagram's rules are the strictest common denominator
+    targets = set(publish_targets or ["instagram"])
 
     blocking_issues: List[str] = []
     warnings: List[str] = []
     items: List[Dict[str, Any]] = []
     paths = list(media_paths or [])
 
-    if not paths:
+    if not paths and ({"instagram", "facebook"} & targets):
         blocking_issues.append("no media files supplied")
     if len(paths) > MAX_CAROUSEL_ITEMS:
         blocking_issues.append(f"carousel has {len(paths)} items; Instagram allows at most 10")

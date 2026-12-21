@@ -21,6 +21,7 @@ def test_parse_bgg_csv_all():
     assert g1.max_players == 5
     assert g1.playing_time == 120
     assert g1.rating_avg == 8.38
+    assert g1.user_rating == 8.38
     assert g1.weight == 3.26
     assert "Tile Placement" in g1.mechanics
     assert "FryxGames" in g1.publishers

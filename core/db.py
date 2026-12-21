@@ -4,15 +4,18 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
 from core.models import (
     BoardGame,
+    ContentCandidate,
     KanbanCard,
     KanbanCardCreate,
     KanbanCardUpdate,
@@ -75,6 +78,7 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             max_players     INTEGER,
             playing_time    INTEGER,
             rating_avg      REAL,
+            user_rating     REAL,
             rating_std      REAL,
             weight          REAL,
             users_rated     INTEGER,
@@ -98,6 +102,9 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             game_ref        TEXT,
             content_angle   TEXT,
             angle_ref       TEXT,
+            media_format    TEXT,
+            recommended_format TEXT,
+            graphic_hook    TEXT,
             scheduled_for   TEXT,
             postpone_count  INTEGER NOT NULL DEFAULT 0,
             created_at      TEXT NOT NULL DEFAULT (datetime('now')),
@@ -152,6 +159,46 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             trigger_type    TEXT,
             kanban_card_id  TEXT,               -- NULL until populate-ideas materializes a card
             created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS content_candidates (
+            id                        TEXT PRIMARY KEY,
+            source_type               TEXT NOT NULL,
+            source_ref                TEXT NOT NULL,
+            source_url                TEXT,
+            title                     TEXT NOT NULL,
+            evidence_json             TEXT NOT NULL DEFAULT '[]',
+            game_id                   TEXT,
+            game_name                 TEXT,
+            relation_to_shelf         TEXT NOT NULL DEFAULT 'external',
+            suggested_angle           TEXT,
+            urgency                   TEXT NOT NULL DEFAULT 'medium',
+            confidence_score          REAL NOT NULL DEFAULT 0.5,
+            novelty                   REAL NOT NULL DEFAULT 0.5,
+            editorial_priority        INTEGER NOT NULL DEFAULT 0,
+            time_sensitivity          TEXT NOT NULL DEFAULT 'timely_7d',
+            media_availability        TEXT,
+            media_format              TEXT,
+            source_format_hint        TEXT,
+            shelf_context_json        TEXT NOT NULL DEFAULT '{}',
+            dedupe_key                TEXT NOT NULL UNIQUE,
+            cluster_id                TEXT,
+            status                    TEXT NOT NULL DEFAULT 'new',
+            source_published_at       TEXT,
+            last_verified_at          TEXT,
+            expires_at                TEXT,
+            defer_until               TEXT,
+            evidence_request          TEXT,
+            evidence_owner            TEXT,
+            evidence_due_at           TEXT,
+            rejection_reason          TEXT,
+            decision_note             TEXT,
+            decided_by                TEXT,
+            decided_at                TEXT,
+            promoted_card_id          TEXT,
+            merged_into_candidate_id  TEXT,
+            created_at                TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at                TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS social_accounts (
@@ -224,6 +271,11 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         CREATE INDEX IF NOT EXISTS idx_board_games_name ON board_games(name);
         CREATE INDEX IF NOT EXISTS idx_publishers_bgg ON publishers_map(bgg_publisher_name);
         CREATE INDEX IF NOT EXISTS idx_signatures_kind ON signatures(kind);
+        CREATE INDEX IF NOT EXISTS idx_candidates_status_created ON content_candidates(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_candidates_relation ON content_candidates(relation_to_shelf);
+        CREATE INDEX IF NOT EXISTS idx_candidates_source ON content_candidates(source_type);
+        CREATE INDEX IF NOT EXISTS idx_candidates_defer ON content_candidates(defer_until);
+        CREATE INDEX IF NOT EXISTS idx_candidates_promoted_card ON content_candidates(promoted_card_id);
         """)
 
         # Lightweight migrations for existing databases
@@ -241,11 +293,13 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             conn.execute("ALTER TABLE board_games ADD COLUMN is_expansion INTEGER NOT NULL DEFAULT 0")
         if "bgg_subtype" not in game_cols:
             conn.execute("ALTER TABLE board_games ADD COLUMN bgg_subtype TEXT")
+        if "user_rating" not in game_cols:
+            conn.execute("ALTER TABLE board_games ADD COLUMN user_rating REAL")
 
         card_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kanban_cards)").fetchall()}
         if "game_ref" not in card_cols:
             conn.execute("ALTER TABLE kanban_cards ADD COLUMN game_ref TEXT")
-        for col in ("content_angle", "angle_ref"):
+        for col in ("content_angle", "angle_ref", "media_format", "recommended_format", "graphic_hook"):
             if col not in card_cols:
                 conn.execute(f"ALTER TABLE kanban_cards ADD COLUMN {col} TEXT")
 
@@ -377,11 +431,11 @@ def upsert_board_game(game: BoardGame, db_path: Path | str = DEFAULT_DB_PATH) ->
         conn.execute("""
         INSERT INTO board_games (
             id, name, year_published, image_url, image_local_path, thumbnail_url,
-            min_players, max_players, playing_time, rating_avg, rating_std, weight,
+            min_players, max_players, playing_time, rating_avg, user_rating, rating_std, weight,
             users_rated, categories, mechanics, publishers, description, is_expansion, bgg_subtype, last_posted_at, cached_at
         ) VALUES (
             :id, :name, :year_published, :image_url, :image_local_path, :thumbnail_url,
-            :min_players, :max_players, :playing_time, :rating_avg, :rating_std, :weight,
+            :min_players, :max_players, :playing_time, :rating_avg, :user_rating, :rating_std, :weight,
             :users_rated, :categories, :mechanics, :publishers, :description, :is_expansion, :bgg_subtype, :last_posted_at, :cached_at
         ) ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
@@ -393,6 +447,7 @@ def upsert_board_game(game: BoardGame, db_path: Path | str = DEFAULT_DB_PATH) ->
             max_players = coalesce(excluded.max_players, board_games.max_players),
             playing_time = coalesce(excluded.playing_time, board_games.playing_time),
             rating_avg = coalesce(excluded.rating_avg, board_games.rating_avg),
+            user_rating = coalesce(excluded.user_rating, board_games.user_rating),
             rating_std = coalesce(excluded.rating_std, board_games.rating_std),
             weight = coalesce(excluded.weight, board_games.weight),
             users_rated = coalesce(excluded.users_rated, board_games.users_rated),
@@ -423,6 +478,7 @@ def upsert_board_game(game: BoardGame, db_path: Path | str = DEFAULT_DB_PATH) ->
             "max_players": game.max_players,
             "playing_time": game.playing_time,
             "rating_avg": game.rating_avg,
+            "user_rating": game.user_rating,
             "rating_std": game.rating_std,
             "weight": game.weight,
             "users_rated": game.users_rated,
@@ -507,9 +563,9 @@ def create_card(card_in: KanbanCardCreate, db_path: Path | str = DEFAULT_DB_PATH
         next_order = row["next_order"] if row else 0
 
         conn.execute("""
-        INSERT INTO kanban_cards (id, title, status, column_order, board_game_id, content_angle, angle_ref, scheduled_for, postpone_count, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-        """, (card_id, card_in.title, card_in.status, next_order, card_in.board_game_id, card_in.content_angle, card_in.angle_ref, card_in.scheduled_for, now, now))
+        INSERT INTO kanban_cards (id, title, status, column_order, board_game_id, content_angle, angle_ref, media_format, recommended_format, graphic_hook, scheduled_for, postpone_count, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        """, (card_id, card_in.title, card_in.status, next_order, card_in.board_game_id, card_in.content_angle, card_in.angle_ref, card_in.media_format, card_in.recommended_format, card_in.graphic_hook, card_in.scheduled_for, now, now))
 
     return get_card(card_id, db_path=db_path)  # type: ignore
 
@@ -1287,6 +1343,371 @@ def list_populated_idea_refs(db_path: Path | str = DEFAULT_DB_PATH) -> set:
             "JOIN kanban_cards k ON s.kanban_card_id = k.id"
         ).fetchall()
         return {r["id"] for r in rows}
+
+
+# ==========================================
+# Content candidates (editorial inbox)
+# ==========================================
+
+_CANDIDATE_TERMINAL_STATUSES = {"promoted", "rejected", "expired"}
+
+
+def _serialize_evidence(items: List[Any]) -> str:
+    serialized = []
+    for item in items or []:
+        if hasattr(item, "model_dump"):
+            serialized.append(item.model_dump())
+        elif isinstance(item, dict):
+            serialized.append(item)
+        elif isinstance(item, str) and item.strip():
+            serialized.append({"text": item.strip(), "url": None, "source_label": None})
+    return json.dumps(serialized, ensure_ascii=False)
+
+
+def _row_to_candidate(row: sqlite3.Row) -> ContentCandidate:
+    data = dict(row)
+    data["evidence_items"] = data.pop("evidence_json", "[]")
+    data["shelf_context"] = data.pop("shelf_context_json", "{}")
+    return ContentCandidate(**data)
+
+
+def _candidate_insert_values(candidate: ContentCandidate) -> Dict[str, Any]:
+    data = candidate.model_dump()
+    data["evidence_json"] = _serialize_evidence(candidate.evidence_items)
+    data["shelf_context_json"] = json.dumps(candidate.shelf_context or {}, ensure_ascii=False)
+    data.pop("evidence_items", None)
+    data.pop("shelf_context", None)
+    return data
+
+
+def get_candidate(candidate_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> Optional[ContentCandidate]:
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM content_candidates WHERE id = ?", (candidate_id,)).fetchone()
+        return _row_to_candidate(row) if row else None
+
+
+def get_candidate_by_dedupe_key(dedupe_key: str, db_path: Path | str = DEFAULT_DB_PATH) -> Optional[ContentCandidate]:
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM content_candidates WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
+        return _row_to_candidate(row) if row else None
+
+
+def get_candidate_by_promoted_card_id(card_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> Optional[ContentCandidate]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM content_candidates WHERE promoted_card_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (card_id,),
+        ).fetchone()
+        return _row_to_candidate(row) if row else None
+
+
+def canonicalize_source_url(url: Optional[str]) -> Optional[str]:
+    """Canonical URL identity for deterministic candidate dedupe."""
+    if not url:
+        return None
+    try:
+        parsed = urlparse(url.strip())
+        if not parsed.netloc:
+            return url.strip()[:1000]
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if (scheme == "https" and host.endswith(":443")) or (scheme == "http" and host.endswith(":80")):
+            host = host.rsplit(":", 1)[0]
+        path = re.sub(r"/{2,}", "/", parsed.path or "/")
+        if path != "/":
+            path = path.rstrip("/") or "/"
+        ignored = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"}
+        query_items = sorted(
+            (key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if key.lower() not in ignored
+        )
+        query = urlencode(query_items, doseq=True)
+        return urlunparse((scheme, host, path, "", query, ""))[:1000]
+    except Exception:
+        return url.strip()[:1000]
+
+
+def upsert_candidate(
+    candidate: ContentCandidate,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> tuple[ContentCandidate, bool]:
+    """
+    Inserts a candidate or refreshes ingestion-owned fields on an existing one.
+    Editorial decision fields, status, media_format and identity are never
+    overwritten by a later ingestion run.
+    """
+    now = utc_now_iso()
+    candidate = candidate.model_copy(update={"source_url": canonicalize_source_url(candidate.source_url)})
+    values = _candidate_insert_values(candidate)
+    with db_session(db_path) as conn:
+        identity_clauses = ["dedupe_key = ?", "(source_type = ? AND source_ref = ?)"]
+        identity_params: List[Any] = [candidate.dedupe_key, candidate.source_type, candidate.source_ref]
+        if candidate.source_url:
+            identity_clauses.append("(source_url IS NOT NULL AND source_url != '' AND source_url = ?)")
+            identity_params.append(candidate.source_url)
+        existing = conn.execute(
+            f"SELECT id FROM content_candidates WHERE {' OR '.join(identity_clauses)} ORDER BY created_at ASC LIMIT 1",
+            identity_params,
+        ).fetchone()
+        if not existing:
+            values["created_at"] = candidate.created_at or now
+            values["updated_at"] = now
+            columns = list(values.keys())
+            conn.execute(
+                f"INSERT INTO content_candidates ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                [values[col] for col in columns],
+            )
+            candidate_id = candidate.id
+            created = True
+        else:
+            candidate_id = existing["id"]
+            ingestion_fields = (
+                "source_type", "source_ref", "source_url", "title", "evidence_json",
+                "game_id", "game_name", "relation_to_shelf", "suggested_angle",
+                "urgency", "confidence_score", "novelty", "editorial_priority",
+                "time_sensitivity", "media_availability", "source_format_hint",
+                "shelf_context_json", "cluster_id", "source_published_at",
+                "last_verified_at", "expires_at",
+            )
+            assignments = ", ".join(f"{field} = ?" for field in ingestion_fields)
+            conn.execute(
+                f"UPDATE content_candidates SET {assignments}, updated_at = ? WHERE id = ?",
+                [values[field] for field in ingestion_fields] + [now, candidate_id],
+            )
+            created = False
+    refreshed = get_candidate(candidate_id, db_path=db_path)
+    if refreshed is None:
+        raise RuntimeError("Candidate upsert failed to persist")
+    return refreshed, created
+
+
+def update_candidate_fields(
+    candidate_id: str,
+    updates: Dict[str, Any],
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[ContentCandidate]:
+    if not updates:
+        return get_candidate(candidate_id, db_path=db_path)
+    mapped = dict(updates)
+    if "evidence_items" in mapped:
+        mapped["evidence_json"] = _serialize_evidence(mapped.pop("evidence_items"))
+    if "shelf_context" in mapped:
+        mapped["shelf_context_json"] = json.dumps(mapped.pop("shelf_context") or {}, ensure_ascii=False)
+    mapped["updated_at"] = utc_now_iso()
+    clauses = [f"{key} = :{key}" for key in mapped]
+    params = dict(mapped)
+    params["id"] = candidate_id
+    with db_session(db_path) as conn:
+        conn.execute(
+            f"UPDATE content_candidates SET {', '.join(clauses)} WHERE id = :id",
+            params,
+        )
+    return get_candidate(candidate_id, db_path=db_path)
+
+
+def refresh_candidate_states(db_path: Path | str = DEFAULT_DB_PATH) -> None:
+    """Returns due deferred candidates to the inbox and expires stale fresh signals."""
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE content_candidates
+            SET status = 'new', defer_until = NULL, updated_at = ?
+            WHERE status = 'deferred' AND defer_until IS NOT NULL AND defer_until <= ?
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            UPDATE content_candidates
+            SET status = 'new', evidence_owner = NULL, evidence_due_at = NULL, updated_at = ?
+            WHERE status = 'needs_evidence' AND evidence_due_at IS NOT NULL AND evidence_due_at <= ?
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            UPDATE content_candidates
+            SET status = 'expired', updated_at = ?
+            WHERE status IN ('new', 'triaged', 'needs_evidence')
+              AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (now, now),
+        )
+
+
+def list_candidates(
+    status: Optional[str] = None,
+    relation_to_shelf: Optional[str] = None,
+    source_type: Optional[str] = None,
+    time_sensitivity: Optional[str] = None,
+    due_only: bool = False,
+    limit: int = 100,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> List[ContentCandidate]:
+    refresh_candidate_states(db_path=db_path)
+    clauses: List[str] = []
+    params: List[Any] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if relation_to_shelf:
+        clauses.append("relation_to_shelf = ?")
+        params.append(relation_to_shelf)
+    if source_type:
+        clauses.append("source_type = ?")
+        params.append(source_type)
+    if time_sensitivity:
+        clauses.append("time_sensitivity = ?")
+        params.append(time_sensitivity)
+    if due_only:
+        now = utc_now_iso()
+        clauses.append(
+            "(status IN ('new', 'triaged') "
+            "OR (status = 'deferred' AND (defer_until IS NULL OR defer_until <= ?)) "
+            "OR (status = 'needs_evidence' AND evidence_due_at IS NOT NULL AND evidence_due_at <= ?))"
+        )
+        params.extend([now, now])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit or 100), 500)))
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM content_candidates {where} ORDER BY datetime(created_at) ASC, created_at ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_row_to_candidate(row) for row in rows]
+
+
+def list_candidate_refs_by_statuses(statuses: set[str], db_path: Path | str = DEFAULT_DB_PATH) -> set[str]:
+    if not statuses:
+        return set()
+    placeholders = ",".join("?" for _ in statuses)
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT DISTINCT source_ref FROM content_candidates WHERE status IN ({placeholders})",
+            list(statuses),
+        ).fetchall()
+        return {row["source_ref"] for row in rows if row["source_ref"]}
+
+
+def count_new_candidates_older_than(hours: int = 48, db_path: Path | str = DEFAULT_DB_PATH) -> int:
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM content_candidates WHERE status = 'new' AND created_at <= ?",
+            (cutoff,),
+        ).fetchone()
+        return int(row["n"] if row else 0)
+
+
+def list_campaign_candidates_due_within(days: int = 7, db_path: Path | str = DEFAULT_DB_PATH) -> List[ContentCandidate]:
+    now = datetime.now(timezone.utc)
+    horizon = (now + timedelta(days=days)).isoformat()
+    now_iso = now.isoformat()
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM content_candidates
+            WHERE source_type = 'crowdfunding'
+              AND status IN ('new', 'triaged', 'deferred', 'needs_evidence')
+              AND expires_at IS NOT NULL
+              AND expires_at >= ? AND expires_at <= ?
+            ORDER BY expires_at ASC
+            """,
+            (now_iso, horizon),
+        ).fetchall()
+        return [_row_to_candidate(row) for row in rows]
+
+
+def list_recent_published_posts(limit: int = 14, db_path: Path | str = DEFAULT_DB_PATH) -> List[Post]:
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM posts WHERE published_at IS NOT NULL ORDER BY datetime(published_at) DESC LIMIT ?",
+            (max(1, min(int(limit or 14), 100)),),
+        ).fetchall()
+        return [_row_to_post(row) for row in rows]
+
+
+def promote_candidate_to_card(
+    candidate_id: str,
+    *,
+    title: str,
+    board_game_id: Optional[str],
+    content_angle: Optional[str],
+    angle_ref: Optional[str],
+    media_format: str,
+    recommended_format: Optional[str],
+    graphic_hook: Optional[str],
+    draft_notes: Optional[str],
+    publish_targets: List[str],
+    decided_by: str,
+    decision_note: Optional[str] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> tuple[KanbanCard, Post, ContentCandidate]:
+    """Atomically materializes a candidate as card+post and marks it promoted."""
+    now = utc_now_iso()
+    card_id = uuid4().hex
+    post_id = uuid4().hex
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM content_candidates WHERE id = ?", (candidate_id,)).fetchone()
+        if not row:
+            raise ValueError("candidate_not_found")
+        existing = _row_to_candidate(row)
+        if existing.status == "promoted" or existing.promoted_card_id:
+            raise ValueError("candidate_already_promoted")
+        if existing.status in {"rejected", "expired"}:
+            raise ValueError("candidate_terminal")
+
+        order_row = conn.execute(
+            "SELECT coalesce(MAX(column_order), -1) + 1 AS next_order FROM kanban_cards WHERE status = 'ideas'"
+        ).fetchone()
+        next_order = order_row["next_order"] if order_row else 0
+        conn.execute(
+            """
+            INSERT INTO kanban_cards (
+                id, title, status, column_order, board_game_id, content_angle, angle_ref,
+                media_format, recommended_format, graphic_hook, scheduled_for, postpone_count, created_at, updated_at
+            ) VALUES (?, ?, 'ideas', ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+            """,
+            (
+                card_id, title, next_order, board_game_id, content_angle, angle_ref,
+                media_format, recommended_format, graphic_hook, now, now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO posts (
+                id, kanban_card_id, platform, publish_targets, caption, draft_notes, generated_caption,
+                hook_type, media_paths, thumbnail_url, is_approved, published_at,
+                bgg_hotness_rank, is_test, created_at, updated_at
+            ) VALUES (?, ?, 'instagram', ?, NULL, ?, NULL, NULL, '[]', NULL, 0, NULL, NULL, 0, ?, ?)
+            """,
+            (post_id, card_id, json.dumps(publish_targets, ensure_ascii=False), draft_notes, now, now),
+        )
+        cursor = conn.execute(
+            """
+            UPDATE content_candidates
+            SET status = 'promoted', promoted_card_id = ?, decided_by = ?, decided_at = ?,
+                decision_note = ?, media_format = ?, defer_until = NULL,
+                evidence_request = NULL, evidence_owner = NULL, evidence_due_at = NULL,
+                rejection_reason = NULL, updated_at = ?
+            WHERE id = ?
+              AND promoted_card_id IS NULL
+              AND status NOT IN ('promoted', 'rejected', 'expired')
+            """,
+            (card_id, decided_by, now, decision_note, media_format, now, candidate_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("candidate_already_promoted")
+
+    card = get_card(card_id, db_path=db_path)
+    post = get_post(post_id, db_path=db_path)
+    candidate = get_candidate(candidate_id, db_path=db_path)
+    if not card or not post or not candidate:
+        raise RuntimeError("Candidate promotion failed to persist")
+    return card, post, candidate
 
 
 def list_shelf_summaries(db_path: Path | str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:

@@ -598,7 +598,7 @@ def test_api_radar_merges_external_sources_and_dedups(client, monkeypatch):
     # high urgency sorts first
     assert ideas[0]["trigger_type"] == "crowdfunding_alert"
 
-    # Populate -> cards created for both (idea_ids keeps real shelf gems out)
+    # Populate -> candidates created for both (idea_ids keeps real shelf gems out)
     pop = client.post("/api/radar/populate-ideas", json={
         "count": 50, "idea_ids": ["idea_rss_t1", "idea_gf_t1"],
     })
@@ -606,16 +606,20 @@ def test_api_radar_merges_external_sources_and_dedups(client, monkeypatch):
     created = pop.json()["created"]
     try:
         assert len(created) == 2
+        assert all("card_id" not in item for item in created)
 
-        # Same sources again -> populated source_refs never resurface
-        res2 = client.get("/api/radar/proposals?count=50")
-        assert res2.status_code == 200
-        ids2 = {i["id"] for i in res2.json()["suggested_ideas"]}
-        assert "idea_rss_t1" not in ids2
-        assert "idea_gf_t1" not in ids2
+        # Re-ingesting the same sources updates candidates deterministically.
+        pop2 = client.post("/api/radar/populate-ideas", json={
+            "count": 50, "idea_ids": ["idea_rss_t1", "idea_gf_t1"],
+        })
+        assert pop2.status_code == 200
+        assert pop2.json()["created"] == []
+        assert len(pop2.json()["updated"]) == 2
     finally:
-        for item in created:
-            client.delete(f"/api/kanban/{item['card_id']}")
+        from core.db import db_session
+        with db_session() as conn:
+            for item in created:
+                conn.execute("DELETE FROM content_candidates WHERE id = ?", (item["candidate_id"],))
 
 
 def test_api_signatures_endpoints(client):

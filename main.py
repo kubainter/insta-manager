@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 from uuid import uuid4
@@ -44,7 +44,9 @@ from core.db import (
     append_post_audit_event,
     append_security_audit_event,
     approve_persona_brief,
+    canonicalize_source_url,
     claim_post_for_publish,
+    count_new_candidates_older_than,
     count_pending_suggestions,
     count_recent_publishes,
     create_card,
@@ -60,6 +62,8 @@ from core.db import (
     get_active_persona_version,
     get_approved_brief_for_version,
     get_board_game,
+    get_candidate,
+    get_candidate_by_promoted_card_id,
     get_card,
     get_game_memory,
     get_latest_approved_brief,
@@ -73,25 +77,29 @@ from core.db import (
     get_signature,
     init_db,
     list_board_games,
+    list_campaign_candidates_due_within,
+    list_candidate_refs_by_statuses,
+    list_candidates,
     list_cards,
     list_persona_briefs,
     list_persona_suggestions,
     list_persona_versions,
-    list_populated_idea_refs,
     list_post_audit_events,
     list_publishers,
+    list_recent_published_posts,
     list_security_audit_events,
     list_shelf_summaries,
     list_signatures,
     move_card,
     persona_version_count,
     postpone_card,
-    record_idea_suggestion,
+    promote_candidate_to_card,
     rollback_persona_to,
     search_board_games,
     set_post_publish_error,
     set_post_schedule,
     set_signature_default,
+    update_candidate_fields,
     update_card,
     update_game_last_posted,
     update_post,
@@ -100,6 +108,7 @@ from core.db import (
     update_signature,
     update_suggestion_status,
     upsert_board_game,
+    upsert_candidate,
     upsert_publisher_map,
     verify_publisher,
 )
@@ -108,7 +117,10 @@ from core.models import (
     IG_CAPTION_MAX_CHARS,
     IG_HASHTAG_MAX,
     BoardGame,
+    CandidateDecision,
     ContentAngle,
+    ContentCandidate,
+    EvidenceItem,
     HookVariant,
     KanbanCard,
     KanbanCardCreate,
@@ -748,6 +760,9 @@ def card_to_full_dict(card: KanbanCard) -> Dict[str, Any]:
     post_dict = post.model_dump()
     post_dict["publish_issues"] = validate_publishable(post)
     c_dict["post"] = post_dict
+    source_candidate = get_candidate_by_promoted_card_id(card.id)
+    if source_candidate:
+        c_dict["source_candidate"] = source_candidate.model_dump()
     return c_dict
 
 
@@ -1589,8 +1604,142 @@ TRIGGER_TO_ANGLE: Dict[str, str] = {
     "community_activity": "NEWS_REACTION",
     "crowdfunding_alert": "CROWDFUNDING_PICK",
     "forum_hot": "CRITICAL_PERSPECTIVE",
-    "solo_community": "CRITICAL_PERSPECTIVE",
+    "solo_community_trend": "CRITICAL_PERSPECTIVE",
 }
+
+TRIGGER_TO_SOURCE_TYPE: Dict[str, str] = {
+    "bgg_hotness_surge": "bgg_hotness",
+    "shelf_neglected_gem": "shelf_activity",
+    "anniversary_or_expansion": "shelf_activity",
+    "solo_community_trend": "solo_community",
+    "publisher_news": "publisher_news",
+    "crowdfunding_alert": "crowdfunding",
+    "community_activity": "community_activity",
+    "forum_hot": "forum_discussion",
+}
+
+CANDIDATE_PRIORITY_BY_URGENCY = {"high": 80, "medium": 50, "low": 20}
+CANDIDATE_EXPIRY_BY_SENSITIVITY = {"urgent_48h": 2, "timely_7d": 7, "evergreen": 30}
+_URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
+
+
+def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _iso_or_400(value: str, field_name: str) -> str:
+    parsed = _parse_iso_datetime(value)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail=f"{field_name} musi być datą ISO 8601.")
+    return parsed.isoformat()
+
+
+def _extract_urls(text: str) -> List[str]:
+    return [match.group(0).rstrip(".,;") for match in _URL_RE.finditer(text or "")]
+
+
+def _evidence_items_from_idea(idea: IdeaSuggestion) -> tuple[List[EvidenceItem], Optional[str]]:
+    items: List[EvidenceItem] = []
+    seen = set()
+    first_url: Optional[str] = None
+    for label, text in (("reasoning", idea.reasoning), ("brief", idea.starter_notes)):
+        for raw_line in (text or "").splitlines():
+            line = raw_line.strip(" -\t")
+            if not line:
+                continue
+            urls = _extract_urls(line)
+            if urls and first_url is None:
+                first_url = urls[0]
+            key = (line[:240], urls[0] if urls else None)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(EvidenceItem(text=line[:1000], url=urls[0] if urls else None, source_label=label))
+            if len(items) >= 6:
+                return items, first_url
+    return items, first_url
+
+
+def _shelf_context_for_game(game_id: Optional[str]) -> Dict[str, Any]:
+    if not game_id:
+        return {}
+    game = get_board_game(game_id)
+    if not game:
+        return {}
+    cooldown_until = None
+    last_posted = _parse_iso_datetime(game.last_posted_at)
+    if last_posted:
+        cooldown_until = (last_posted + timedelta(days=21)).isoformat()
+    return {
+        "user_rating": game.user_rating,
+        "plays_count": None,
+        "last_posted_at": game.last_posted_at,
+        "cooldown_until": cooldown_until,
+        "memory_available": bool(get_game_memory(game.id)),
+    }
+
+
+def _time_sensitivity_for_urgency(urgency: str) -> str:
+    if urgency == "high":
+        return "urgent_48h"
+    if urgency == "medium":
+        return "timely_7d"
+    return "evergreen"
+
+
+def _idea_to_candidate(idea: IdeaSuggestion) -> ContentCandidate:
+    now = datetime.now(timezone.utc)
+    trigger = idea.trigger_type
+    source_type = TRIGGER_TO_SOURCE_TYPE.get(trigger, "community_activity")
+    if trigger == "forum_hot" and idea.urgency == "high":
+        source_type = "forum_drama"
+    evidence_items, source_url = _evidence_items_from_idea(idea)
+    sensitivity = _time_sensitivity_for_urgency(idea.urgency)
+    expiry_days = CANDIDATE_EXPIRY_BY_SENSITIVITY[sensitivity]
+    days_match = re.search(r"zosta\w*\s+(\d+)\s+(?:dni|dzień)", idea.starter_notes or "", flags=re.IGNORECASE)
+    if source_type == "crowdfunding" and days_match:
+        expiry_days = max(1, min(int(days_match.group(1)), 30))
+    expires_at = (now + timedelta(days=expiry_days)).isoformat()
+    relation = "owned" if idea.game_id else "external"
+    if source_type == "fan_scenario" and relation == "external":
+        relation = "adjacent"
+    source_ref = (idea.source_ref or idea.id or idea.suggested_title).strip()
+    canonical_url = canonicalize_source_url(source_url)
+    normalized_ref = re.sub(r"\s+", " ", source_ref.lower()).strip()
+    dedupe_identity = canonical_url or normalized_ref
+    dedupe_seed = f"{source_type}|{dedupe_identity}"
+    dedupe_key = hashlib.sha256(dedupe_seed.encode("utf-8")).hexdigest()
+    media_availability = "needs_capture" if relation == "owned" else "external_only"
+    if source_type == "crowdfunding":
+        media_availability = "cover_only"
+    return ContentCandidate(
+        source_type=source_type,  # type: ignore[arg-type]
+        source_ref=source_ref[:1000],
+        source_url=canonical_url,
+        title=idea.suggested_title[:300],
+        evidence_items=evidence_items,
+        game_id=idea.game_id or None,
+        game_name=idea.game_name or None,
+        relation_to_shelf=relation,  # type: ignore[arg-type]
+        suggested_angle=TRIGGER_TO_ANGLE.get(trigger),  # type: ignore[arg-type]
+        urgency=idea.urgency,
+        confidence_score=idea.confidence_score,
+        novelty=0.75 if relation == "external" else 0.45,
+        editorial_priority=CANDIDATE_PRIORITY_BY_URGENCY.get(idea.urgency, 50),
+        time_sensitivity=sensitivity,  # type: ignore[arg-type]
+        media_availability=media_availability,  # type: ignore[arg-type]
+        shelf_context=_shelf_context_for_game(idea.game_id or None),
+        dedupe_key=dedupe_key,
+        source_published_at=None,
+        last_verified_at=now.isoformat(),
+        expires_at=expires_at,
+    )
 
 
 async def _gather_radar_ideas(count: int):
@@ -1661,10 +1810,12 @@ async def _gather_radar_ideas(count: int):
                     game_name=game_name,
                     suggested_title=t.title,
                     starter_notes=notes,
-                    trigger_type="forum_hot",
+                    trigger_type="solo_community_trend" if t.category == "SOLO" else "forum_hot",
                     reasoning=(
                         f"Wątek {t.category} na forum ({t.forum_name})"
                         + (f" — dotyczy gry z półki: {game_name}." if game_id else ".")
+                        + (f"\nFragment: {t.summary_snippet[:500]}" if getattr(t, "summary_snippet", None) else "")
+                        + (f"\nLink: {t.url}" if getattr(t, "url", None) else "")
                     ),
                     urgency="high" if t.category == "DRAMA" or t.is_drama else ("medium" if game_id else "low"),
                     confidence_score=0.9 if game_id else 0.7,
@@ -1676,8 +1827,11 @@ async def _gather_radar_ideas(count: int):
         forum_ideas = []
 
     merged = list(report.suggested_ideas) + rss_ideas + gf_ideas + ks_ideas + community_ideas + forum_ideas
-    populated = list_populated_idea_refs()
-    merged = [i for i in merged if (i.source_ref or i.id) not in populated]
+    blocked_candidate_refs = list_candidate_refs_by_statuses({"promoted", "rejected", "expired"})
+    merged = [
+        i for i in merged
+        if (i.source_ref or i.id) not in blocked_candidate_refs
+    ]
     merged.sort(key=lambda i: (URGENCY_ORDER.get(i.urgency, 3), -(i.confidence_score or 0)))
 
     # Source diversity: no single trigger may occupy more than half the slots,
@@ -1699,12 +1853,6 @@ async def _gather_radar_ideas(count: int):
         i.starter_notes, _ = sanitize_llm_artifacts(i.starter_notes)
 
     report.suggested_ideas = top
-
-    for i in report.suggested_ideas:
-        record_idea_suggestion(
-            i.source_ref or i.id, i.game_id or None, i.game_name,
-            i.suggested_title, i.trigger_type,
-        )
     return report
 
 
@@ -1726,85 +1874,15 @@ async def _populate_ideas_core(
     client_ip: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Gathers radar proposals and injects them as KanbanCard records into the
-    'ideas' column. Skips duplicates (same title or same game already in an
-    active column, or a source_ref that already produced a live card).
-    Shared by the manual endpoint and the scheduler's auto-populate tick.
+    Backward-compatible manual radar trigger. Despite the historical endpoint
+    name, radar signals no longer materialize Kanban cards directly: they are
+    normalized into the editorial candidate inbox and only an explicit
+    candidate decision can promote one to a card.
     """
-    report = await _gather_radar_ideas(max(count, 1))
-
-    ideas = report.suggested_ideas
-    if idea_ids:
-        wanted = set(idea_ids)
-        ideas = [i for i in ideas if i.id in wanted]
-
-    existing = list_cards()
-    active_statuses = {"ideas", "preparing", "studio", "approved", "scheduled"}
-    existing_titles = {c.title.strip().lower() for c in existing}
-    existing_games = {
-        c.board_game_id for c in existing
-        if c.status in active_statuses and c.board_game_id
-    }
-    populated_refs = list_populated_idea_refs()
-
-    created, skipped = [], []
-    for idea in ideas:
-        ref = idea.source_ref or idea.id
-        if ref in populated_refs or idea.suggested_title.strip().lower() in existing_titles or (
-            idea.game_id and idea.game_id in existing_games
-        ):
-            skipped.append({"idea_id": idea.id, "game_name": idea.game_name, "reason": "duplicate"})
-            continue
-
-        angle = TRIGGER_TO_ANGLE.get(idea.trigger_type)
-        # angle_ref carries the referenced entity: 'gf:<slug>' for campaigns,
-        # 'bgg:<id>' for games. Other source_refs (rss:/hot:/thread:) are
-        # dedup keys only, not content references.
-        angle_ref = (
-            idea.source_ref
-            if idea.source_ref and idea.source_ref.split(":", 1)[0] in ("gf", "bgg", "ks")
-            else None
-        )
-        clean_title, _ = sanitize_llm_artifacts(idea.suggested_title)
-        clean_notes, _ = sanitize_llm_artifacts(idea.starter_notes)
-        card = create_card(KanbanCardCreate(
-            title=clean_title,
-            status="ideas",
-            board_game_id=idea.game_id or None,
-            content_angle=angle,
-            angle_ref=angle_ref if angle == "CROWDFUNDING_PICK" else None,
-        ))
-        post = create_post(PostCreate(
-            kanban_card_id=card.id,
-            platform="instagram",
-            draft_notes=clean_notes,
-            bgg_hotness_rank=idea.bgg_hotness_rank,
-        ))
-        append_post_audit_event(
-            post.id,
-            actor_role,
-            "card_created",
-            card_id=card.id,
-            changed_fields=list(AUDIT_TRACKED_FIELDS),
-            before_state={},
-            after_state=_audit_snapshot(post, card),
-            client_ip=client_ip,
-        )
-        record_idea_suggestion(
-            ref, idea.game_id or None, idea.game_name,
-            idea.suggested_title, idea.trigger_type, kanban_card_id=card.id,
-        )
-        created.append({"idea_id": idea.id, "card_id": card.id, "title": card.title})
-        existing_titles.add(idea.suggested_title.strip().lower())
-        if idea.game_id:
-            existing_games.add(idea.game_id)
-
-    return {
-        "created": created,
-        "skipped": skipped,
-        "proposals_total": len(report.suggested_ideas),
-    }
-
+    del actor_role, client_ip
+    result = await _ingest_candidates_core(count, idea_ids)
+    result["skipped"] = []
+    return result
 
 @app.post("/api/radar/populate-ideas")
 async def api_radar_populate_ideas(
@@ -1813,8 +1891,9 @@ async def api_radar_populate_ideas(
     actor: ActorContext = Depends(resolve_request_actor),
 ):
     """
-    Injects radar proposals directly as KanbanCard records into the 'ideas' column.
-    Skips duplicates (same title or same game already in an active column).
+    Manual compatibility trigger for radar discovery. Proposals are ingested
+    into content_candidates; they do not become Kanban cards until an explicit
+    editorial decision promotes them.
     """
     check_agent_llm_quota(actor)
     return await _populate_ideas_core(
@@ -1826,7 +1905,489 @@ async def api_radar_populate_ideas(
 
 
 # ============================================================
-# Autonomous idea radar — scheduler-driven populate (background)
+# Editorial candidate inbox
+# ============================================================
+
+class IngestCandidatesPayload(BaseModel):
+    idea_ids: Optional[List[str]] = None
+    count: int = 10
+
+
+async def _ingest_candidates_core(
+    count: int,
+    idea_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    report = await _gather_radar_ideas(max(count, len(idea_ids or []), 1))
+    ideas = report.suggested_ideas
+    if idea_ids:
+        wanted = set(idea_ids)
+        ideas = [idea for idea in ideas if idea.id in wanted]
+
+    by_dedupe: Dict[str, tuple[ContentCandidate, str]] = {}
+    for idea in ideas:
+        candidate = _idea_to_candidate(idea)
+        existing = by_dedupe.get(candidate.dedupe_key)
+        if existing is None or (candidate.editorial_priority, candidate.confidence_score) > (existing[0].editorial_priority, existing[0].confidence_score):
+            by_dedupe[candidate.dedupe_key] = (candidate, idea.id)
+
+    created: List[Dict[str, Any]] = []
+    updated: List[Dict[str, Any]] = []
+    for candidate, idea_id in by_dedupe.values():
+        stored, was_created = upsert_candidate(candidate)
+        item = {"candidate_id": stored.id, "idea_id": idea_id, "title": stored.title, "source_ref": stored.source_ref}
+        if was_created:
+            created.append(item)
+        else:
+            updated.append(item)
+
+    return {
+        "created": created,
+        "updated": updated,
+        "created_count": len(created),
+        "updated_count": len(updated),
+        "proposals_total": len(report.suggested_ideas),
+    }
+
+
+@app.post("/api/candidates/ingest")
+async def api_ingest_candidates(
+    payload: IngestCandidatesPayload,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    check_agent_llm_quota(actor)
+    return await _ingest_candidates_core(payload.count, payload.idea_ids)
+
+
+@app.get("/api/candidates")
+def api_list_candidates(
+    status: Optional[str] = None,
+    relation_to_shelf: Optional[str] = None,
+    source_type: Optional[str] = None,
+    time_sensitivity: Optional[str] = None,
+    due_only: bool = False,
+    limit: int = 100,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    del actor
+    candidates = list_candidates(
+        status=status,
+        relation_to_shelf=relation_to_shelf,
+        source_type=source_type,
+        time_sensitivity=time_sensitivity,
+        due_only=due_only,
+        limit=limit,
+    )
+    return {
+        "candidates": [candidate.model_dump() for candidate in candidates],
+        "count": len(candidates),
+    }
+
+
+@app.get("/api/candidates/{candidate_id}")
+def api_get_candidate(
+    candidate_id: str,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    del actor
+    candidate = get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    cluster = []
+    if candidate.cluster_id:
+        cluster = [
+            item.model_dump() for item in list_candidates(limit=500)
+            if item.cluster_id == candidate.cluster_id and item.id != candidate.id
+        ]
+    memory = None
+    if candidate.game_id:
+        memory = memory_prompt_payload(get_game_memory(candidate.game_id))
+    return {
+        **candidate.model_dump(),
+        "cluster_candidates": cluster,
+        "game_memory": memory,
+    }
+
+
+def _decision_common_fields(actor_role: str, note: Optional[str]) -> Dict[str, Any]:
+    clean_note, _ = sanitize_llm_artifacts(note or "")
+    return {
+        "decision_note": clean_note or None,
+        "decided_by": actor_role,
+        "decided_at": utc_now_iso(),
+    }
+
+
+def _merge_candidate_into(source: ContentCandidate, target: ContentCandidate, actor_role: str, note: Optional[str]) -> ContentCandidate:
+    existing_keys = {(item.text, item.url) for item in target.evidence_items}
+    merged_evidence = list(target.evidence_items)
+    for item in source.evidence_items:
+        key = (item.text, item.url)
+        if key not in existing_keys:
+            merged_evidence.append(item)
+            existing_keys.add(key)
+    merged_evidence.append(EvidenceItem(
+        text=f"Scalono dodatkowy sygnał: {source.title}",
+        url=source.source_url,
+        source_label=source.source_type,
+    ))
+    update_candidate_fields(target.id, {
+        "evidence_items": merged_evidence[:10],
+        "confidence_score": max(target.confidence_score, source.confidence_score),
+        "editorial_priority": max(target.editorial_priority, source.editorial_priority),
+        "last_verified_at": utc_now_iso(),
+    })
+    return update_candidate_fields(source.id, {
+        "status": "rejected",
+        "rejection_reason": "duplicate",
+        "merged_into_candidate_id": target.id,
+        **_decision_common_fields(actor_role, note),
+    }) or source
+
+
+def _relation_for_post(post: Post) -> str:
+    card = get_card(post.kanban_card_id)
+    candidate = get_candidate_by_promoted_card_id(card.id) if card else None
+    if candidate:
+        return candidate.relation_to_shelf
+    return "owned" if card and card.board_game_id else "external"
+
+
+def _latest_published_relation() -> Optional[str]:
+    recent = list_recent_published_posts(limit=1)
+    if not recent:
+        return None
+    return _relation_for_post(recent[0])
+
+
+def _apply_candidate_decision(
+    candidate: ContentCandidate,
+    payload: CandidateDecision,
+    actor_role: str,
+    client_ip: Optional[str] = None,
+) -> Dict[str, Any]:
+    action = payload.action
+    now_iso = utc_now_iso()
+
+    if candidate.status == "promoted" or candidate.promoted_card_id:
+        raise HTTPException(status_code=409, detail="Kandydat został już promowany do karty.")
+    if candidate.status in {"rejected", "expired"} and action != "merge":
+        raise HTTPException(status_code=409, detail="Kandydat jest w stanie końcowym.")
+
+    if action in {"promote", "promote_as_threads_only"}:
+        if candidate.relation_to_shelf == "external" and _latest_published_relation() == "external":
+            raise HTTPException(
+                status_code=409,
+                detail="Twarda reguła mixu: nie wolno wybrać dwóch tematów external pod rząd. Najpierw wybierz temat owned/adjacent albo odłóż kandydata.",
+            )
+        media_format = payload.media_format
+        if action == "promote_as_threads_only":
+            media_format = "threads_only"
+        if not media_format:
+            raise HTTPException(status_code=422, detail="Przy promote wymagane jest media_format: own_photo/template_radar/threads_only.")
+        recommended_format = payload.recommended_format or ("threads" if media_format == "threads_only" else "photo")
+        content_angle = payload.content_angle or candidate.suggested_angle
+        angle_ref = (
+            candidate.source_ref
+            if content_angle == "CROWDFUNDING_PICK" and candidate.source_ref.split(":", 1)[0] in ("gf", "ks")
+            else None
+        )
+        clean_hook, _ = sanitize_llm_artifacts(payload.graphic_hook or candidate.title)
+        clean_decision_note, _ = sanitize_llm_artifacts(payload.decision_note or "")
+        evidence_notes = "\n".join(item.text for item in candidate.evidence_items[:5] if item.text).strip()
+        if clean_decision_note:
+            evidence_notes = (evidence_notes + "\n\nDecyzja redakcyjna: " + clean_decision_note).strip()
+        publish_targets = ["threads"] if media_format == "threads_only" else ["instagram"]
+        clean_title, _ = sanitize_llm_artifacts(candidate.title)
+        try:
+            card, post, updated_candidate = promote_candidate_to_card(
+                candidate.id,
+                title=clean_title or candidate.title,
+                board_game_id=candidate.game_id,
+                content_angle=content_angle,
+                angle_ref=angle_ref,
+                media_format=media_format,
+                recommended_format=recommended_format,
+                graphic_hook=clean_hook or None,
+                draft_notes=evidence_notes or None,
+                publish_targets=publish_targets,
+                decided_by=actor_role,
+                decision_note=clean_decision_note or None,
+            )
+        except ValueError as exc:
+            detail = {
+                "candidate_not_found": "Candidate not found",
+                "candidate_already_promoted": "Kandydat został już promowany do karty.",
+                "candidate_terminal": "Kandydat jest w stanie końcowym.",
+            }.get(str(exc), str(exc))
+            raise HTTPException(status_code=409, detail=detail)
+        append_post_audit_event(
+            post.id,
+            actor_role,
+            "candidate_promoted",
+            card_id=card.id,
+            changed_fields=["card_status", "publish_targets", "draft_notes"],
+            before_state={},
+            after_state=_audit_snapshot(post, card),
+            client_ip=client_ip,
+        )
+        return {
+            "candidate": updated_candidate.model_dump(),
+            "card_id": card.id,
+            "post_id": post.id,
+            "action": action,
+        }
+
+    if action == "reject":
+        if not payload.rejection_reason:
+            raise HTTPException(status_code=422, detail="reject wymaga strukturalnego rejection_reason.")
+        updated = update_candidate_fields(candidate.id, {
+            "status": "rejected",
+            "rejection_reason": payload.rejection_reason,
+            "defer_until": None,
+            "evidence_request": None,
+            "evidence_owner": None,
+            "evidence_due_at": None,
+            **_decision_common_fields(actor_role, payload.decision_note),
+        })
+    elif action == "defer":
+        if not payload.defer_until:
+            raise HTTPException(status_code=422, detail="defer wymaga defer_until.")
+        defer_until = _iso_or_400(payload.defer_until, "defer_until")
+        if (_parse_iso_datetime(defer_until) or datetime.now(timezone.utc)) <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=422, detail="defer_until musi wskazywać przyszłość.")
+        updated = update_candidate_fields(candidate.id, {
+            "status": "deferred",
+            "defer_until": defer_until,
+            "evidence_request": None,
+            "evidence_owner": None,
+            "evidence_due_at": None,
+            "rejection_reason": None,
+            **_decision_common_fields(actor_role, payload.decision_note),
+        })
+    elif action == "needs_evidence":
+        if not (payload.evidence_request or "").strip():
+            raise HTTPException(status_code=422, detail="needs_evidence wymaga evidence_request.")
+        due_at = _iso_or_400(payload.evidence_due_at, "evidence_due_at") if payload.evidence_due_at else (
+            datetime.now(timezone.utc) + timedelta(hours=48)
+        ).isoformat()
+        updated = update_candidate_fields(candidate.id, {
+            "status": "needs_evidence",
+            "evidence_request": payload.evidence_request.strip(),
+            "evidence_owner": payload.evidence_owner or "system",
+            "evidence_due_at": due_at,
+            "defer_until": None,
+            "rejection_reason": None,
+            **_decision_common_fields(actor_role, payload.decision_note),
+        })
+    elif action == "merge":
+        if not payload.target_candidate_id:
+            raise HTTPException(status_code=422, detail="merge wymaga target_candidate_id.")
+        if payload.target_candidate_id == candidate.id:
+            raise HTTPException(status_code=422, detail="Nie można scalić kandydata samego ze sobą.")
+        target = get_candidate(payload.target_candidate_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="Target candidate not found")
+        if target.status in {"rejected", "expired", "promoted"}:
+            raise HTTPException(status_code=409, detail="Docelowy kandydat jest w stanie końcowym.")
+        updated = _merge_candidate_into(candidate, target, actor_role, payload.decision_note)
+    else:
+        raise HTTPException(status_code=422, detail="Nieznana akcja decyzji redakcyjnej.")
+
+    return {
+        "candidate": (updated.model_dump() if updated else candidate.model_dump()),
+        "action": action,
+        "decided_at": now_iso,
+    }
+
+
+def _audit_candidate_decision(
+    actor: ActorContext,
+    candidate_id: str,
+    payload: CandidateDecision,
+    result: Dict[str, Any],
+    client_ip: Optional[str],
+) -> None:
+    """Persist decision metadata without copying editorial prose into the security log."""
+    metadata: Dict[str, Any] = {"decision_action": payload.action}
+    for key in ("media_format", "recommended_format", "rejection_reason", "target_candidate_id"):
+        value = getattr(payload, key, None)
+        if value:
+            metadata[key] = value
+    for key in ("card_id", "post_id"):
+        if result.get(key):
+            metadata[key] = result[key]
+    append_security_audit_event(
+        actor.role,
+        "candidate_decision",
+        auth_method=actor.auth_method,
+        object_type="content_candidate",
+        object_ref=candidate_id,
+        client_ip=client_ip,
+        metadata=metadata,
+    )
+
+
+@app.post("/api/candidates/{candidate_id}/decide")
+def api_decide_candidate(
+    candidate_id: str,
+    payload: CandidateDecision,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    candidate = get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    idem_key = _extract_idempotency_key(request)
+    scope_key = None
+    payload_hash = ""
+    if idem_key:
+        payload_hash = hashlib.sha256(
+            json.dumps(payload.model_dump(), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        scope_key = (actor.role, f"POST:/api/candidates/{candidate_id}/decide", idem_key)
+        cached = idempotency_store.lookup(scope_key, payload_hash)
+        if cached is not None:
+            return JSONResponse(cached, headers={"X-Idempotent-Replay": "true"})
+
+    client_ip = get_client_ip(request)
+    result = _apply_candidate_decision(candidate, payload, actor.role, client_ip=client_ip)
+    _audit_candidate_decision(actor, candidate_id, payload, result, client_ip)
+    if scope_key is not None:
+        idempotency_store.store(scope_key, payload_hash, result)
+    return result
+
+
+class BatchCandidateDecisionPayload(BaseModel):
+    candidate_ids: List[str] = Field(min_length=1, max_length=100)
+    decision: CandidateDecision
+
+
+@app.post("/api/candidates/batch-decide")
+def api_batch_decide_candidates(
+    payload: BatchCandidateDecisionPayload,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    if payload.decision.action not in {"reject", "defer", "needs_evidence"}:
+        raise HTTPException(status_code=422, detail="batch-decide obsługuje wyłącznie reject/defer/needs_evidence.")
+
+    idem_key = _extract_idempotency_key(request)
+    scope_key = None
+    payload_hash = ""
+    if idem_key:
+        payload_hash = hashlib.sha256(
+            json.dumps(payload.model_dump(), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        scope_key = (actor.role, "POST:/api/candidates/batch-decide", idem_key)
+        cached = idempotency_store.lookup(scope_key, payload_hash)
+        if cached is not None:
+            return JSONResponse(cached, headers={"X-Idempotent-Replay": "true"})
+
+    results = []
+    client_ip = get_client_ip(request)
+    for candidate_id in payload.candidate_ids:
+        candidate = get_candidate(candidate_id)
+        if not candidate:
+            results.append({"candidate_id": candidate_id, "ok": False, "error": "not_found"})
+            continue
+        try:
+            result = _apply_candidate_decision(candidate, payload.decision, actor.role, client_ip=client_ip)
+            _audit_candidate_decision(actor, candidate_id, payload.decision, result, client_ip)
+            results.append({"candidate_id": candidate_id, "ok": True, "action": result["action"]})
+        except HTTPException as exc:
+            results.append({"candidate_id": candidate_id, "ok": False, "error": exc.detail})
+    response = {"results": results, "count": len(results)}
+    if scope_key is not None:
+        idempotency_store.store(scope_key, payload_hash, response)
+    return response
+
+
+@app.get("/api/editorial/context")
+def api_editorial_context(actor: ActorContext = Depends(resolve_request_actor)):
+    del actor
+    recent_posts = list_recent_published_posts(limit=14)
+    recent_items = []
+    for post in recent_posts:
+        card = get_card(post.kanban_card_id)
+        relation = _relation_for_post(post)
+        recommended = card.recommended_format if card else None
+        recent_items.append({
+            "post_id": post.id,
+            "card_id": post.kanban_card_id,
+            "title": card.title if card else None,
+            "relation_to_shelf": relation,
+            "recommended_format": recommended or ("threads" if set(post.publish_targets or []) == {"threads"} else "photo"),
+            "published_at": post.published_at,
+        })
+
+    mix_counts = {"owned": 0, "adjacent": 0, "external": 0}
+    for item in recent_items:
+        mix_counts[item["relation_to_shelf"]] = mix_counts.get(item["relation_to_shelf"], 0) + 1
+    external_streak = 0
+    for item in recent_items:
+        if item["relation_to_shelf"] == "external":
+            external_streak += 1
+        else:
+            break
+
+    caption_briefs = []
+    for post in recent_posts[:5]:
+        text = (post.caption or post.generated_caption or post.threads_caption or "").strip()
+        caption_briefs.append({
+            "post_id": post.id,
+            "published_at": post.published_at,
+            "opening": text[:220],
+        })
+
+    now = datetime.now(timezone.utc)
+    cooldowns = []
+    for game in list_board_games(limit=1000):
+        last_posted = _parse_iso_datetime(game.last_posted_at)
+        if not last_posted:
+            continue
+        cooldown_until = (last_posted + timedelta(days=21)).isoformat()
+        if (_parse_iso_datetime(cooldown_until) or now) > now:
+            cooldowns.append({
+                "game_id": game.id,
+                "game_name": game.name,
+                "last_posted_at": game.last_posted_at,
+                "cooldown_until": cooldown_until,
+            })
+
+    open_cards = {"ideas": 0, "preparing": 0, "studio": 0}
+    for card in list_cards():
+        if card.status in open_cards:
+            open_cards[card.status] += 1
+
+    campaigns = [
+        {
+            "candidate_id": candidate.id,
+            "title": candidate.title,
+            "source_url": candidate.source_url,
+            "deadline": candidate.expires_at,
+            "status": candidate.status,
+        }
+        for candidate in list_campaign_candidates_due_within(days=7)
+    ]
+
+    return {
+        "window_size": 14,
+        "mix_counts": mix_counts,
+        "mix_target": {"owned": [0.5, 0.6], "adjacent": [0.2, 0.3], "external": [0.15, 0.25]},
+        "hard_rules": {"never_two_external_in_a_row": True},
+        "external_streak": external_streak,
+        "recent_posts": recent_items,
+        "recent_caption_briefs": caption_briefs,
+        "active_campaigns_due_7d": campaigns,
+        "new_candidates_older_than_48h": count_new_candidates_older_than(hours=48),
+        "cooldowns": cooldowns,
+        "open_cards": open_cards,
+    }
+
+
+# ============================================================
+# Autonomous idea radar — scheduler-driven candidate ingestion (background)
 # ============================================================
 
 RADAR_AUTOPOPULATE_COUNT = int(os.getenv("RADAR_AUTOPOPULATE_COUNT", "4"))
@@ -1835,25 +2396,28 @@ RADAR_AUTOPOPULATE_MAX_PENDING = int(os.getenv("RADAR_AUTOPOPULATE_MAX_PENDING",
 
 async def _autopopulate_radar_ideas():
     """
-    Scheduler callback: periodically feeds the 'ideas' column without user
-    action. Backs off when the column already has RADAR_AUTOPOPULATE_MAX_PENDING
-    unprocessed cards so ideas never pile up unboundedly.
+    Scheduler callback: periodically feeds the editorial candidate inbox.
+    Radar signals no longer materialize Kanban cards directly — promotion is
+    an explicit agent-editor decision through /api/candidates/{id}/decide.
     """
-    pending = sum(1 for c in list_cards() if c.status == "ideas")
+    pending = sum(
+        len(list_candidates(status=status, limit=500))
+        for status in ("new", "triaged", "needs_evidence", "deferred")
+    )
     if pending >= RADAR_AUTOPOPULATE_MAX_PENDING:
         logger.info(
-            f"Radar auto-populate skipped: {pending} pending ideas "
+            f"Radar candidate ingestion skipped: {pending} pending candidates "
             f">= {RADAR_AUTOPOPULATE_MAX_PENDING}."
         )
         return None
-    res = await _populate_ideas_core(RADAR_AUTOPOPULATE_COUNT)
+    res = await _ingest_candidates_core(RADAR_AUTOPOPULATE_COUNT)
     created = res.get("created") or []
     if created:
         titles = "; ".join(c["title"] for c in created[:3])
-        logger.info(f"Radar auto-populate added {len(created)} idea card(s).")
+        logger.info(f"Radar candidate ingestion added {len(created)} candidate(s).")
         await send_alert(
-            f"📡 Insta Manager: radar dodał {len(created)} pomysł(ów) "
-            f"do kolumny Pomysły: {titles}"
+            f"📡 Insta Manager: radar dodał {len(created)} kandydat(ów) "
+            f"do inboxa redakcyjnego: {titles}"
         )
     return res
 
@@ -3579,6 +4143,71 @@ def _run_render_spotlight(payload: RenderSpotlightPayload) -> Dict[str, Any]:
 async def api_render_spotlight(payload: RenderSpotlightPayload):
     async with _RENDER_SEMAPHORE:
         return await asyncio.to_thread(_run_render_spotlight, payload)
+
+
+class RenderRadarPayload(BaseModel):
+    card_id: Optional[str] = None
+    game_id: Optional[str] = None
+    custom_title: Optional[str] = None
+    graphic_hook: Optional[str] = None
+    category: Optional[str] = None
+    high_res: bool = False
+
+
+RADAR_CATEGORY_LABELS = {
+    "crowdfunding": "KAMPANIA",
+    "forum_drama": "DRAMA",
+    "forum_discussion": "DYSKUSJA",
+    "solo_community": "SOLO",
+    "fan_scenario": "SCENARIUSZ",
+    "publisher_news": "NEWS",
+    "bgg_hotness": "HOTNESS",
+    "shelf_activity": "PÓŁKA",
+    "community_activity": "SPOŁECZNOŚĆ",
+}
+
+
+def _run_render_radar(payload: RenderRadarPayload) -> Dict[str, Any]:
+    card = get_card(payload.card_id) if payload.card_id else None
+    candidate = get_candidate_by_promoted_card_id(card.id) if card else None
+    game_id = payload.game_id or (card.board_game_id if card else None) or (candidate.game_id if candidate else None)
+    game = get_board_game(game_id) if game_id else None
+    title = (
+        (payload.custom_title or "").strip()
+        or (candidate.game_name if candidate and candidate.game_name else "")
+        or (card.title if card else "")
+    )
+    if not game and not title:
+        raise HTTPException(status_code=400, detail="Podaj game_id, card_id albo custom_title.")
+    hook = (payload.graphic_hook or "").strip() or (card.graphic_hook if card and card.graphic_hook else "") or title
+    if not hook:
+        raise HTTPException(status_code=400, detail="Brak graphic_hook do renderu Radar.")
+    category_key = (payload.category or "").strip() or (candidate.source_type if candidate else "") or "community_activity"
+    category = RADAR_CATEGORY_LABELS.get(category_key, category_key.upper())
+
+    rendered_pil = composer.render_radar(
+        hook_text=hook,
+        category_label=category,
+        game=game,
+        game_title=title,
+        high_res=payload.high_res,
+    )
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", (card.id if card else game.id if game else "custom"))[:40].strip("-") or "custom"
+    out_name = f"radar_{safe_id}_{int(datetime.now(timezone.utc).timestamp())}.png"
+    out_path = Path("assets/uploads") / out_name
+    rendered_pil.save(out_path, format="PNG")
+    return {
+        "render_url": f"/assets/uploads/{out_name}",
+        "render_path": str(out_path).replace("\\", "/"),
+        "category": category,
+        "graphic_hook": hook,
+    }
+
+
+@app.post("/api/render/radar")
+async def api_render_radar(payload: RenderRadarPayload):
+    async with _RENDER_SEMAPHORE:
+        return await asyncio.to_thread(_run_render_radar, payload)
 
 
 # ============================================================

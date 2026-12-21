@@ -291,13 +291,21 @@ class ThreadsPublisher:
         await self._sync_credentials_from_vault()
         if not self.is_configured:
             raise RuntimeError("Threads nie jest skonfigurowany.")
+        media = [m for m in (media or []) if m]
         urls, tokens = _resolve_public_urls(media)
-        if not urls:
-            raise RuntimeError("Cross-post Threads: brak mediów.")
         text = _truncate(text or caption, THREADS_TEXT_LIMIT)
+        if not urls and not text.strip():
+            raise RuntimeError("Cross-post Threads: brak tekstu i mediów.")
         try:
             async with httpx.AsyncClient(timeout=60) as cl:
-                if len(urls) > 1:
+                kind = "text"
+                if not urls:
+                    cid = await self._create_container(
+                        cl,
+                        media_type="TEXT",
+                        text=text,
+                    )
+                elif len(urls) > 1:
                     children = []
                     for m, u in zip(media, urls):
                         kind = MetaPublisher.media_kind(m)
@@ -311,6 +319,7 @@ class ThreadsPublisher:
                         cl, media_type="CAROUSEL", children=",".join(children),
                         text=text,
                     )
+                    kind = "carousel"
                 else:
                     kind = MetaPublisher.media_kind(media[0])
                     cid = await self._create_container(
@@ -319,7 +328,7 @@ class ThreadsPublisher:
                         **({"video_url": urls[0]} if kind == "video" else {"image_url": urls[0]}),
                         text=text,
                     )
-                if kind == "video" or len(urls) > 1:
+                if kind in {"video", "carousel"}:
                     await self._wait_container(cl, cid)
                 r = await cl.post(
                     f"{self.BASE}/{self.user_id}/threads_publish",

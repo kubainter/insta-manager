@@ -22,6 +22,7 @@ const app = createApp({
       { id: 'photo', label: 'Studio 4K' },
       { id: 'copy', label: 'Copywriter' },
       { id: 'shelf', label: 'Półka BGG' },
+      { id: 'candidates', label: 'Kandydaci' },
       { id: 'forum', label: 'Forum BGG' },
       { id: 'export', label: 'Eksport' },
     ];
@@ -457,7 +458,7 @@ const app = createApp({
     };
 
     const showEditCardModal = ref(false);
-    const editCardData = ref({ id: '', post_id: '', title: '', board_game_id: '', draft_notes: '' });
+    const editCardData = ref({ id: '', post_id: '', title: '', board_game_id: '', draft_notes: '', media_format: '', recommended_format: '', graphic_hook: '' });
 
     const openEditCardModal = (card) => {
       editCardData.value = {
@@ -465,7 +466,10 @@ const app = createApp({
         post_id: card.post ? card.post.id : '',
         title: card.title,
         board_game_id: card.board_game_id || '',
-        draft_notes: card.post ? (card.post.draft_notes || '') : ''
+        draft_notes: card.post ? (card.post.draft_notes || '') : '',
+        media_format: card.media_format || '',
+        recommended_format: card.recommended_format || '',
+        graphic_hook: card.graphic_hook || ''
       };
       showEditCardModal.value = true;
     };
@@ -481,7 +485,10 @@ const app = createApp({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             title: editCardData.value.title.trim(),
-            board_game_id: editCardData.value.board_game_id || null
+            board_game_id: editCardData.value.board_game_id || null,
+            media_format: editCardData.value.media_format || null,
+            recommended_format: editCardData.value.recommended_format || null,
+            graphic_hook: editCardData.value.graphic_hook.trim() || null
           })
         });
         if (editCardData.value.post_id) {
@@ -648,6 +655,13 @@ const app = createApp({
 
       // Content angle + VERSUS opponent (angle_ref='bgg:<id>' -> resolve snapshot)
       contentAngle.value = card.content_angle || '';
+      graphicHook.value = card.graphic_hook || '';
+      radarCategory.value = card.source_candidate?.source_type || 'community_activity';
+      if (card.media_format === 'template_radar') {
+        studioMode.value = 'radar';
+      } else if (card.media_format === 'own_photo') {
+        studioMode.value = 'feed';
+      }
       versusGame.value = null;
       versusQuery.value = '';
       versusResults.value = [];
@@ -695,9 +709,9 @@ const app = createApp({
         firstComment.value = card.post.first_comment || '';
         selectedHookVariant.value = card.post.hook_type || 'situational';
 
-        // thumbnail_url may be a spotlight render OR a processed feed photo —
-        // only restore the render view for actual spotlight_*.png files.
-        if (card.post.thumbnail_url && card.post.thumbnail_url.includes('spotlight_')) {
+        // thumbnail_url may be a render OR a processed feed photo — only
+        // restore the composition view for actual template renders.
+        if (card.post.thumbnail_url && (card.post.thumbnail_url.includes('spotlight_') || card.post.thumbnail_url.includes('radar_'))) {
           renderedSpotlightUrl.value = card.post.thumbnail_url;
         } else {
           renderedSpotlightUrl.value = '';
@@ -757,6 +771,189 @@ const app = createApp({
     };
 
     // ----------------------------------------------------
+    // TAB: CONTENT CANDIDATES / EDITORIAL INBOX
+    // ----------------------------------------------------
+    const candidates = ref([]);
+    const candidatesLoading = ref(false);
+    const selectedCandidateId = ref('');
+    const selectedCandidate = ref(null);
+    const editorialContext = ref(null);
+    const candidateFilters = ref({
+      status: '',
+      relation_to_shelf: '',
+      source_type: '',
+      time_sensitivity: '',
+      due_only: true,
+    });
+    const candidateDecision = ref({
+      action: 'promote',
+      content_angle: '',
+      recommended_format: 'photo',
+      media_format: 'own_photo',
+      graphic_hook: '',
+      rejection_reason: '',
+      decision_note: '',
+      defer_until: '',
+      evidence_request: '',
+      evidence_owner: 'system',
+      evidence_due_at: '',
+      target_candidate_id: '',
+    });
+    const candidateDecisionLoading = ref(false);
+    const mergeTargetCandidates = computed(() =>
+      candidates.value.filter((candidate) =>
+        candidate.id !== selectedCandidateId.value
+        && !['promoted', 'rejected', 'expired'].includes(candidate.status)
+      )
+    );
+
+    const candidateStatusLabels = {
+      new: 'Nowy', triaged: 'Triaged', needs_evidence: 'Brakuje dowodów',
+      deferred: 'Odroczony', promoted: 'Wybrany', rejected: 'Odrzucony', expired: 'Wygasły',
+    };
+    const candidateRelationLabels = { owned: 'Półka', adjacent: 'Powiązany', external: 'Zewnętrzny' };
+    const candidateSourceLabels = {
+      forum_drama: 'Drama forum', forum_discussion: 'Dyskusja forum', solo_community: 'Solo community', crowdfunding: 'Crowdfunding',
+      fan_scenario: 'Fan scenario', publisher_news: 'Wydawca', bgg_hotness: 'BGG Hotness',
+      shelf_activity: 'Aktywność półki', community_activity: 'Społeczność',
+    };
+    const candidateTimeLabels = { urgent_48h: '48h', timely_7d: '7 dni', evergreen: 'Evergreen' };
+    const candidateMediaLabels = {
+      own_photos_available: 'własne zdjęcia',
+      needs_capture: 'trzeba zrobić zdjęcia',
+      cover_only: 'tylko okładka',
+      external_only: 'brak własnych mediów',
+    };
+    const candidateStatusClass = (status) => ({
+      new: 'bg-ig-faint text-ig-bright border-ig/30',
+      needs_evidence: 'bg-amber-500/10 text-amber-300 border-amber-500/25',
+      deferred: 'bg-neutral-700/40 text-neutral-300 border-subtle',
+      promoted: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25',
+      rejected: 'bg-red-500/10 text-red-300 border-red-500/25',
+      expired: 'bg-neutral-800 text-neutral-500 border-subtle',
+      triaged: 'bg-blue-500/10 text-blue-300 border-blue-500/25',
+    }[status] || 'bg-elevated text-neutral-300 border-subtle');
+
+    const onCandidateStatusFilterChange = () => {
+      if (['promoted', 'rejected', 'expired'].includes(candidateFilters.value.status)) {
+        candidateFilters.value.due_only = false;
+      }
+      fetchCandidates();
+    };
+
+    const fetchCandidates = async () => {
+      candidatesLoading.value = true;
+      try {
+        const params = new URLSearchParams();
+        const f = candidateFilters.value;
+        if (f.status) params.set('status', f.status);
+        if (f.relation_to_shelf) params.set('relation_to_shelf', f.relation_to_shelf);
+        if (f.source_type) params.set('source_type', f.source_type);
+        if (f.time_sensitivity) params.set('time_sensitivity', f.time_sensitivity);
+        if (f.due_only && !['promoted', 'rejected', 'expired'].includes(f.status)) params.set('due_only', 'true');
+        params.set('limit', '80');
+        const res = await apiFetch(`/api/candidates?${params.toString()}`);
+        if (res.ok) {
+          const body = await res.json();
+          candidates.value = Array.isArray(body) ? body : (body.candidates || []);
+        }
+      } catch (err) {
+        console.error('Error fetching candidates:', err);
+      } finally {
+        candidatesLoading.value = false;
+      }
+    };
+
+    const fetchEditorialContext = async () => {
+      try {
+        const res = await apiFetch('/api/editorial/context');
+        if (res.ok) editorialContext.value = await res.json();
+      } catch (err) {
+        console.error('Error fetching editorial context:', err);
+      }
+    };
+
+    const selectCandidate = async (candidate) => {
+      selectedCandidateId.value = candidate.id;
+      candidateDecision.value = {
+        action: 'promote',
+        content_angle: candidate.suggested_angle || '',
+        recommended_format: 'photo',
+        media_format: candidate.relation_to_shelf === 'external' ? 'template_radar' : 'own_photo',
+        graphic_hook: candidate.title || '',
+        rejection_reason: '',
+        decision_note: '',
+        defer_until: '',
+        evidence_request: '',
+        evidence_owner: 'system',
+        evidence_due_at: '',
+        target_candidate_id: '',
+      };
+      try {
+        const res = await apiFetch(`/api/candidates/${candidate.id}`);
+        if (res.ok) selectedCandidate.value = await res.json();
+        else selectedCandidate.value = candidate;
+      } catch (err) {
+        selectedCandidate.value = candidate;
+      }
+    };
+
+    const submitCandidateDecision = async () => {
+      if (!selectedCandidateId.value) return;
+      candidateDecisionLoading.value = true;
+      try {
+        const d = candidateDecision.value;
+        const payload = {
+          action: d.action,
+          decision_note: d.decision_note.trim() || null,
+        };
+        if (d.action === 'promote' || d.action === 'promote_as_threads_only') {
+          payload.content_angle = d.content_angle || null;
+          payload.recommended_format = d.action === 'promote_as_threads_only' ? 'threads' : (d.recommended_format || null);
+          payload.media_format = d.action === 'promote_as_threads_only' ? 'threads_only' : (d.media_format || null);
+          payload.graphic_hook = d.graphic_hook.trim() || null;
+        }
+        if (d.action === 'reject') payload.rejection_reason = d.rejection_reason || null;
+        if (d.action === 'merge') payload.target_candidate_id = d.target_candidate_id || null;
+        if (d.action === 'defer' && d.defer_until) payload.defer_until = new Date(d.defer_until).toISOString();
+        if (d.action === 'needs_evidence') {
+          payload.evidence_request = d.evidence_request.trim() || null;
+          payload.evidence_owner = d.evidence_owner || 'system';
+          if (d.evidence_due_at) payload.evidence_due_at = new Date(d.evidence_due_at).toISOString();
+        }
+        const key = `ui-candidate-${selectedCandidateId.value}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const res = await apiFetch(`/api/candidates/${selectedCandidateId.value}/decide`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(`Decyzja odrzucona: ${body.detail || 'nieznany błąd'}`);
+          return;
+        }
+        showToast(body.card_id ? 'Kandydat wybrany — karta utworzona w Pipeline' : 'Decyzja kandydata zapisana');
+        selectedCandidate.value = body.candidate || selectedCandidate.value;
+        await fetchCandidates();
+        await fetchEditorialContext();
+        if (body.card_id) await fetchKanban();
+      } catch (err) {
+        console.error('Candidate decision error:', err);
+        showToast('Nie udało się zapisać decyzji');
+      } finally {
+        candidateDecisionLoading.value = false;
+      }
+    };
+
+    const formatConfidence = (value) => Math.round(((Number(value) || 0) * 100));
+    const hasShelfContext = (context) => !!(context && Object.keys(context).length);
+
+    const formatEvidenceUrl = (url) => {
+      if (!url) return '';
+      try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return 'link'; }
+    };
+
+    // ----------------------------------------------------
     // TAB 2: STUDIO 4K & ZDJĘCIA
     // ----------------------------------------------------
     const uploadedImagePath = ref('');
@@ -764,8 +961,11 @@ const app = createApp({
     const selectedGameId = ref('');
     const isProcessingPhoto = ref(false);
     const isRenderingSpotlight = ref(false);
+    const isRenderingRadar = ref(false);
     const photoPreviewUrl = ref('');
     const renderedSpotlightUrl = ref('');
+    const graphicHook = ref('');
+    const radarCategory = ref('community_activity');
 
     const photoSettings = ref({
       claheClip: 1.5,
@@ -1648,6 +1848,79 @@ const app = createApp({
         console.error('Spotlight render error:', err);
       } finally {
         isRenderingSpotlight.value = false;
+      }
+    };
+
+    const renderRadarTemplate = async () => {
+      const hook = graphicHook.value.trim();
+      if (!hook) {
+        showToast('Wpisz graphic hook dla szablonu Radar');
+        return;
+      }
+      if (!selectedGameId.value && !customGameTitle.value.trim() && !activeKanbanCard.value) {
+        showToast('Wybierz grę, wpisz tytuł albo aktywną kartę');
+        return;
+      }
+      isRenderingRadar.value = true;
+      try {
+        const res = await apiFetch('/api/render/radar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            card_id: activeKanbanCard.value?.id || null,
+            game_id: selectedGameId.value || null,
+            custom_title: customGameTitle.value.trim() || null,
+            graphic_hook: hook,
+            category: radarCategory.value || 'community_activity',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd renderu Radar: ${data.detail || 'nieznany'}`);
+          return;
+        }
+        renderedSpotlightUrl.value = data.render_url + '?t=' + Date.now();
+        showToast('Wygenerowano grafikę Radar 4:5');
+
+        if (activeKanbanCard.value?.id) {
+          await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              graphic_hook: hook,
+              media_format: 'template_radar',
+            }),
+          });
+          activeKanbanCard.value.graphic_hook = hook;
+          activeKanbanCard.value.media_format = 'template_radar';
+        }
+
+        const postId = await getActivePostId();
+        if (postId) {
+          await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              thumbnail_url: data.render_url,
+              media_paths: [data.render_path],
+            }),
+          });
+          if (activeKanbanCard.value) {
+            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+            activeKanbanCard.value.post.thumbnail_url = data.render_url;
+            activeKanbanCard.value.post.media_paths = [data.render_path];
+            if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+              await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+            } else {
+              await fetchKanban();
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Radar render error:', err);
+        showToast('Błąd renderu szablonu Radar');
+      } finally {
+        isRenderingRadar.value = false;
       }
     };
 
@@ -2909,14 +3182,15 @@ const app = createApp({
         const data = await res.json();
         if (res.ok) {
           const n = (data.created || []).length;
-          const done = (data.created || []).concat(data.skipped || []);
+          const done = (data.created || []).concat(data.updated || [], data.skipped || []);
           populatedIdeaIds.value = populatedIdeaIds.value.concat(done.map(c => c.idea_id));
           if (n > 0) {
-            showToast(`Dodano ${n} pomysł(ów) do kolumny Pomysły!`);
+            showToast(`Dodano ${n} kandydat(ów) do inboxa redakcyjnego.`);
           } else {
-            showToast('Brak nowych pomysłów — duplikaty pominięte.');
+            showToast('Brak nowych kandydatów — duplikaty pominięte.');
           }
-          await fetchKanban();
+          await fetchCandidates();
+          await fetchEditorialContext();
         } else {
           showToast(`Błąd radaru: ${data.detail || 'nieznany błąd'}`);
         }
@@ -3715,6 +3989,8 @@ const app = createApp({
       await fetchGames();
       await fetchHotness();
       await fetchForumThreads();
+      await fetchCandidates();
+      await fetchEditorialContext();
       if (!isAgent.value) {
         await fetchPublishers();
         await fetchSignatures();
@@ -3791,6 +4067,10 @@ const app = createApp({
       publishers.value = [];
       signatures.value = [];
       forumThreads.value = [];
+      candidates.value = [];
+      selectedCandidateId.value = '';
+      selectedCandidate.value = null;
+      editorialContext.value = null;
       exportedPackages.value = [];
       showNewCardModal.value = false;
       showEditCardModal.value = false;
@@ -3889,6 +4169,30 @@ const app = createApp({
       visibleGames,
       shelfDisplayLimit,
       showMoreGames,
+      // Candidates inbox
+      candidates,
+      candidatesLoading,
+      selectedCandidateId,
+      selectedCandidate,
+      editorialContext,
+      candidateFilters,
+      candidateDecision,
+      candidateDecisionLoading,
+      mergeTargetCandidates,
+      candidateStatusLabels,
+      candidateRelationLabels,
+      candidateSourceLabels,
+      candidateTimeLabels,
+      candidateMediaLabels,
+      candidateStatusClass,
+      onCandidateStatusFilterChange,
+      fetchCandidates,
+      fetchEditorialContext,
+      selectCandidate,
+      submitCandidateDecision,
+      formatConfidence,
+      hasShelfContext,
+      formatEvidenceUrl,
       // Active Project
       activeKanbanCard,
       setActiveCard,
@@ -3923,8 +4227,11 @@ const app = createApp({
       onStudioGameChange,
       isProcessingPhoto,
       isRenderingSpotlight,
+      isRenderingRadar,
       photoPreviewUrl,
       renderedSpotlightUrl,
+      graphicHook,
+      radarCategory,
       photoSettings,
       isDraggingPhoto,
       uploadPhoto,
@@ -3940,6 +4247,7 @@ const app = createApp({
       refreshDetailPreview,
       pickDetailPosition,
       renderSpotlight4K,
+      renderRadarTemplate,
       customGameTitle,
       uploadedImageUrl,
       studioMode,

@@ -12,6 +12,8 @@ from main import app
 from core.db import (
     create_card,
     create_post,
+    db_session,
+    get_candidate,
     get_card,
     get_post,
     init_db,
@@ -600,9 +602,14 @@ def test_populate_ideas_sets_crowdfunding_angle(monkeypatch, client):
     assert res.status_code == 200
     created = res.json()["created"]
     assert len(created) == 1
-    card = get_card(created[0]["card_id"])
-    assert card.content_angle == "CROWDFUNDING_PICK"
-    assert card.angle_ref == "gf:nemesis-retaliation"
+    candidate = get_candidate(created[0]["candidate_id"])
+    assert candidate is not None
+    assert candidate.suggested_angle == "CROWDFUNDING_PICK"
+    assert candidate.source_ref == "gf:nemesis-retaliation"
+    assert candidate.status == "new"
+    assert candidate.media_availability == "cover_only"
+    with db_session() as conn:
+        conn.execute("DELETE FROM content_candidates WHERE id = ?", (candidate.id,))
 
 
 # ============================================================
@@ -1514,18 +1521,20 @@ def test_api_radar_proposals_and_populate(client, monkeypatch):
     payload = res2.json()
     assert "created" in payload and "skipped" in payload
 
-    # Second run must not recreate the SAME ideas (source_ref dedup);
-    # different fresh gems may rotate in — that's by design.
-    first_ids = {c["idea_id"] for c in payload["created"]}
+    # Second run refreshes the same candidates instead of creating duplicates.
+    first_refs = {c["source_ref"] for c in payload["created"]}
     res3 = client.post("/api/radar/populate-ideas", json={"count": 5})
     assert res3.status_code == 200
     payload3 = res3.json()
-    second_ids = {c["idea_id"] for c in payload3["created"]}
-    assert first_ids.isdisjoint(second_ids)
+    assert payload3["created"] == []
+    updated_refs = {c["source_ref"] for c in payload3["updated"]}
+    assert first_refs <= updated_refs
 
-    # Cleanup created cards
-    for c in payload["created"] + payload3["created"]:
-        client.delete(f"/api/kanban/{c['card_id']}")
+    # Cleanup candidates created by this integration path.
+    ids = [c["candidate_id"] for c in payload["created"] + payload3["created"] + payload3["updated"]]
+    with db_session() as conn:
+        for candidate_id in ids:
+            conn.execute("DELETE FROM content_candidates WHERE id = ?", (candidate_id,))
 
 
 def _stub_meta_status(monkeypatch, debug, valid=True):
@@ -1858,6 +1867,33 @@ async def test_gamefound_suggest_ideas_trigger_and_urgency(monkeypatch):
     assert idea.urgency == "high"  # ends in ~1 day
 
 
+@pytest.mark.asyncio
+async def test_kickstarter_ending_ideas_include_deadline_and_link(monkeypatch):
+    from contracts.gamefound_scraper import CrowdfundingCampaign
+    from services.kickstarter_impl import KickstarterRadar
+
+    radar = KickstarterRadar()
+    campaign = CrowdfundingCampaign(
+        campaign_id="test-solo-campaign",
+        platform="kickstarter",
+        title="Test Solo Campaign",
+        publisher_name="Test Publisher",
+        funding_percent=240.0,
+        amount_raised=12000.0,
+        backers_count=300,
+        days_left=20,
+        url="https://www.kickstarter.com/projects/test/test-solo-campaign",
+    )
+    monkeypatch.setattr(radar, "_fetch_and_parse", lambda url: [campaign])
+
+    ideas = await radar.suggest_ideas(known_games=[])
+    ending = next(idea for idea in ideas if idea.suggested_title.startswith("Ostatnie godziny"))
+
+    assert "Zostały 2 dni" in ending.starter_notes
+    assert f"Link: {campaign.url}" in ending.starter_notes
+    assert ending.source_ref == "ks:test-solo-campaign"
+
+
 def test_idea_suggestion_persistence_and_dedup(temp_db):
     from core.db import (
         delete_card,
@@ -2136,6 +2172,55 @@ async def test_pipeline_facebook_only_success_persists_result(temp_db, monkeypat
     assert refreshed.external_id == "fb_post_1"
     assert refreshed.publish_status == "published"
     assert refreshed.insights["published_platforms"] == ["facebook"]
+    assert get_card(card.id, db_path=temp_db).status == "published"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_threads_only_success_without_media(temp_db, monkeypatch):
+    import services.crosspost as crosspost_mod
+    from services.scheduler import execute_publish_pipeline
+    from core.db import update_post
+    from core.models import PostUpdate
+
+    _stub_scheduler_sidefx(monkeypatch)
+    pub = MetaPublisher()
+    ig_called = []
+    captured = {}
+
+    async def record_ig(*a, **k):
+        ig_called.append(1)
+        raise AssertionError("IG must not be called for threads-only targets")
+
+    async def ok_cross(*args, **kwargs):
+        captured["media"] = args[1] if len(args) > 1 else None
+        captured["threads_text"] = kwargs.get("threads_text")
+        captured["targets"] = kwargs.get("targets")
+        return [{
+            "service": "threads", "ok": True,
+            "external_id": "threads_post_1", "permalink": "https://threads.net/t/1",
+        }]
+
+    monkeypatch.setattr(pub, "upload_media_container", record_ig)
+    monkeypatch.setattr(crosspost_mod.CrosspostService, "publish_all", ok_cross)
+
+    card = create_card(KanbanCardCreate(title="threads-only"), db_path=temp_db)
+    post = create_post(PostCreate(
+        kanban_card_id=card.id,
+        publish_targets=["threads"],
+        media_paths=[],
+    ), db_path=temp_db)
+    post = update_post(post.id, PostUpdate(threads_caption="Tekst tylko na Threads"), db_path=temp_db) or post
+
+    await execute_publish_pipeline(post, pub, "Fallback IG caption", "", False, False, db_path=temp_db)
+
+    refreshed = get_post(post.id, db_path=temp_db)
+    assert ig_called == []
+    assert captured["media"] == []
+    assert captured["threads_text"] == "Tekst tylko na Threads"
+    assert captured["targets"] == ["threads"]
+    assert refreshed.external_id == "threads_post_1"
+    assert refreshed.publish_status == "published"
+    assert refreshed.insights["published_platforms"] == ["threads"]
     assert get_card(card.id, db_path=temp_db).status == "published"
 
 
