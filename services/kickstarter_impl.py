@@ -2,6 +2,7 @@
 KickstarterRadar — implementation of GamefoundScraperContract using Kicktraq RSS feeds.
 This enables a Zero-Auth architecture without heavy browsers.
 """
+import asyncio
 import logging
 import re
 import urllib.request
@@ -13,6 +14,16 @@ from contracts.gamefound_scraper import CrowdfundingCampaign, GamefoundScraperCo
 from contracts.proactive_radar import IdeaSuggestion
 
 logger = logging.getLogger(__name__)
+
+
+def _format_days_left(days_left: float) -> str:
+    days = max(1, round(days_left or 0))
+    if days == 1:
+        return "Został 1 dzień"
+    if 2 <= days % 10 <= 4 and not 12 <= days % 100 <= 14:
+        return f"Zostały {days} dni"
+    return f"Zostało {days} dni"
+
 
 class KickstarterRadar(GamefoundScraperContract):
     """Crowdfunding campaign tracker using Kicktraq RSS for Kickstarter tabletop games."""
@@ -83,17 +94,17 @@ class KickstarterRadar(GamefoundScraperContract):
         )
 
     async def fetch_trending_campaigns(self, limit: int = 15) -> List[CrowdfundingCampaign]:
-        campaigns = self._fetch_and_parse(self.LATEST_RSS_URL)
+        campaigns = await asyncio.to_thread(self._fetch_and_parse, self.LATEST_RSS_URL)
         return campaigns[:limit]
 
     async def fetch_ending_soon(self, hours_left: int = 48) -> List[CrowdfundingCampaign]:
-        campaigns = self._fetch_and_parse(self.ENDING_RSS_URL)
+        campaigns = await asyncio.to_thread(self._fetch_and_parse, self.ENDING_RSS_URL)
         for c in campaigns:
             c.days_left = 2
         return campaigns
 
     async def search_campaign(self, title: str) -> Optional[CrowdfundingCampaign]:
-        campaigns = self._fetch_and_parse(self.LATEST_RSS_URL)
+        campaigns = await asyncio.to_thread(self._fetch_and_parse, self.LATEST_RSS_URL)
         title_lower = title.lower()
         for c in campaigns:
             if title_lower in c.title.lower():
@@ -114,8 +125,8 @@ class KickstarterRadar(GamefoundScraperContract):
                         trigger_type="crowdfunding_alert",
                         source_ref=f"ks:{c.campaign_id}",
                         suggested_title=f"Hot na Kickstarterze: {c.title}",
-                        starter_notes=f"Kampania zebrała {c.funding_percent}%. Warto sprawdzić, jeśli lubisz te klimaty.",
-                        reasoning=f"Gorący projekt na Kickstarterze, zebrano {c.funding_percent}%.",
+                        starter_notes=f"Kampania zebrała {c.funding_percent}%. Warto sprawdzić, jeśli lubisz te klimaty.\nLink: {c.url}",
+                        reasoning=f"Gorący projekt na Kickstarterze, zebrano {c.funding_percent}%.\nLink: {c.url}",
                         urgency="medium",
                         confidence_score=0.7,
                     )
@@ -132,8 +143,8 @@ class KickstarterRadar(GamefoundScraperContract):
                         trigger_type="crowdfunding_alert",
                         source_ref=f"ks:{c.campaign_id}",
                         suggested_title=f"Ostatnie godziny na KS: {c.title}",
-                        starter_notes=f"Zbiórka kończy się niedługo! Zebrano {c.amount_raised} ({c.funding_percent}%).",
-                        reasoning=f"Końcówka kampanii, zebrano {c.funding_percent}%.",
+                        starter_notes=f"Zbiórka kończy się niedługo! Zebrano {c.amount_raised} ({c.funding_percent}%). {_format_days_left(c.days_left)}.\nLink: {c.url}",
+                        reasoning=f"Końcówka kampanii, zebrano {c.funding_percent}%. {_format_days_left(c.days_left)}.\nLink: {c.url}",
                         urgency="high",
                         confidence_score=0.9,
                     )

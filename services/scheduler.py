@@ -277,7 +277,7 @@ async def execute_publish_pipeline(
         from services.crosspost import CrosspostService
 
         cross_results = await CrosspostService().publish_all(
-            media.split(",") if is_carousel else [media],
+            media.split(",") if is_carousel else ([media] if media else []),
             caption,
             threads_text=post.threads_caption or None,
             targets=cross_targets,
@@ -673,10 +673,13 @@ class PublishScheduler:
     async def _publish_one(self, post: Post) -> None:
         caption = post.caption or post.generated_caption or ""
         media, is_carousel, is_video = build_publish_media(post)
-        if not media:
+        targets = set(post.publish_targets or ["instagram"])
+        if not media and "instagram" in targets:
             raise RuntimeError("Post nie ma mediów do publikacji.")
+        if not media and "instagram" not in targets and not (post.threads_caption or caption).strip():
+            raise RuntimeError("Post tekstowy nie ma treści do publikacji.")
 
         await execute_publish_pipeline(
-            post, self.publisher, caption, media, is_carousel, is_video,
+            post, self.publisher, caption, media or "", is_carousel, is_video,
             db_path=self.db_path,
         )

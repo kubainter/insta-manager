@@ -261,10 +261,11 @@
             <svg v-else-if="tab.id === 'photo'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24M14.83 9.17l4.24-4.24M14.83 14.83l4.24 4.24M9.17 14.83l-4.24 4.24"/></svg>
             <svg v-else-if="tab.id === 'copy'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 2 4 4-12 12H6v-4L18 2z"/><path d="M14 6l4 4"/></svg>
             <svg v-else-if="tab.id === 'shelf'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"/></svg>
+            <svg v-else-if="tab.id === 'candidates'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 3H2l8 9v7l4 2v-9l8-9z"/></svg>
             <svg v-else-if="tab.id === 'forum'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             <svg v-else-if="tab.id === 'export'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
             
-            <span class="hidden lg:inline">{{ tab.label }}</span>
+            <span class="hidden xl:inline">{{ tab.label }}</span>
           </button>
         </nav>
 
@@ -1044,24 +1045,30 @@
             <!-- Output mode toggle -->
             <div>
               <label class="block text-[13px] font-semibold text-neutral-300 mb-2">Tryb wyjścia</label>
-              <div class="grid grid-cols-2 gap-1 bg-canvas p-1 rounded-full border border-subtle">
+              <div class="grid grid-cols-3 gap-1 bg-canvas p-1 rounded-full border border-subtle">
                 <button
                   @click="studioMode = 'feed'"
                   :class="['py-2 text-xs font-semibold rounded-full transition', studioMode === 'feed' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
                 >
-                  Zdjęcie na feed
+                  Zdjęcie
                 </button>
                 <button
                   @click="studioMode = 'spotlight'"
                   :class="['py-2 text-xs font-semibold rounded-full transition', studioMode === 'spotlight' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
                 >
-                  Kompozycja 4K
+                  Spotlight
+                </button>
+                <button
+                  @click="studioMode = 'radar'"
+                  :class="['py-2 text-xs font-semibold rounded-full transition', studioMode === 'radar' ? 'bg-elevated text-white' : 'text-neutral-400 hover:text-neutral-200']"
+                >
+                  Radar
                 </button>
               </div>
             </div>
 
             <!-- Upload Dropzone -->
-            <div>
+            <div v-if="studioMode !== 'radar'">
               <label for="studio-photo-upload" class="block text-[13px] font-semibold text-neutral-300 mb-2">1. Wgraj zdjęcie lub wideo</label>
               <div 
                 @dragover.prevent="isDraggingPhoto = true"
@@ -1094,8 +1101,8 @@
             </div>
 
             <!-- Game Selection -->
-            <div v-if="studioMode === 'spotlight'">
-              <label class="block text-[13px] font-semibold text-neutral-300 mb-2" for="studio-game">{{ studioSteps.game }}. Przypisana gra z półki</label>
+            <div v-if="studioMode === 'spotlight' || studioMode === 'radar'">
+              <label class="block text-[13px] font-semibold text-neutral-300 mb-2" for="studio-game">{{ studioMode === 'radar' ? '1. Gra / temat grafiki' : studioSteps.game + '. Przypisana gra z półki' }}</label>
               <select id="studio-game" v-model="selectedGameId" @change="onStudioGameChange" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
                 <option value="">-- Wybierz grę planszową --</option>
                 <option v-for="g in games" :key="g.id" :value="g.id">{{ g.name }} ({{ g.year_published || 'N/A' }})</option>
@@ -1104,7 +1111,7 @@
             </div>
 
             <!-- Enhancement Presets -->
-            <div class="space-y-2">
+            <div v-if="studioMode !== 'radar'" class="space-y-2">
               <div class="flex flex-wrap gap-1.5">
                 <button type="button" data-testid="preset-table" @click="applyEnhancementPreset('table')" class="px-2.5 py-1.5 text-xs font-semibold rounded-full bg-elevated hover:bg-subtle text-neutral-200 border border-subtle transition">Zdjęcie stołu</button>
                 <button type="button" data-testid="preset-graphic" @click="applyEnhancementPreset('graphic')" class="px-2.5 py-1.5 text-xs font-semibold rounded-full bg-elevated hover:bg-subtle text-neutral-200 border border-subtle transition">Grafika/tekst</button>
@@ -1113,8 +1120,37 @@
               <p class="text-xs text-neutral-400">Presety ustawiają wszystkie suwaki naraz — możesz potem korygować ręcznie.</p>
             </div>
 
+            <!-- Radar template controls -->
+            <div v-if="studioMode === 'radar'" class="space-y-3 rounded-xl border border-ig/30 bg-ig-faint/40 p-3">
+              <div>
+                <label for="radar-graphic-hook" class="block text-[13px] font-semibold text-neutral-300 mb-1.5">2. Graphic hook</label>
+                <textarea
+                  id="radar-graphic-hook"
+                  v-model="graphicHook"
+                  rows="3"
+                  maxlength="220"
+                  placeholder="Krótki hook graficzny, np. Ostatnie 48h kampanii solo"
+                  class="w-full bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none placeholder:text-neutral-400 custom-scrollbar"
+                ></textarea>
+              </div>
+              <div>
+                <label for="radar-category" class="block text-[13px] font-semibold text-neutral-300 mb-1.5">3. Kategoria tematu</label>
+                <select id="radar-category" v-model="radarCategory" class="w-full bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                  <option value="crowdfunding">Kampania</option>
+                  <option value="forum_drama">Drama</option>
+                  <option value="solo_community">Solo</option>
+                  <option value="fan_scenario">Scenariusz</option>
+                  <option value="publisher_news">Wydawca</option>
+                  <option value="bgg_hotness">BGG</option>
+                  <option value="shelf_activity">Półka</option>
+                  <option value="community_activity">Społeczność</option>
+                </select>
+              </div>
+              <p class="text-[11px] leading-relaxed text-neutral-400">Deterministyczny szablon 4:5: stała rama, kategoria, hook i miniatura BGG, jeśli gra jest powiązana.</p>
+            </div>
+
             <!-- CLAHE Slider -->
-            <div class="space-y-1.5">
+            <div class="space-y-1.5" v-if="studioMode !== 'radar'">
               <div class="flex items-center justify-between">
                 <label for="clahe-clip" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.clahe }}. CLAHE Mikrokontrast (L*)</label>
                 <input type="number" min="1.0" max="3.0" step="0.1" aria-label="Wartość liczbowa CLAHE Mikrokontrast" data-testid="input-clahe-number" v-model.number="photoSettings.claheClip" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
@@ -1125,7 +1161,7 @@
             </div>
 
             <!-- Sharpen Slider -->
-            <div class="space-y-1.5">
+            <div class="space-y-1.5" v-if="studioMode !== 'radar'">
               <div class="flex items-center justify-between">
                 <label for="sharpen-amount" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.sharpen }}. Unsharp Mask</label>
                 <input type="number" min="0.0" max="2.5" step="0.1" aria-label="Wartość liczbowa Unsharp Mask" data-testid="input-sharpen-number" v-model.number="photoSettings.sharpenAmount" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
@@ -1158,7 +1194,7 @@
             </div>
 
             <!-- Aspect Ratio Toggle -->
-            <div>
+            <div v-if="studioMode !== 'radar'">
               <label class="block text-[13px] font-semibold text-neutral-300 mb-2">
                 {{ studioSteps.format }}. {{ studioMode === 'feed' ? 'Format posta' : 'Rozmiar kompozycji' }}
               </label>
@@ -1231,12 +1267,21 @@
                 {{ carouselMediaCount }} slajdy — post opublikuje się jako karuzela
               </div>
               <button
-                v-else
+                v-if="studioMode === 'spotlight'"
                 @click="renderSpotlight4K"
                 :disabled="(!selectedGameId && !customGameTitle.trim()) || isRenderingSpotlight"
                 class="w-full py-3 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition disabled:opacity-40 flex items-center justify-center gap-2"
               >
-                Renderuj kompozycję 4K Spotlight
+                {{ isRenderingSpotlight ? 'Renderowanie...' : 'Renderuj kompozycję 4K Spotlight' }}
+              </button>
+              <button
+                v-if="studioMode === 'radar'"
+                @click="renderRadarTemplate"
+                :disabled="!graphicHook.trim() || isRenderingRadar"
+                class="w-full py-3 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition disabled:opacity-40 flex items-center justify-center gap-2"
+                data-testid="render-radar-btn"
+              >
+                {{ isRenderingRadar ? 'Renderowanie...' : 'Renderuj grafikę Radar 4:5' }}
               </button>
             </div>
           </div>
@@ -1244,12 +1289,12 @@
           <!-- Right Preview Darkroom Canvas -->
           <div class="lg:col-span-8 tabletop-grid-bg p-6 rounded-2xl border border-subtle flex flex-col items-center justify-center min-h-[580px] relative overflow-hidden">
             
-            <div v-if="renderedSpotlightUrl && studioMode === 'spotlight'" class="w-full flex flex-col items-center">
+            <div v-if="renderedSpotlightUrl && (studioMode === 'spotlight' || studioMode === 'radar')" class="w-full flex flex-col items-center">
               <div class="text-[13px] font-semibold text-neutral-300 mb-3 flex items-center gap-2">
                 <span class="w-2 h-2 rounded-full ig-gradient"></span>
-                Wyrenderowany post 4K
+                {{ studioMode === 'radar' ? 'Wyrenderowana grafika Radar 4:5' : 'Wyrenderowany post 4K' }}
               </div>
-              <img :src="renderedSpotlightUrl" class="max-h-[580px] w-auto rounded-lg" alt="Wyrenderowana kompozycja 4K">
+              <img :src="renderedSpotlightUrl" class="max-h-[580px] w-auto rounded-lg" :alt="studioMode === 'radar' ? 'Wyrenderowana grafika Radar' : 'Wyrenderowana kompozycja 4K'">
               <div class="mt-4 flex gap-3">
                 <a :href="renderedSpotlightUrl" download="render_4k.png" class="px-4 py-2 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition flex items-center gap-2">
                   <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
@@ -2647,7 +2692,7 @@
                       ? 'bg-emerald-500/15 text-emerald-400 cursor-default'
                       : 'bg-ig-faint hover:bg-ig/20 text-ig-bright'"
                   >
-                    {{ populatedIdeaIds.includes(idea.id) ? '✓ Już na tablicy' : 'Dodaj do Pomysłów' }}
+                    {{ populatedIdeaIds.includes(idea.id) ? '✓ Już w inboxie' : 'Dodaj do kandydatów' }}
                   </button>
                 </div>
 
@@ -2657,7 +2702,7 @@
                   :disabled="isPopulatingIdeas"
                   class="w-full py-2 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition disabled:opacity-50"
                 >
-                  Dodaj wszystkie do kolumny Pomysły
+                  Dodaj wszystkie do inboxa kandydatów
                 </button>
               </div>
             </div>
@@ -2794,6 +2839,338 @@
                 <div v-if="signatures.length === 0" class="text-center py-4 text-neutral-400 text-xs">Brak sygnatur. Dodaj pierwszy gotowy blok.</div>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- TAB 4.4: KANDYDACI REDAKCYJNI -->
+      <!-- ============================================================ -->
+      <section v-if="activeTab === 'candidates'" id="tabpanel-candidates" role="tabpanel" aria-labelledby="tab-candidates" class="space-y-6">
+        <div class="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 class="font-display text-xl font-bold tracking-tight text-white">Skrzynka kandydatów</h2>
+            <p class="text-xs text-neutral-400 mt-0.5">Sygnały z discovery trafiają tu przed Pipeline. Wybór redakcyjny dopiero wtedy tworzy kartę.</p>
+          </div>
+          <button @click="fetchCandidates(); fetchEditorialContext()" :disabled="candidatesLoading" class="px-4 py-2 bg-elevated hover:bg-subtle text-neutral-200 font-semibold text-xs rounded-lg border border-subtle transition disabled:opacity-50">
+            {{ candidatesLoading ? 'Odświeżanie…' : 'Odśwież inbox' }}
+          </button>
+        </div>
+
+        <!-- Editorial context -->
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <div class="bg-surface rounded-xl border border-subtle p-4">
+            <div class="text-xs font-semibold text-neutral-400 mb-1">Mix ostatnich 14 postów</div>
+            <div v-if="editorialContext" class="flex gap-2 text-xs">
+              <span class="px-2 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">półka {{ editorialContext.mix_counts.owned }}</span>
+              <span class="px-2 py-1 rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/25">powiązane {{ editorialContext.mix_counts.adjacent }}</span>
+              <span class="px-2 py-1 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/25">zewn. {{ editorialContext.mix_counts.external }}</span>
+            </div>
+            <div v-else class="text-xs text-neutral-500">Ładowanie…</div>
+          </div>
+          <div class="bg-surface rounded-xl border border-subtle p-4">
+            <div class="text-xs font-semibold text-neutral-400 mb-1">Otwarte karty</div>
+            <div v-if="editorialContext" class="text-sm font-semibold text-white">
+              {{ editorialContext.open_cards.ideas + editorialContext.open_cards.preparing + editorialContext.open_cards.studio }}
+              <span class="text-xs font-normal text-neutral-400">ideas/preparing/studio</span>
+            </div>
+          </div>
+          <div class="bg-surface rounded-xl border border-subtle p-4">
+            <div class="text-xs font-semibold text-neutral-400 mb-1">Kandydaci >48h</div>
+            <div v-if="editorialContext" class="text-sm font-semibold" :class="editorialContext.new_candidates_older_than_48h ? 'text-amber-300' : 'text-white'">{{ editorialContext.new_candidates_older_than_48h }}</div>
+          </div>
+          <div class="bg-surface rounded-xl border border-subtle p-4">
+            <div class="text-xs font-semibold text-neutral-400 mb-1">Reguła mixu</div>
+            <div class="text-xs text-neutral-300">Nigdy dwa zewnętrzne pod rząd; kolejka jest chronologiczna.</div>
+          </div>
+        </div>
+
+        <details v-if="editorialContext" class="bg-surface rounded-xl border border-subtle p-4">
+          <summary class="cursor-pointer text-xs font-semibold text-neutral-200 select-none">
+            Kontekst redakcyjny: cooldowny, kampanie i ostatnie otwarcia
+            <span v-if="editorialContext.external_streak" class="ml-2 text-amber-300">external streak: {{ editorialContext.external_streak }}</span>
+          </summary>
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 mt-4 text-xs">
+            <div>
+              <div class="font-semibold text-neutral-300 mb-2">Ostatnie otwarcia captionów</div>
+              <div v-if="editorialContext.recent_caption_briefs.length" class="space-y-2">
+                <div v-for="brief in editorialContext.recent_caption_briefs" :key="brief.post_id" class="bg-elevated rounded-lg border border-subtle p-2.5">
+                  <div class="text-neutral-500 mb-1">{{ formatDateTime(brief.published_at) }}</div>
+                  <div class="text-neutral-200 leading-relaxed">{{ brief.opening || 'brak captionu' }}</div>
+                </div>
+              </div>
+              <div v-else class="text-neutral-500">Brak opublikowanych captionów.</div>
+            </div>
+            <div>
+              <div class="font-semibold text-neutral-300 mb-2">Kampanie z deadline w 7 dni</div>
+              <div v-if="editorialContext.active_campaigns_due_7d.length" class="space-y-2">
+                <a v-for="campaign in editorialContext.active_campaigns_due_7d" :key="campaign.candidate_id" :href="campaign.source_url" target="_blank" rel="noopener noreferrer" class="block bg-elevated rounded-lg border border-subtle p-2.5 hover:border-ig/40 transition">
+                  <div class="text-neutral-200 font-semibold leading-snug">{{ campaign.title }}</div>
+                  <div class="text-amber-300 mt-1">deadline: {{ campaign.deadline ? formatDateTime(campaign.deadline) : 'brak' }}</div>
+                </a>
+              </div>
+              <div v-else class="text-neutral-500">Brak kampanii z bliskim deadline.</div>
+            </div>
+            <div>
+              <div class="font-semibold text-neutral-300 mb-2">Aktywne cooldowny gier</div>
+              <div v-if="editorialContext.cooldowns.length" class="space-y-2">
+                <div v-for="cooldown in editorialContext.cooldowns" :key="cooldown.game_id" class="bg-elevated rounded-lg border border-subtle p-2.5">
+                  <div class="text-neutral-200 font-semibold">{{ cooldown.game_name }}</div>
+                  <div class="text-neutral-500 mt-1">do {{ formatDateTime(cooldown.cooldown_until) }}</div>
+                </div>
+              </div>
+              <div v-else class="text-neutral-500">Brak aktywnych cooldownów.</div>
+            </div>
+          </div>
+        </details>
+
+        <!-- Filters -->
+        <div class="bg-surface rounded-xl border border-subtle p-4 grid grid-cols-2 md:grid-cols-6 gap-3 items-end">
+          <div>
+            <label for="candidate-filter-status" class="block text-xs font-semibold text-neutral-400 mb-1">Status</label>
+            <select id="candidate-filter-status" v-model="candidateFilters.status" @change="onCandidateStatusFilterChange" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2 focus:border-ig-bright focus:outline-none">
+              <option value="">Wszystkie</option>
+              <option value="new">Nowe</option>
+              <option value="triaged">Triaged</option>
+              <option value="needs_evidence">Brak dowodów</option>
+              <option value="deferred">Odroczone</option>
+              <option value="promoted">Wybrane</option>
+              <option value="rejected">Odrzucone</option>
+              <option value="expired">Wygasłe</option>
+            </select>
+          </div>
+          <div>
+            <label for="candidate-filter-relation" class="block text-xs font-semibold text-neutral-400 mb-1">Relacja</label>
+            <select id="candidate-filter-relation" v-model="candidateFilters.relation_to_shelf" @change="fetchCandidates" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2 focus:border-ig-bright focus:outline-none">
+              <option value="">Wszystkie</option>
+              <option value="owned">Półka</option>
+              <option value="adjacent">Powiązane</option>
+              <option value="external">Zewnętrzne</option>
+            </select>
+          </div>
+          <div>
+            <label for="candidate-filter-source" class="block text-xs font-semibold text-neutral-400 mb-1">Źródło</label>
+            <select id="candidate-filter-source" v-model="candidateFilters.source_type" @change="fetchCandidates" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2 focus:border-ig-bright focus:outline-none">
+              <option value="">Wszystkie</option>
+              <option value="crowdfunding">Crowdfunding</option>
+              <option value="forum_drama">Drama forum</option>
+              <option value="solo_community">Solo</option>
+              <option value="fan_scenario">Fan scenario</option>
+              <option value="publisher_news">Wydawca</option>
+              <option value="bgg_hotness">BGG</option>
+              <option value="shelf_activity">Półka</option>
+              <option value="community_activity">Społeczność</option>
+            </select>
+          </div>
+          <div>
+            <label for="candidate-filter-time" class="block text-xs font-semibold text-neutral-400 mb-1">Czas</label>
+            <select id="candidate-filter-time" v-model="candidateFilters.time_sensitivity" @change="fetchCandidates" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2 focus:border-ig-bright focus:outline-none">
+              <option value="">Wszystkie</option>
+              <option value="urgent_48h">Pilne 48h</option>
+              <option value="timely_7d">7 dni</option>
+              <option value="evergreen">Evergreen</option>
+            </select>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-neutral-300 pb-2">
+            <input type="checkbox" v-model="candidateFilters.due_only" @change="fetchCandidates" class="rounded border-subtle bg-elevated text-ig focus:ring-ig">
+            tylko gotowe do decyzji
+          </label>
+          <button @click="candidateFilters = { status: '', relation_to_shelf: '', source_type: '', time_sensitivity: '', due_only: true }; fetchCandidates()" class="px-3 py-2 bg-elevated hover:bg-subtle text-neutral-300 font-semibold text-xs rounded-lg border border-subtle transition">Wyczyść</button>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <!-- Queue -->
+          <div class="lg:col-span-5 bg-surface rounded-xl border border-subtle overflow-hidden">
+            <div class="px-4 py-3 border-b border-subtle flex items-center justify-between">
+              <h3 class="text-sm font-semibold text-white">Kolejka chronologiczna</h3>
+              <span class="text-xs text-neutral-400">{{ candidates.length }} kandydatów</span>
+            </div>
+            <div v-if="candidatesLoading" class="p-6 text-center text-xs text-neutral-400">Ładowanie kandydatów…</div>
+            <div v-else-if="candidates.length === 0" class="p-6 text-center text-xs text-neutral-400">Brak kandydatów dla tych filtrów.</div>
+            <div v-else class="max-h-[680px] overflow-y-auto custom-scrollbar divide-y divide-subtle">
+              <button
+                v-for="candidate in candidates"
+                :key="candidate.id"
+                @click="selectCandidate(candidate)"
+                class="w-full text-left px-4 py-3 transition hover:bg-elevated/70"
+                :class="selectedCandidateId === candidate.id ? 'bg-ig-faint border-l-2 border-l-ig' : ''"
+                :data-testid="'candidate-row-' + candidate.id"
+              >
+                <div class="flex flex-wrap items-center gap-1.5 mb-1.5">
+                  <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border" :class="candidateStatusClass(candidate.status)">{{ candidateStatusLabels[candidate.status] || candidate.status }}</span>
+                  <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-elevated text-neutral-300 border border-subtle">{{ candidateRelationLabels[candidate.relation_to_shelf] || candidate.relation_to_shelf }}</span>
+                  <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ candidateSourceLabels[candidate.source_type] || candidate.source_type }}</span>
+                  <span class="text-[10px] text-neutral-500 ml-auto">{{ formatDateTime(candidate.source_published_at || candidate.created_at) }}</span>
+                </div>
+                <div class="text-sm font-semibold text-white leading-snug">{{ candidate.title }}</div>
+                <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-neutral-400">
+                  <span v-if="candidate.game_name">{{ candidate.game_name }}</span>
+                  <span>{{ candidateTimeLabels[candidate.time_sensitivity] || candidate.time_sensitivity }}</span>
+                  <span>priorytet {{ candidate.editorial_priority }}</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Detail / decision -->
+          <div class="lg:col-span-7 space-y-4">
+            <div v-if="!selectedCandidate" class="bg-surface rounded-xl border border-subtle p-8 text-center text-sm text-neutral-400">
+              Wybierz kandydata z kolejki, aby zobaczyć dowody i podjąć decyzję redakcyjną.
+            </div>
+
+            <template v-else>
+              <div class="bg-surface rounded-xl border border-subtle p-5 space-y-4">
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div class="flex flex-wrap items-center gap-1.5 mb-2">
+                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border" :class="candidateStatusClass(selectedCandidate.status)">{{ candidateStatusLabels[selectedCandidate.status] || selectedCandidate.status }}</span>
+                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-elevated text-neutral-300 border border-subtle">{{ candidateRelationLabels[selectedCandidate.relation_to_shelf] || selectedCandidate.relation_to_shelf }}</span>
+                      <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ candidateSourceLabels[selectedCandidate.source_type] || selectedCandidate.source_type }}</span>
+                    </div>
+                    <h3 class="text-lg font-semibold text-white leading-tight">{{ selectedCandidate.title }}</h3>
+                    <a v-if="selectedCandidate.source_url" :href="selectedCandidate.source_url" target="_blank" rel="noopener noreferrer" class="text-xs text-ig-bright hover:text-ig-hover transition">otwórz źródło ↗</a>
+                  </div>
+                  <div class="text-right text-xs text-neutral-400 space-y-1">
+                    <div>zweryfikowano: {{ selectedCandidate.last_verified_at ? formatDateTime(selectedCandidate.last_verified_at) : 'brak' }}</div>
+                    <div>confidence: {{ formatConfidence(selectedCandidate.confidence_score) }}%</div>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div class="bg-elevated rounded-lg border border-subtle p-3">
+                    <div class="text-neutral-400 mb-1">Gra</div>
+                    <div class="text-white font-semibold">{{ selectedCandidate.game_name || 'Temat spoza konkretnej gry' }}</div>
+                  </div>
+                  <div class="bg-elevated rounded-lg border border-subtle p-3">
+                    <div class="text-neutral-400 mb-1">Media</div>
+                    <div class="text-white font-semibold">{{ candidateMediaLabels[selectedCandidate.media_availability] || selectedCandidate.media_availability || 'brak danych' }}</div>
+                  </div>
+                  <div class="bg-elevated rounded-lg border border-subtle p-3">
+                    <div class="text-neutral-400 mb-1">Wskazany kąt</div>
+                    <div class="text-white font-semibold">{{ selectedCandidate.suggested_angle || 'brak' }}</div>
+                  </div>
+                </div>
+
+                <div v-if="hasShelfContext(selectedCandidate.shelf_context)" class="bg-elevated rounded-lg border border-subtle p-3">
+                  <div class="text-xs font-semibold text-neutral-300 mb-2">Kontekst półki</div>
+                  <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                    <div><span class="text-neutral-500">Ocena Jakuba</span><div class="text-white font-semibold">{{ selectedCandidate.shelf_context.user_rating ?? 'brak' }}</div></div>
+                    <div><span class="text-neutral-500">Partie</span><div class="text-white font-semibold">{{ selectedCandidate.shelf_context.plays_count ?? 'brak danych' }}</div></div>
+                    <div><span class="text-neutral-500">Ostatni post</span><div class="text-white font-semibold">{{ selectedCandidate.shelf_context.last_posted_at ? formatDateTime(selectedCandidate.shelf_context.last_posted_at) : 'brak' }}</div></div>
+                    <div><span class="text-neutral-500">Cooldown do</span><div class="text-white font-semibold">{{ selectedCandidate.shelf_context.cooldown_until ? formatDateTime(selectedCandidate.shelf_context.cooldown_until) : 'brak' }}</div></div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="text-xs font-semibold text-neutral-300 mb-2">Dowody ze źródła</div>
+                  <div v-if="selectedCandidate.evidence_items && selectedCandidate.evidence_items.length" class="space-y-2">
+                    <div v-for="(item, idx) in selectedCandidate.evidence_items" :key="idx" class="bg-canvas rounded-lg border border-subtle p-3">
+                      <p class="text-xs text-neutral-200 leading-relaxed">{{ item.text }}</p>
+                      <a v-if="item.url" :href="item.url" target="_blank" rel="noopener noreferrer" class="inline-block mt-1.5 text-[11px] text-ig-bright hover:text-ig-hover">{{ item.source_label || formatEvidenceUrl(item.url) }} ↗</a>
+                    </div>
+                  </div>
+                  <div v-else class="bg-amber-500/10 border border-amber-500/25 text-amber-200 rounded-lg p-3 text-xs">Brak ustrukturyzowanych dowodów — rozważ needs_evidence albo odrzucenie.</div>
+                </div>
+              </div>
+
+              <!-- Decision panel -->
+              <div class="bg-surface rounded-xl border border-subtle p-5 space-y-4">
+                <div>
+                  <h3 class="text-sm font-semibold text-white">Decyzja redakcyjna</h3>
+                  <p class="text-xs text-neutral-400 mt-0.5">Promote atomowo tworzy kartę w Pipeline; system nie promuje automatycznie.</p>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label for="candidate-action" class="block text-xs font-semibold text-neutral-400 mb-1">Akcja</label>
+                    <select id="candidate-action" v-model="candidateDecision.action" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="promote">Wybierz do Pipeline</option>
+                      <option value="promote_as_threads_only">Wybierz jako tylko Threads</option>
+                      <option value="needs_evidence">Potrzebne dowody</option>
+                      <option value="defer">Odłóż</option>
+                      <option value="reject">Odrzuć</option>
+                      <option value="merge">Scal z innym</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'merge'">
+                    <label for="candidate-merge-target" class="block text-xs font-semibold text-neutral-400 mb-1">Scal do kandydata</label>
+                    <select id="candidate-merge-target" v-model="candidateDecision.target_candidate_id" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="">-- wybierz cel --</option>
+                      <option v-for="candidate in mergeTargetCandidates" :key="candidate.id" :value="candidate.id">{{ candidate.title }}</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'promote' || candidateDecision.action === 'promote_as_threads_only'">
+                    <label for="candidate-content-angle" class="block text-xs font-semibold text-neutral-400 mb-1">Kąt redakcyjny</label>
+                    <select id="candidate-content-angle" v-model="candidateDecision.content_angle" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="">Auto z kandydata</option>
+                      <option v-for="(label, key) in angleLabels" :key="key" :value="key">{{ label }}</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'promote'">
+                    <label for="candidate-format" class="block text-xs font-semibold text-neutral-400 mb-1">Format publikacji</label>
+                    <select id="candidate-format" v-model="candidateDecision.recommended_format" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="photo">Foto</option>
+                      <option value="carousel">Karuzela</option>
+                      <option value="reels">Reels</option>
+                      <option value="threads">Threads</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'promote'">
+                    <label for="candidate-media-format" class="block text-xs font-semibold text-neutral-400 mb-1">Media karty</label>
+                    <select id="candidate-media-format" v-model="candidateDecision.media_format" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="own_photo">Własne zdjęcie</option>
+                      <option value="template_radar">Szablon Radar</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'reject'">
+                    <label for="candidate-reject-reason" class="block text-xs font-semibold text-neutral-400 mb-1">Powód odrzucenia</label>
+                    <select id="candidate-reject-reason" v-model="candidateDecision.rejection_reason" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="">-- wybierz --</option>
+                      <option value="no_media">no_media</option>
+                      <option value="too_thin_evidence">too_thin_evidence</option>
+                      <option value="off_brand">off_brand</option>
+                      <option value="stale">stale</option>
+                      <option value="duplicate">duplicate</option>
+                      <option value="cooldown">cooldown</option>
+                      <option value="no_personal_angle">no_personal_angle</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'needs_evidence'">
+                    <label for="candidate-evidence-owner" class="block text-xs font-semibold text-neutral-400 mb-1">Właściciel dowodu</label>
+                    <select id="candidate-evidence-owner" v-model="candidateDecision.evidence_owner" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                      <option value="system">System</option>
+                      <option value="operator">Operator</option>
+                      <option value="agent">Agent</option>
+                    </select>
+                  </div>
+                  <div v-if="candidateDecision.action === 'needs_evidence'">
+                    <label for="candidate-evidence-due" class="block text-xs font-semibold text-neutral-400 mb-1">Termin dowodu</label>
+                    <input id="candidate-evidence-due" type="datetime-local" v-model="candidateDecision.evidence_due_at" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                  </div>
+                  <div v-if="candidateDecision.action === 'defer'">
+                    <label for="candidate-defer-until" class="block text-xs font-semibold text-neutral-400 mb-1">Wróć do kolejki</label>
+                    <input id="candidate-defer-until" type="datetime-local" v-model="candidateDecision.defer_until" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                  </div>
+                </div>
+
+                <div v-if="candidateDecision.action === 'promote' || candidateDecision.action === 'promote_as_threads_only'">
+                  <label for="candidate-graphic-hook" class="block text-xs font-semibold text-neutral-400 mb-1">Graphic hook (dla szablonu Radar)</label>
+                  <textarea id="candidate-graphic-hook" v-model="candidateDecision.graphic_hook" rows="2" maxlength="220" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"></textarea>
+                </div>
+                <div v-if="candidateDecision.action === 'needs_evidence'">
+                  <label for="candidate-evidence-request" class="block text-xs font-semibold text-neutral-400 mb-1">Czego brakuje?</label>
+                  <textarea id="candidate-evidence-request" v-model="candidateDecision.evidence_request" rows="2" placeholder="Np. potwierdź datę końca kampanii i dostępność trybu solo" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"></textarea>
+                </div>
+                <div>
+                  <label for="candidate-decision-note" class="block text-xs font-semibold text-neutral-400 mb-1">Notatka decyzji (opcjonalna)</label>
+                  <textarea id="candidate-decision-note" v-model="candidateDecision.decision_note" rows="2" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"></textarea>
+                </div>
+                <div class="flex justify-end">
+                  <button @click="submitCandidateDecision" :disabled="candidateDecisionLoading || selectedCandidate.status === 'promoted' || ((selectedCandidate.status === 'rejected' || selectedCandidate.status === 'expired') && candidateDecision.action !== 'merge')" class="px-5 py-2.5 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition disabled:opacity-40" data-testid="candidate-decide-btn">
+                    {{ candidateDecisionLoading ? 'Zapisywanie…' : 'Zapisz decyzję' }}
+                  </button>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
       </section>
@@ -3081,6 +3458,33 @@
               <option value="">-- Brak --</option>
               <option v-for="g in games" :key="g.id" :value="g.id">{{ g.name }}</option>
             </select>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-[13px] font-semibold text-neutral-300 mb-1.5" for="edit-card-media-format">Format mediów</label>
+              <select id="edit-card-media-format" v-model="editCardData.media_format" class="w-full bg-canvas text-xs text-white border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none">
+                <option value="">Auto / brak</option>
+                <option value="own_photo">Własne zdjęcie</option>
+                <option value="template_radar">Szablon Radar</option>
+                <option value="threads_only">Tylko Threads</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[13px] font-semibold text-neutral-300 mb-1.5" for="edit-card-recommended-format">Rekomendowany format</label>
+              <select id="edit-card-recommended-format" v-model="editCardData.recommended_format" class="w-full bg-canvas text-xs text-white border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none">
+                <option value="">Brak</option>
+                <option value="photo">Foto</option>
+                <option value="carousel">Karuzela</option>
+                <option value="reels">Reels</option>
+                <option value="threads">Threads</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="editCardData.media_format === 'template_radar'">
+            <label class="block text-[13px] font-semibold text-neutral-300 mb-1.5" for="edit-card-graphic-hook">Graphic hook dla szablonu Radar</label>
+            <textarea id="edit-card-graphic-hook" v-model="editCardData.graphic_hook" rows="3" maxlength="220" placeholder="Tekst graficzny na szablon Radar" class="w-full bg-canvas text-xs text-neutral-200 border border-subtle rounded-lg p-3 focus:border-ig-bright focus:outline-none custom-scrollbar"></textarea>
           </div>
 
           <div v-if="editCardData.post_id">

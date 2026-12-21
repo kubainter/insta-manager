@@ -193,6 +193,7 @@ def parse_bgg_csv(
                 max_players=max_players,
                 playing_time=playing_time,
                 rating_avg=rating_avg,
+                user_rating=r_user if (r_user and r_user > 0) else None,
                 weight=weight,
                 users_rated=users_rated,
                 categories=categories,

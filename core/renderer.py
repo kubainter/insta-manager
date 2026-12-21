@@ -278,6 +278,193 @@ class Composer4K:
 
         return canvas.convert("RGB")
 
+    def render_radar(
+        self,
+        hook_text: str,
+        category_label: str,
+        game: Optional[BoardGame] = None,
+        game_title: Optional[str] = None,
+        high_res: bool = False,
+    ) -> Image.Image:
+        w, h = (2160, 2700) if high_res else (1080, 1350)
+        scale = w / 1080
+        canvas = Image.new("RGBA", (w, h), (7, 14, 24, 255))
+
+        accent_map = {
+            "KAMPANIA": (255, 176, 66),
+            "DRAMA": (255, 82, 96),
+            "DYSKUSJA": (96, 165, 250),
+            "SOLO": (52, 211, 153),
+            "SCENARIUSZ": (192, 132, 252),
+            "NEWS": (250, 204, 21),
+            "HOTNESS": (251, 146, 60),
+            "PÓŁKA": (45, 212, 191),
+            "SPOŁECZNOŚĆ": (129, 140, 248),
+        }
+        category_label = (category_label or "SYGNAŁ").strip().upper() or "SYGNAŁ"
+        accent = accent_map.get(category_label, (255, 176, 66))
+
+        grid = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        g = ImageDraw.Draw(grid)
+        cx, cy = int(w * 0.86), int(h * 0.18)
+        for radius in (110, 210, 320, 450):
+            r = int(radius * scale)
+            g.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*accent, 42), width=max(1, int(2 * scale)))
+        for angle in range(0, 360, 30):
+            rad = math.radians(angle)
+            x2 = cx + int(math.cos(rad) * 470 * scale)
+            y2 = cy + int(math.sin(rad) * 470 * scale)
+            g.line([(cx, cy), (x2, y2)], fill=(*accent, 22), width=max(1, int(scale)))
+        beam = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        b = ImageDraw.Draw(beam)
+        b.polygon(
+            [(cx, cy), (cx + int(470 * scale), cy - int(80 * scale)), (cx + int(470 * scale), cy + int(35 * scale))],
+            fill=(*accent, 46),
+        )
+        beam = beam.filter(ImageFilter.GaussianBlur(radius=int(10 * scale)))
+        canvas = Image.alpha_composite(canvas, grid)
+        canvas = Image.alpha_composite(canvas, beam)
+
+        draw = ImageDraw.Draw(canvas)
+        border = int(34 * scale)
+        draw.rounded_rectangle(
+            [border, border, w - border, h - border],
+            radius=int(34 * scale),
+            outline=(*accent, 210),
+            width=max(3, int(5 * scale)),
+        )
+        draw.rounded_rectangle(
+            [border + int(12 * scale), border + int(12 * scale), w - border - int(12 * scale), h - border - int(12 * scale)],
+            radius=int(26 * scale),
+            outline=(90, 110, 135, 90),
+            width=max(1, int(2 * scale)),
+        )
+
+        margin = int(72 * scale)
+        font_brand = self._get_font(int(25 * scale), bold=True)
+        font_category = self._get_font(int(22 * scale), bold=True)
+        font_meta = self._get_font(int(23 * scale), bold=False)
+        font_small = self._get_font(int(18 * scale), bold=False)
+        font_title = self._get_font(int(31 * scale), bold=True)
+
+        draw.text((margin, int(72 * scale)), "RADAR", font=font_brand, fill=(*accent, 255))
+        label = category_label
+        label_w = int(font_category.getlength(label)) if hasattr(font_category, "getlength") else len(label) * 14
+        pill_w = label_w + int(34 * scale)
+        pill_h = int(44 * scale)
+        pill_x = w - margin - pill_w
+        pill_y = int(62 * scale)
+        draw.rounded_rectangle(
+            [pill_x, pill_y, pill_x + pill_w, pill_y + pill_h],
+            radius=int(22 * scale),
+            fill=(*accent, 34),
+            outline=(*accent, 190),
+            width=max(1, int(2 * scale)),
+        )
+        draw.text((pill_x + int(17 * scale), pill_y + int(9 * scale)), label, font=font_category, fill=(*accent, 255))
+        draw.text((margin, int(112 * scale)), "sygnał spoza półki • obserwatorium planszówek", font=font_small, fill=(126, 143, 166, 255))
+
+        hook = " ".join((hook_text or "").split()).strip() or "Nowy sygnał z planszówkowego świata"
+        max_width = w - margin * 2
+        hook_y = int(245 * scale)
+
+        def wrap_lines(text: str, font: ImageFont.ImageFont, width: int) -> List[str]:
+            lines: List[str] = []
+            current = ""
+            for word in text.split():
+                trial = f"{current} {word}".strip()
+                measured = font.getlength(trial) if hasattr(font, "getlength") else len(trial) * font.size * 0.55
+                if measured <= width or not current:
+                    current = trial
+                else:
+                    lines.append(current)
+                    current = word
+            if current:
+                lines.append(current)
+            return lines
+
+        hook_size = int(64 * scale)
+        lines: List[str] = []
+        for size in (hook_size, int(56 * scale), int(48 * scale), int(42 * scale)):
+            font_hook = self._get_font(size, bold=True)
+            lines = wrap_lines(hook, font_hook, max_width)
+            if len(lines) <= 5:
+                break
+        if len(lines) > 5:
+            lines = lines[:5]
+            lines[-1] = lines[-1].rstrip(".…") + "…"
+        line_step = int(font_hook.size * 1.18)
+        for idx, line in enumerate(lines):
+            draw.text((margin, hook_y + idx * line_step), line, font=font_hook, fill=(245, 248, 252, 255))
+
+        underline_y = hook_y + len(lines) * line_step + int(28 * scale)
+        draw.rounded_rectangle(
+            [margin, underline_y, margin + int(210 * scale), underline_y + int(8 * scale)],
+            radius=int(4 * scale),
+            fill=(*accent, 255),
+        )
+
+        cover_w = int(220 * scale)
+        cover_h = int(310 * scale)
+        cover_x = w - margin - cover_w
+        cover_y = h - int(505 * scale)
+        cover_img: Optional[Image.Image] = None
+        if game and game.image_local_path and Path(game.image_local_path).exists():
+            try:
+                cover_img = Image.open(str(game.image_local_path)).convert("RGB")
+            except Exception:
+                cover_img = None
+        if cover_img is None:
+            cover_img = Image.new("RGB", (cover_w, cover_h), (18, 28, 42))
+            cd = ImageDraw.Draw(cover_img)
+            cd.rounded_rectangle([0, 0, cover_w - 1, cover_h - 1], radius=int(18 * scale), outline=(*accent, 130), width=max(2, int(3 * scale)))
+            initials = ((game.name if game else game_title) or "?").strip()[:1].upper() or "?"
+            font_initial = self._get_font(int(86 * scale), bold=True)
+            tw = font_initial.getlength(initials) if hasattr(font_initial, "getlength") else 40 * scale
+            cd.text(((cover_w - tw) / 2, cover_h * 0.34), initials, font=font_initial, fill=(*accent, 255))
+        else:
+            cw, ch = cover_img.size
+            cover_scale = max(cover_w / cw, cover_h / ch)
+            resized = cover_img.resize((int(cw * cover_scale), int(ch * cover_scale)), Image.Resampling.LANCZOS)
+            left = (resized.width - cover_w) // 2
+            top = (resized.height - cover_h) // 2
+            cover_img = resized.crop((left, top, left + cover_w, top + cover_h))
+        mask = make_squircle_mask((cover_w, cover_h), radius=int(22 * scale))
+        shadow = Image.new("RGBA", (cover_w + int(24 * scale), cover_h + int(24 * scale)), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(shadow)
+        sd.rounded_rectangle(
+            [int(12 * scale), int(12 * scale), cover_w + int(12 * scale), cover_h + int(12 * scale)],
+            radius=int(24 * scale),
+            fill=(0, 0, 0, 120),
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=int(10 * scale)))
+        canvas.alpha_composite(shadow, (cover_x - int(12 * scale), cover_y - int(8 * scale)))
+        canvas.paste(cover_img.convert("RGBA"), (cover_x, cover_y), mask)
+        draw = ImageDraw.Draw(canvas)
+        draw.rounded_rectangle(
+            [cover_x, cover_y, cover_x + cover_w, cover_y + cover_h],
+            radius=int(22 * scale),
+            outline=(*accent, 220),
+            width=max(2, int(4 * scale)),
+        )
+
+        title = (game.name if game else (game_title or "")).strip()
+        if title:
+            title_lines = wrap_lines(title.upper(), font_title, int(560 * scale))[:2]
+            title_y = h - int(430 * scale)
+            for idx, line in enumerate(title_lines):
+                draw.text((margin, title_y + idx * int(42 * scale)), line, font=font_title, fill=(226, 232, 240, 255))
+
+        meta_y = h - int(285 * scale)
+        draw.text((margin, meta_y), "ZWERYFIKUJ ŹRÓDŁO  •  WYBIERZ KĄT  •  OPOWIEDZ PO SWOJEMU", font=font_meta, fill=(*accent, 235))
+        draw.line([(margin, meta_y + int(48 * scale)), (w - margin, meta_y + int(48 * scale))], fill=(80, 96, 120, 160), width=max(1, int(2 * scale)))
+        draw.text((margin, h - int(108 * scale)), "@botan_gra_sam", font=font_small, fill=(148, 163, 184, 220))
+        series = "RADAR / BOARD GAME SIGNAL"
+        series_w = font_small.getlength(series) if hasattr(font_small, "getlength") else len(series) * 10
+        draw.text((w - margin - series_w, h - int(108 * scale)), series, font=font_small, fill=(100, 116, 139, 220))
+
+        return canvas.convert("RGB")
+
     def render_instagram_mockup(
         self,
         feed_image: Optional[Image.Image] = None,

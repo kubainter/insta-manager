@@ -17,6 +17,32 @@ PlatformType = Literal["instagram", "tiktok", "both"]
 PublishTarget = Literal["instagram", "facebook", "threads"]
 HookVariant = Literal["situational", "dilemma", "mechanic", "community"]
 PublishStatus = Literal["processing", "published", "failed", "reconcile_pending"]
+MediaFormat = Literal["own_photo", "template_radar", "threads_only"]
+CandidateStatus = Literal["new", "triaged", "promoted", "rejected", "deferred", "expired", "needs_evidence"]
+CandidateSourceType = Literal[
+    "forum_drama",
+    "forum_discussion",
+    "solo_community",
+    "crowdfunding",
+    "fan_scenario",
+    "publisher_news",
+    "bgg_hotness",
+    "shelf_activity",
+    "community_activity",
+]
+RelationToShelf = Literal["owned", "adjacent", "external"]
+TimeSensitivity = Literal["urgent_48h", "timely_7d", "evergreen"]
+MediaAvailability = Literal["own_photos_available", "needs_capture", "cover_only", "external_only"]
+RejectionReason = Literal[
+    "no_media",
+    "too_thin_evidence",
+    "off_brand",
+    "stale",
+    "duplicate",
+    "cooldown",
+    "no_personal_angle",
+]
+RecommendedFormat = Literal["reels", "carousel", "photo", "threads"]
 
 # Editorial angle of a card — set manually or suggested by the radar
 # (publisher_news/community_activity -> NEWS_REACTION, crowdfunding_alert ->
@@ -60,17 +86,23 @@ def validate_publishable(post: Optional["Post"]) -> List[str]:
     if not post.is_approved:
         issues.append("Post nie jest zatwierdzony (wymagany approval human-in-the-loop).")
 
+    targets = set(post.publish_targets or ["instagram"])
+    threads_only = bool(targets) and targets == {"threads"}
     caption = (post.caption or post.generated_caption or "").strip()
+    if threads_only:
+        caption = (post.threads_caption or caption).strip()
     if not caption:
         issues.append("Brak treści podpisu — wygeneruj lub wpisz caption.")
     elif len(caption) > IG_CAPTION_MAX_CHARS:
         issues.append(f"Podpis przekracza limit {IG_CAPTION_MAX_CHARS} znaków Instagrama (ma {len(caption)}).")
+    if threads_only and len(caption) > 500:
+        issues.append(f"Tekst Threads przekracza limit 500 znaków (ma {len(caption)}).")
 
     tag_count = len(_HASHTAG_RE.findall(caption))
     if tag_count > IG_HASHTAG_MAX:
         issues.append(f"Za dużo hashtagów ({tag_count}) — limit stylu profilu to {IG_HASHTAG_MAX}.")
 
-    if not any(p for p in (post.media_paths or []) if p) and not (post.thumbnail_url or "").strip():
+    if not threads_only and not any(p for p in (post.media_paths or []) if p) and not (post.thumbnail_url or "").strip():
         issues.append("Brak mediów do publikacji (zdjęcie/render/wideo).")
 
     return issues
@@ -88,6 +120,9 @@ class KanbanCard(BaseModel):
     game_ref: Optional[str] = None
     content_angle: Optional[ContentAngle] = None
     angle_ref: Optional[str] = None
+    media_format: Optional[MediaFormat] = None
+    recommended_format: Optional[RecommendedFormat] = None
+    graphic_hook: Optional[str] = Field(default=None, max_length=220)
     scheduled_for: Optional[str] = None
     postpone_count: int = 0
     created_at: str = Field(default_factory=utc_now_iso)
@@ -105,6 +140,9 @@ class KanbanCardCreate(BaseModel):
     board_game_id: Optional[str] = None
     content_angle: Optional[ContentAngle] = None
     angle_ref: Optional[str] = None
+    media_format: Optional[MediaFormat] = None
+    recommended_format: Optional[RecommendedFormat] = None
+    graphic_hook: Optional[str] = Field(default=None, max_length=220)
     scheduled_for: Optional[str] = None
     draft_notes: Optional[str] = None
     is_test: bool = False
@@ -130,6 +168,9 @@ class KanbanCardUpdate(BaseModel):
     game_ref: Optional[str] = None
     content_angle: Optional[ContentAngle] = None
     angle_ref: Optional[str] = None
+    media_format: Optional[MediaFormat] = None
+    recommended_format: Optional[RecommendedFormat] = None
+    graphic_hook: Optional[str] = Field(default=None, max_length=220)
     scheduled_for: Optional[str] = None
     postpone_count: Optional[int] = None
     draft_notes: Optional[str] = None
@@ -267,6 +308,105 @@ class PostUpdate(BaseModel):
     operator_note_at: Optional[str] = None
 
 
+class EvidenceItem(BaseModel):
+    text: str = Field(min_length=1, max_length=1200)
+    url: Optional[str] = Field(default=None, max_length=1000)
+    source_label: Optional[str] = Field(default=None, max_length=160)
+
+
+class ContentCandidate(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    source_type: CandidateSourceType
+    source_ref: str = Field(min_length=1, max_length=1000)
+    source_url: Optional[str] = Field(default=None, max_length=1000)
+    title: str = Field(min_length=1, max_length=300)
+    evidence_items: List[EvidenceItem] = Field(default_factory=list)
+    game_id: Optional[str] = None
+    game_name: Optional[str] = None
+    relation_to_shelf: RelationToShelf = "external"
+    suggested_angle: Optional[ContentAngle] = None
+    urgency: Literal["high", "medium", "low"] = "medium"
+    confidence_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    novelty: float = Field(default=0.5, ge=0.0, le=1.0)
+    editorial_priority: int = 0
+    time_sensitivity: TimeSensitivity = "timely_7d"
+    media_availability: Optional[MediaAvailability] = None
+    media_format: Optional[MediaFormat] = None
+    source_format_hint: Optional[RecommendedFormat] = None
+    shelf_context: Dict[str, Any] = Field(default_factory=dict)
+    dedupe_key: str = Field(min_length=1, max_length=128)
+    cluster_id: Optional[str] = None
+    status: CandidateStatus = "new"
+    source_published_at: Optional[str] = None
+    last_verified_at: Optional[str] = None
+    expires_at: Optional[str] = None
+    defer_until: Optional[str] = None
+    evidence_request: Optional[str] = Field(default=None, max_length=1000)
+    evidence_owner: Optional[Literal["system", "operator", "agent"]] = None
+    evidence_due_at: Optional[str] = None
+    rejection_reason: Optional[RejectionReason] = None
+    decision_note: Optional[str] = Field(default=None, max_length=1000)
+    decided_by: Optional[str] = None
+    decided_at: Optional[str] = None
+    promoted_card_id: Optional[str] = None
+    merged_into_candidate_id: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Candidate title cannot be empty or whitespace only")
+        return v.strip()
+
+    @field_validator("evidence_items", mode="before")
+    @classmethod
+    def parse_evidence_items(cls, v: Any) -> List[EvidenceItem]:
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except Exception:
+                return []
+        if not isinstance(v, list):
+            return []
+        parsed: List[EvidenceItem] = []
+        for item in v:
+            if isinstance(item, EvidenceItem):
+                parsed.append(item)
+            elif isinstance(item, str) and item.strip():
+                parsed.append(EvidenceItem(text=item.strip()))
+            elif isinstance(item, dict):
+                parsed.append(EvidenceItem(**item))
+        return parsed
+
+    @field_validator("shelf_context", mode="before")
+    @classmethod
+    def parse_shelf_context(cls, v: Any) -> Dict[str, Any]:
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return v if isinstance(v, dict) else {}
+
+
+class CandidateDecision(BaseModel):
+    action: Literal["promote", "promote_as_threads_only", "reject", "defer", "needs_evidence", "merge"]
+    content_angle: Optional[ContentAngle] = None
+    recommended_format: Optional[RecommendedFormat] = None
+    media_format: Optional[MediaFormat] = None
+    graphic_hook: Optional[str] = Field(default=None, max_length=220)
+    decision_note: Optional[str] = Field(default=None, max_length=1000)
+    rejection_reason: Optional[RejectionReason] = None
+    defer_until: Optional[str] = None
+    evidence_request: Optional[str] = Field(default=None, max_length=1000)
+    evidence_owner: Optional[Literal["system", "operator", "agent"]] = None
+    evidence_due_at: Optional[str] = None
+    target_candidate_id: Optional[str] = None
+
+
 class PostAuditEvent(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     post_id: str
@@ -368,6 +508,7 @@ class BoardGame(BaseModel):
     max_players: Optional[int] = None
     playing_time: Optional[int] = None
     rating_avg: Optional[float] = None
+    user_rating: Optional[float] = None
     rating_std: Optional[float] = None
     weight: Optional[float] = None
     users_rated: Optional[int] = None
