@@ -168,6 +168,7 @@ from services.auth import (
     verify_credentials,
     verify_session_cookie,
 )
+from services import photo_ops
 from core.media_validator import (
     resolve_safe_media_path,
     validate_media_for_instagram,
@@ -3849,6 +3850,13 @@ def _parse_crop_aspect(value: Optional[str]) -> Optional[tuple]:
         return None
 
 
+class PhotoOpInput(BaseModel):
+    """One step in the ordered photo-op stack: registry id + params."""
+    op: str
+    enabled: bool = True
+    params: Dict[str, Any] = {}
+
+
 class PhotoProcessPayload(BaseModel):
     image_path: str
     clahe_clip: float = Field(1.5, ge=1.0, le=3.0)
@@ -3864,36 +3872,62 @@ class PhotoProcessPayload(BaseModel):
     crop_zoom: Optional[float] = None
     crop_cx: Optional[float] = None
     crop_cy: Optional[float] = None
+    # Ordered op stack (plan 050). Non-empty => authoritative: the flat
+    # enhancement fields above are ignored; framing fields still apply.
+    ops: Optional[List[PhotoOpInput]] = None
+
+
+def _resolve_photo_ops(payload: PhotoProcessPayload) -> List[dict]:
+    """ops[] when present (authoritative), else legacy derivation from flat fields."""
+    if payload.ops:
+        return [o.model_dump() for o in payload.ops]
+    return photo_ops.legacy_ops(
+        denoise_strength=payload.denoise_strength,
+        wb_shift=payload.wb_shift,
+        clahe_clip=payload.clahe_clip,
+        apply_clahe=payload.apply_clahe,
+        sharpen_amount=payload.sharpen_amount,
+    )
+
+
+def _run_photo_ops(img: np.ndarray, payload: PhotoProcessPayload, ratio: tuple,
+                   stages: tuple = ("geometry", "enhancement")) -> np.ndarray:
+    """Executor wrapper: op-stack validation errors surface as 422."""
+    try:
+        return photo_ops.run_photo_ops(
+            img,
+            _resolve_photo_ops(payload),
+            ratio=ratio,
+            crop_zoom=payload.crop_zoom,
+            crop_cx=payload.crop_cx,
+            crop_cy=payload.crop_cy,
+            stages=stages,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 def _apply_photo_pipeline(
     img: np.ndarray, payload: PhotoProcessPayload, ratio: tuple
 ) -> np.ndarray:
     """
-    Shared pipeline for preview and final: crop -> denoise -> WB+CLAHE (one
-    Lab pass) -> sharpen. Denoise runs on whatever resolution the caller
-    passes in — the preview feeds a proxy, the final the cropped full-res.
+    Shared pipeline for preview and final: geometry ops -> framing crop ->
+    enhancement ops (plan 050). Denoise runs on whatever resolution the
+    caller passes in — the preview feeds a proxy, the final the cropped
+    full-res.
     """
-    if payload.crop_zoom is not None:
-        cropped = photo_engine.manual_crop(
-            img, ratio,
-            zoom=payload.crop_zoom,
-            center_x=payload.crop_cx if payload.crop_cx is not None else 0.5,
-            center_y=payload.crop_cy if payload.crop_cy is not None else 0.5,
-        )
-    else:
-        cropped = photo_engine.smart_crop(img, ratio)
-    cleaned = photo_engine.denoise(cropped, payload.denoise_strength)
-    colored = photo_engine.adjust_color(
-        cleaned, wb_shift=payload.wb_shift,
-        clahe_clip=payload.clahe_clip, apply_clahe=payload.apply_clahe,
-    )
-    return photo_engine.sharpen(colored, amount=payload.sharpen_amount)
+    return _run_photo_ops(img, payload, ratio)
 
 
 def _feed_target_dims(ratio: tuple) -> tuple:
     """IG feed width is 1080 px; height follows the crop aspect."""
     return (1080, int(round(1080 * ratio[1] / ratio[0])))
+
+
+@app.get("/api/photo/ops")
+def api_photo_ops_catalog():
+    """Op registry catalog — the discovery surface for agents composing ops[] stacks."""
+    return {"ops": photo_ops.catalog()}
 
 
 @app.post("/api/photo/process-preview")
@@ -3989,18 +4023,10 @@ def _run_photo_detail_preview(payload: DetailPreviewPayload) -> Dict[str, Any]:
     if after.shape[1] > target_w:
         after = cv2.resize(after, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
-    # Unenhanced reference: repeat ONLY the crop-framing first stage of
-    # _apply_photo_pipeline, then apply the same publish-time downscale. The
+    # Unenhanced reference: geometry ops + framing only (stage filter inside
+    # the shared executor), then the same publish-time downscale. The
     # enhancement chain itself must stay shared and untouched.
-    if payload.crop_zoom is not None:
-        before = photo_engine.manual_crop(
-            raw_img, ratio,
-            zoom=payload.crop_zoom,
-            center_x=payload.crop_cx if payload.crop_cx is not None else 0.5,
-            center_y=payload.crop_cy if payload.crop_cy is not None else 0.5,
-        )
-    else:
-        before = photo_engine.smart_crop(raw_img, ratio)
+    before = _run_photo_ops(raw_img, payload, ratio, stages=("geometry",))
     if before.shape[1] > target_w:
         before = cv2.resize(before, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
@@ -4072,6 +4098,15 @@ def api_photo_auto_plan(payload: AutoPlanPayload):
     ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
     plan = photo_engine.auto_plan(img, ratio)
     plan["source"] = "auto"
+    # Ops-stack equivalent of the flat plan fields — agents can POST this
+    # array back as payload.ops directly (plan 050 contract).
+    plan["suggested_ops"] = photo_ops.legacy_ops(
+        denoise_strength=plan["denoise_strength"],
+        wb_shift=plan["color_temperature_shift"],
+        clahe_clip=plan["clahe_clip_limit"],
+        apply_clahe=plan["apply_clahe"],
+        sharpen_amount=plan["unsharp_strength"],
+    )
     try:
         sidecar = img_path.parent / f"{img_path.stem}.plan.json"
         sidecar.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
