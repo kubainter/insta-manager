@@ -74,7 +74,8 @@ def main():
 
         try:
             content = full_path.read_text(encoding="utf-8", errors="replace")
-        except Exception:
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: could not read {rel_path}: {exc}", file=sys.stderr)
             continue
 
         lines = content.splitlines()

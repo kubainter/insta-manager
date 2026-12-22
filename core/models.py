@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
+
+logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
@@ -368,7 +371,8 @@ class ContentCandidate(BaseModel):
         if isinstance(v, str):
             try:
                 v = json.loads(v)
-            except Exception:
+            except (TypeError, ValueError):
+                logger.warning("Discarding malformed evidence_items JSON", exc_info=True)
                 return []
         if not isinstance(v, list):
             return []
@@ -380,6 +384,8 @@ class ContentCandidate(BaseModel):
                 parsed.append(EvidenceItem(text=item.strip()))
             elif isinstance(item, dict):
                 parsed.append(EvidenceItem(**item))
+            else:
+                logger.warning("Skipping invalid evidence item: %r", item)
         return parsed
 
     @field_validator("shelf_context", mode="before")
@@ -389,7 +395,8 @@ class ContentCandidate(BaseModel):
             try:
                 parsed = json.loads(v)
                 return parsed if isinstance(parsed, dict) else {}
-            except Exception:
+            except (TypeError, ValueError):
+                logger.warning("Discarding malformed shelf_context JSON", exc_info=True)
                 return {}
         return v if isinstance(v, dict) else {}
 
@@ -407,6 +414,10 @@ class CandidateDecision(BaseModel):
     evidence_owner: Optional[Literal["system", "operator", "agent"]] = None
     evidence_due_at: Optional[str] = None
     target_candidate_id: Optional[str] = None
+
+
+class BatchCandidateDecision(CandidateDecision):
+    action: Literal["reject", "defer", "needs_evidence"]
 
 
 class PostAuditEvent(BaseModel):

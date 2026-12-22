@@ -301,7 +301,7 @@ class Composer4K:
             "PÓŁKA": (45, 212, 191),
             "SPOŁECZNOŚĆ": (129, 140, 248),
         }
-        category_label = (category_label or "SYGNAŁ").strip().upper() or "SYGNAŁ"
+        category_label = (category_label or "SYGNAŁ").strip().upper()[:60] or "SYGNAŁ"
         accent = accent_map.get(category_label, (255, 176, 66))
 
         grid = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -364,7 +364,7 @@ class Composer4K:
         draw.text((pill_x + int(17 * scale), pill_y + int(9 * scale)), label, font=font_category, fill=(*accent, 255))
         draw.text((margin, int(112 * scale)), "sygnał spoza półki • obserwatorium planszówek", font=font_small, fill=(126, 143, 166, 255))
 
-        hook = " ".join((hook_text or "").split()).strip() or "Nowy sygnał z planszówkowego świata"
+        hook = " ".join((hook_text or "").split()).strip()[:500] or "Nowy sygnał z planszówkowego świata"
         max_width = w - margin * 2
         hook_y = int(245 * scale)
 

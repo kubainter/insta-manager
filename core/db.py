@@ -1428,6 +1428,7 @@ def canonicalize_source_url(url: Optional[str]) -> Optional[str]:
         query = urlencode(query_items, doseq=True)
         return urlunparse((scheme, host, path, "", query, ""))[:1000]
     except Exception:
+        logger.warning("URL canonicalization failed; keeping raw source_url", exc_info=True)
         return url.strip()[:1000]
 
 
@@ -1485,6 +1486,18 @@ def upsert_candidate(
     return refreshed, created
 
 
+_CANDIDATE_UPDATABLE_COLUMNS = frozenset({
+    "source_type", "source_ref", "source_url", "title", "evidence_json",
+    "game_id", "game_name", "relation_to_shelf", "suggested_angle", "urgency",
+    "confidence_score", "novelty", "editorial_priority", "time_sensitivity",
+    "media_availability", "media_format", "source_format_hint", "shelf_context_json",
+    "dedupe_key", "cluster_id", "status", "source_published_at", "last_verified_at",
+    "expires_at", "defer_until", "evidence_request", "evidence_owner", "evidence_due_at",
+    "rejection_reason", "decision_note", "decided_by", "decided_at",
+    "promoted_card_id", "merged_into_candidate_id", "updated_at",
+})
+
+
 def update_candidate_fields(
     candidate_id: str,
     updates: Dict[str, Any],
@@ -1498,6 +1511,9 @@ def update_candidate_fields(
     if "shelf_context" in mapped:
         mapped["shelf_context_json"] = json.dumps(mapped.pop("shelf_context") or {}, ensure_ascii=False)
     mapped["updated_at"] = utc_now_iso()
+    unknown = set(mapped) - _CANDIDATE_UPDATABLE_COLUMNS
+    if unknown:
+        raise ValueError(f"update_candidate_fields: unsupported column(s): {', '.join(sorted(unknown))}")
     clauses = [f"{key} = :{key}" for key in mapped]
     params = dict(mapped)
     params["id"] = candidate_id
@@ -1545,6 +1561,7 @@ def list_candidates(
     relation_to_shelf: Optional[str] = None,
     source_type: Optional[str] = None,
     time_sensitivity: Optional[str] = None,
+    cluster_id: Optional[str] = None,
     due_only: bool = False,
     limit: int = 100,
     db_path: Path | str = DEFAULT_DB_PATH,
@@ -1564,6 +1581,9 @@ def list_candidates(
     if time_sensitivity:
         clauses.append("time_sensitivity = ?")
         params.append(time_sensitivity)
+    if cluster_id:
+        clauses.append("cluster_id = ?")
+        params.append(cluster_id)
     if due_only:
         now = utc_now_iso()
         clauses.append(
@@ -1592,6 +1612,21 @@ def list_candidate_refs_by_statuses(statuses: set[str], db_path: Path | str = DE
             list(statuses),
         ).fetchall()
         return {row["source_ref"] for row in rows if row["source_ref"]}
+
+
+def count_candidates_by_statuses(
+    statuses: set[str],
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> int:
+    if not statuses:
+        return 0
+    placeholders = ",".join("?" for _ in statuses)
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM content_candidates WHERE status IN ({placeholders})",
+            list(statuses),
+        ).fetchone()
+        return int(row["n"] if row else 0)
 
 
 def count_new_candidates_older_than(hours: int = 48, db_path: Path | str = DEFAULT_DB_PATH) -> int:

@@ -31,6 +31,7 @@ MIN_IMAGE_WIDTH = 320
 MIN_IMAGE_ASPECT = 0.79
 MAX_IMAGE_ASPECT = 1.92
 MAX_CAROUSEL_ITEMS = 10
+KNOWN_PUBLISH_TARGETS = frozenset({"instagram", "facebook", "threads"})
 MIN_VIDEO_DURATION_S = 3.0
 MAX_VIDEO_DURATION_S = 900.0
 
@@ -82,6 +83,8 @@ def resolve_safe_media_path(raw_path: str) -> Path:
         raise ValueError("Media path is empty")
     if "\x00" in value:
         raise ValueError("Media path contains a null byte")
+    if value.startswith(("\\\\", "//")):
+        raise ValueError("UNC media paths are not allowed")
 
     lowered = value.lower()
     if lowered.startswith(("http://", "https://", "file://")) or "://" in lowered:
@@ -431,6 +434,10 @@ def validate_media_for_instagram(
     warnings: List[str] = []
     items: List[Dict[str, Any]] = []
     paths = list(media_paths or [])
+
+    unknown_targets = sorted(targets - KNOWN_PUBLISH_TARGETS)
+    if unknown_targets:
+        warnings.append(f"unknown publish targets ignored: {', '.join(unknown_targets)}")
 
     if not paths and ({"instagram", "facebook"} & targets):
         blocking_issues.append("no media files supplied")
