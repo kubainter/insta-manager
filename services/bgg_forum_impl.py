@@ -114,8 +114,9 @@ def is_post_worthy(
     )
     if rules_thread:
         return False
-    if game_names_mentioned:
-        return True
+    # A shelf match raises priority at sort time, but is not sufficient by
+    # itself — storage/insert/setup chatter about shelf games must still
+    # match a real discussion pattern to be curated.
     return bool(POST_WORTHY_PATTERN.search(full))
 
 
@@ -165,6 +166,44 @@ class BGGForumScraper(BGGForumScraperContract):
         except Exception:
             return date_str
 
+    def _entry_to_thread(self, entry, forum_override: Optional[str] = None) -> Optional[ForumThread]:
+        """
+        Converts one RSS entry into a ForumThread. Returns None for entries
+        without a link or for noise threads. Never raises on incomplete
+        entries — missing fields degrade to safe defaults.
+        """
+        link = entry.get("link", "")
+        if not link:
+            return None
+
+        m = re.search(r'/thread/(\d+)', link)
+        thread_id = m.group(1) if m else (entry.get("id") or link)
+        clean_title, forum_name = self._clean_title_and_forum(entry.get("title", ""))
+        if forum_override is not None:
+            forum_name = forum_override
+
+        if is_noise_thread(clean_title, forum_name):
+            return None
+
+        summary = re.sub(r'<[^>]+>', '', entry.get("summary", "")).strip()
+        summary = re.sub(r'^by\s+[^\n]+\s*', '', summary)
+
+        is_dr = self._is_drama(clean_title)
+        cat = classify_thread(clean_title, forum_name, summary, is_drama=is_dr)
+
+        return ForumThread(
+            thread_id=thread_id,
+            title=clean_title,
+            forum_name=forum_name,
+            author=entry.get("author", "Unknown"),
+            reply_count=0,  # RSS doesn't expose reply counts
+            last_post_at=self._parse_iso(entry.get("published", "")),
+            url=link,
+            summary_snippet=summary[:250],
+            is_drama=is_dr or cat == "DRAMA",
+            category=cat,
+        )
+
     async def fetch_hot_threads(self, limit: int = 20) -> List[ForumThread]:
         """Fetches recent active BGG threads from the public recentadditions RSS feed (no API token needed), filters noise, and assigns categories."""
         threads: List[ForumThread] = []
@@ -174,38 +213,13 @@ class BGGForumScraper(BGGForumScraperContract):
             async with session.get(RSS_HOT_THREADS) as resp:
                 if resp.status == 200:
                     rss_content = await resp.text()
-                    parsed = feedparser.parse(rss_content)
-                    
+                    parsed = await asyncio.to_thread(feedparser.parse, rss_content)
+
                     for entry in parsed.entries[:limit * 3]:
-                        link = entry.link
-                        if "/thread/" not in link:
+                        thread = self._entry_to_thread(entry)
+                        if thread is None or "/thread/" not in thread.url:
                             continue
-                        
-                        m = re.search(r'/thread/(\d+)', link)
-                        thread_id = m.group(1) if m else entry.id
-                        clean_title, forum_name = self._clean_title_and_forum(entry.title)
-
-                        if is_noise_thread(clean_title, forum_name):
-                            continue
-                        
-                        summary = re.sub(r'<[^>]+>', '', entry.get("summary", "")).strip()
-                        summary = re.sub(r'^by\s+[^\n]+\s*', '', summary)
-                        
-                        is_dr = self._is_drama(clean_title)
-                        cat = classify_thread(clean_title, forum_name, summary, is_drama=is_dr)
-
-                        threads.append(ForumThread(
-                            thread_id=thread_id,
-                            title=clean_title,
-                            forum_name=forum_name,
-                            author=entry.get("author", "Unknown"),
-                            reply_count=0,  # RSS doesn't expose reply counts
-                            last_post_at=self._parse_iso(entry.get("published", "")),
-                            url=link,
-                            summary_snippet=summary[:250],
-                            is_drama=is_dr or cat == "DRAMA",
-                            category=cat,
-                        ))
+                        threads.append(thread)
                         if len(threads) >= limit:
                             break
         except Exception as e:
@@ -224,36 +238,13 @@ class BGGForumScraper(BGGForumScraperContract):
             async with session.get(url) as resp:
                 if resp.status == 200:
                     rss_content = await resp.text()
-                    parsed = feedparser.parse(rss_content)
-                    
+                    parsed = await asyncio.to_thread(feedparser.parse, rss_content)
+
                     for entry in parsed.entries[:limit * 2]:
-                        link = entry.link
-                        m = re.search(r'/thread/(\d+)', link)
-                        thread_id = m.group(1) if m else (link.split("/thread/")[1].split("/")[0] if "/thread/" in link else entry.id)
-                        
-                        clean_title, _ = self._clean_title_and_forum(entry.title)
-
-                        if is_noise_thread(clean_title, "1 Player Guild"):
+                        thread = self._entry_to_thread(entry, forum_override="1 Player Guild")
+                        if thread is None:
                             continue
-
-                        summary = re.sub(r'<[^>]+>', '', entry.get("summary", "")).strip()
-                        summary = re.sub(r'^by\s+[^\n]+\s*', '', summary)
-
-                        is_dr = self._is_drama(clean_title)
-                        cat = "DRAMA" if is_dr else "SOLO"
-                        
-                        threads.append(ForumThread(
-                            thread_id=thread_id,
-                            title=clean_title,
-                            forum_name="1 Player Guild",
-                            author=entry.get("author", "Unknown"),
-                            reply_count=0,  # RSS doesn't expose reply counts
-                            last_post_at=self._parse_iso(entry.get("published", "")),
-                            url=entry.link,
-                            summary_snippet=summary[:250],
-                            is_drama=is_dr,
-                            category=cat,
-                        ))
+                        threads.append(thread)
                         if len(threads) >= limit:
                             break
         except Exception as e:
@@ -287,38 +278,23 @@ class BGGForumScraper(BGGForumScraperContract):
             async with session.get(thing_rss_url) as resp:
                 if resp.status == 200:
                     rss_content = await resp.text()
-                    parsed = feedparser.parse(rss_content)
-                    
+                    parsed = await asyncio.to_thread(feedparser.parse, rss_content)
+
                     for entry in parsed.entries:
-                        link = entry.link
-                        if "/thread/" not in link:
-                            continue
-                        
-                        m = re.search(r'/thread/(\d+)', link)
-                        thread_id = m.group(1) if m else entry.id
-                        clean_title, forum_name = self._clean_title_and_forum(entry.title)
-
-                        if is_noise_thread(clean_title, forum_name):
+                        thread = self._entry_to_thread(entry)
+                        if thread is None or "/thread/" not in thread.url:
                             continue
 
-                        summary = re.sub(r'<[^>]+>', '', entry.get("summary", "")).strip()
-                        summary = re.sub(r'^by\s+[^\n]+\s*', '', summary)
+                        # Same quality gate as curation — this endpoint serves
+                        # the idea pipeline, so random rules Q&A stays out.
+                        if not is_post_worthy(
+                            thread.title, thread.forum_name,
+                            thread.summary_snippet or "", [game_name],
+                        ):
+                            continue
+                        thread.game_names_mentioned = [game_name]
 
-                        is_dr = self._is_drama(clean_title)
-                        cat = classify_thread(clean_title, forum_name, summary, is_drama=is_dr)
-
-                        threads.append(ForumThread(
-                            thread_id=thread_id,
-                            title=clean_title,
-                            forum_name=forum_name,
-                            author=entry.get("author", "Unknown"),
-                            reply_count=0,  # RSS doesn't expose reply counts
-                            last_post_at=self._parse_iso(entry.get("published", "")),
-                            url=link,
-                            summary_snippet=summary[:250],
-                            is_drama=is_dr or cat == "DRAMA",
-                            category=cat,
-                        ))
+                        threads.append(thread)
                         if len(threads) >= limit:
                             break
                             
@@ -327,20 +303,28 @@ class BGGForumScraper(BGGForumScraperContract):
 
         return threads
 
+    @staticmethod
+    def _word_match(norm_name: str, norm_text: str) -> bool:
+        """Whole-word match on normalized text — 'terra' must not hit 'terraforming mars'."""
+        # re.escape() escapes spaces too, so join word parts manually.
+        pattern = r"\b" + r"\s+".join(re.escape(p) for p in norm_name.split()) + r"\b"
+        return bool(re.search(pattern, norm_text))
+
     def _match_shelf_games(self, context: str, title: str, shelf_names: List[str]) -> List[str]:
         """
         Matches a thread to games on the user's shelf. `context` carries the
         'Game (Forum)' part parsed from the RSS title; `title` is checked as a
-        fallback (e.g. guild threads have no game prefix).
+        fallback (e.g. guild threads have no game prefix). Matching is
+        word-boundary based to avoid substring false positives.
         """
-        norm_ctx = _normalize(context)
+        game_part = _normalize(context.split(" (")[0])
         norm_title = _normalize(title)
         matched = []
         for name in shelf_names:
             nn = _normalize(name)
             if len(nn) < 4:
                 continue
-            if nn in norm_ctx or nn in norm_title:
+            if self._word_match(nn, game_part) or self._word_match(nn, norm_title):
                 matched.append(name)
         return matched
 
