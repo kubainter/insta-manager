@@ -1,4 +1,4 @@
-import { createApp, ref, computed, onMounted, nextTick, watch, watchEffect } from 'vue';
+import { createApp, ref, computed, onMounted, onBeforeUnmount, nextTick, watch, watchEffect } from 'vue';
 import Sortable from 'sortablejs';
 
 let _onUnauthorized = null;
@@ -54,6 +54,17 @@ const app = createApp({
     const boardLoading = ref(false);
     const boardLoaded = ref(false);
     const appReady = ref(false);
+    const boardFetchedAt = ref(null);
+    const boardDragActive = ref(false);
+    const boardFetchedAtLabel = computed(() => {
+      if (!boardFetchedAt.value) return '—';
+      return boardFetchedAt.value.toLocaleTimeString('pl-PL', { hour12: false });
+    });
+    const BOARD_REFRESH_INTERVAL_MS = 15000;
+    let boardColumnsFingerprint = '';
+    let kanbanRequestSeq = 0;
+    let boardAutoRefreshInFlight = false;
+    let boardRefreshTimer = null;
 
     // Notification toast
     const toastMessage = ref('');
@@ -363,12 +374,23 @@ const app = createApp({
               }
               return true;
             },
+            onStart: () => {
+              boardDragActive.value = true;
+            },
             onEnd: async (evt) => {
-              const cardId = evt.item.getAttribute('data-card-id');
-              const targetCol = evt.to.getAttribute('data-col');
-              const newIndex = evt.newIndex;
-              if (cardId && targetCol) {
-                await moveCardDirect(cardId, targetCol, newIndex);
+              boardDragActive.value = false;
+              try {
+                const cardId = evt.item.getAttribute('data-card-id');
+                const targetCol = evt.to.getAttribute('data-col');
+                const newIndex = evt.newIndex;
+                if (cardId && targetCol) {
+                  await moveCardDirect(cardId, targetCol, newIndex);
+                }
+              } finally {
+                boardDragActive.value = false;
+                nextTick(() => {
+                  boardDragActive.value = false;
+                });
               }
             }
           });
@@ -407,19 +429,28 @@ const app = createApp({
       }
     };
 
-    const fetchKanban = async () => {
+    const fetchKanban = async ({ silent = false } = {}) => {
       fetchUnreadCounts();
-      boardLoading.value = true;
+      const requestSeq = ++kanbanRequestSeq;
+      if (!silent) boardLoading.value = true;
       try {
         const res = await apiFetch('/api/kanban');
+        if (!res.ok) throw new Error(`kanban fetch failed: ${res.status}`);
         const data = await res.json();
-        boardColumns.value = data.columns || {};
-        syncActiveCardFromBoard();
-        initSortable();
+        if (requestSeq !== kanbanRequestSeq) return; // a newer fetch won the race
+        const nextColumns = data.columns || {};
+        const nextFingerprint = JSON.stringify(nextColumns);
+        if (nextFingerprint !== boardColumnsFingerprint) {
+          boardColumns.value = nextColumns;
+          boardColumnsFingerprint = nextFingerprint;
+          syncActiveCardFromBoard();
+          initSortable();
+        }
+        boardFetchedAt.value = new Date();
       } catch (err) {
         console.error('Error fetching kanban:', err);
       } finally {
-        boardLoading.value = false;
+        if (!silent) boardLoading.value = false;
         boardLoaded.value = true;
       }
     };
@@ -5027,6 +5058,32 @@ const app = createApp({
       history.replaceState(null, '', buildHash(newTab, activeKanbanCard.value));
     });
 
+    const refreshBoardIfRelevant = async () => {
+      if (!appReady.value) return;
+      if (activeTab.value !== 'kanban') return;
+      if (document.hidden) return;
+      if (boardDragActive.value) return;
+      if (boardAutoRefreshInFlight) return;
+      boardAutoRefreshInFlight = true;
+      try {
+        await fetchKanban({ silent: true });
+      } finally {
+        boardAutoRefreshInFlight = false;
+      }
+    };
+
+    watch(activeTab, (newTab, oldTab) => {
+      if (newTab === 'kanban' && oldTab !== 'kanban') {
+        void refreshBoardIfRelevant();
+      }
+    });
+
+    const onBoardVisibilityChange = () => {
+      if (!document.hidden) {
+        void refreshBoardIfRelevant();
+      }
+    };
+
     // Readiness attributes on #app (Plan 024): the mount container's own
     // attributes are NOT part of Vue's in-DOM template compilation, so
     // `:data-app-ready` on <div id="app"> would never render. Sync them
@@ -5113,6 +5170,10 @@ const app = createApp({
       boardColumns.value = { ideas: [], preparing: [], studio: [], approved: [], scheduled: [], published: [] };
       boardLoaded.value = false;
       boardLoading.value = false;
+      boardFetchedAt.value = null;
+      boardColumnsFingerprint = '';
+      boardDragActive.value = false;
+      kanbanRequestSeq += 1;
       appReady.value = false;
       activeKanbanCard.value = null;
       captionConflict.value = null;
@@ -5167,6 +5228,8 @@ const app = createApp({
       if (ok) {
         await loadInitialData();
       }
+      document.addEventListener('visibilitychange', onBoardVisibilityChange);
+      boardRefreshTimer = setInterval(refreshBoardIfRelevant, BOARD_REFRESH_INTERVAL_MS);
 
       // Modal a11y: focus moves into the dialog on open, returns on close, Tab is trapped
       let modalPrevFocus = null;
@@ -5209,6 +5272,14 @@ const app = createApp({
       });
     });
 
+    onBeforeUnmount(() => {
+      if (boardRefreshTimer) {
+        clearInterval(boardRefreshTimer);
+        boardRefreshTimer = null;
+      }
+      document.removeEventListener('visibilitychange', onBoardVisibilityChange);
+    });
+
     return {
       activeTab,
       tabs,
@@ -5218,6 +5289,8 @@ const app = createApp({
       dismissToast,
       boardLoading,
       boardLoaded,
+      boardFetchedAt,
+      boardFetchedAtLabel,
       appReady,
       clampPhotoSettings,
       ENHANCEMENT_PRESETS,

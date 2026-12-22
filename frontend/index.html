@@ -428,13 +428,22 @@
             </h2>
             <p class="text-xs text-neutral-400 mt-0.5">Zamknięty obieg kart: od notatki ze stołu do opublikowanego posta na Instagramie</p>
           </div>
-          <button 
-            @click="openNewCardModal"
-            class="px-4 py-2 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition flex items-center gap-2"
-          >
-            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
-            Nowy pomysł na post
-          </button>
+          <div class="flex flex-wrap items-center gap-3">
+            <div
+              data-testid="board-freshness"
+              class="text-xs text-neutral-500 whitespace-nowrap"
+              title="Czas ostatniej udanej synchronizacji Pipeline"
+            >
+              Dane z {{ boardFetchedAtLabel }}<span v-if="boardLoading"> · odświeżanie…</span>
+            </div>
+            <button
+              @click="openNewCardModal"
+              class="px-4 py-2 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition flex items-center gap-2"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
+              Nowy pomysł na post
+            </button>
+          </div>
         </div>
 
         <!-- Kanban Columns Grid -->
