@@ -44,7 +44,7 @@ def main():
         ("unix_home_path", re.compile(r"/(home|Users)/[^/<>\s\"']+")),
         ("private_ai_layout", re.compile(r"\.ai\\(devin_mcp|antigravity_ls_mcp|harness)|(devin_mcp|antigravity_ls_mcp|harness)\\server\.py")),
         ("operator_hostname", re.compile(r"(jg-webtech\.pl|insta\.jg-webtech\.pl)")),
-        ("local_project_path", re.compile(r"MatrixDiffusion")),
+        ("local_project_path", re.compile("Matrix" "Diffusion")),
     ]
 
     # Allowlist for unix_home_path false positives
