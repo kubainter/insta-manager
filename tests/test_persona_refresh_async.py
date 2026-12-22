@@ -58,7 +58,7 @@ def test_status_idle_initially():
 def test_done_result_shape(monkeypatch):
     _reset_persona_refresh_state()
 
-    async def fake_persona_refresh(publisher, limit=25, media=None):
+    async def fake_persona_refresh(publisher, limit=25, media=None, exclude_media_ids=None):
         return {"style_summary": "test style", "analysis_engine": "botex_cloud"}
 
     _patch_pipeline(monkeypatch, fake_persona_refresh)
@@ -95,7 +95,7 @@ def test_single_flight_second_post_409(monkeypatch):
     # After the fake run ends, a new refresh is accepted again
     _reset_persona_refresh_state()
 
-    async def fake_persona_refresh(publisher, limit=25, media=None):
+    async def fake_persona_refresh(publisher, limit=25, media=None, exclude_media_ids=None):
         return {"style_summary": "ok"}
 
     _patch_pipeline(monkeypatch, fake_persona_refresh)
@@ -110,7 +110,7 @@ def test_cancelled_task_recovers_state(monkeypatch):
     _reset_persona_refresh_state()
     gate = threading.Event()
 
-    async def slow_persona_refresh(publisher, limit=25, media=None):
+    async def slow_persona_refresh(publisher, limit=25, media=None, exclude_media_ids=None):
         await asyncio.to_thread(gate.wait, 10)
         return {"style_summary": "slow"}
 
