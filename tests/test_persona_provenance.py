@@ -152,6 +152,7 @@ def test_snapshot_written_once(client):
         first = client.put(
             f"/api/posts/{post_id}",
             json={
+                "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
                 "caption": "Pierwsza wersja AI",
                 "generated_caption": "Pierwsza wersja AI",
                 "generated_caption_snapshot": "Pierwsza wersja AI",
@@ -163,6 +164,7 @@ def test_snapshot_written_once(client):
         second = client.put(
             f"/api/posts/{post_id}",
             json={
+                "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
                 "caption": "Druga wersja AI",
                 "generated_caption": "Druga wersja AI",
                 "generated_caption_snapshot": "Druga wersja AI",
@@ -189,6 +191,7 @@ async def test_unedited_ai_excluded_from_corpus(client, monkeypatch, tmp_path):
         res = client.put(
             f"/api/posts/{post_id}",
             json={
+                "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
                 "caption": "AI caption o grze #solo",
                 "generated_caption": "AI caption o grze #solo",
                 "generated_caption_snapshot": "AI caption o grze #solo",
@@ -220,6 +223,7 @@ async def test_edited_ai_included(client, monkeypatch, tmp_path):
         res = client.put(
             f"/api/posts/{post_id}",
             json={
+                "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
                 "caption": "AI caption o grze #solo — poprawione przez operatora",
                 "generated_caption": "AI caption o grze #solo",
                 "generated_caption_snapshot": "AI caption o grze #solo",
@@ -247,6 +251,7 @@ async def test_legacy_posts_included(client, monkeypatch, tmp_path):
         res = client.put(
             f"/api/posts/{post_id}",
             json={
+                "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
                 "caption": "Stary reczny opis",
                 "external_id": "m1",
             },

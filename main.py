@@ -39,7 +39,9 @@ from contracts.proactive_radar import HotnessGame, ShelfGameSummary, IdeaSuggest
 from core.bgg_csv_parser import parse_bgg_csv
 from core.copy_engine import CopyEngine, sanitize_llm_artifacts
 from core.db import (
+    CAPTION_TEXT_FIELDS,
     DEFAULT_DB_PATH,
+    PostVersionConflictError,
     activate_persona_version,
     append_post_audit_event,
     append_security_audit_event,
@@ -578,6 +580,19 @@ def _append_audit(
     )
 
 
+def _caption_version_conflict_detail(post: Post, code: str) -> Dict[str, Any]:
+    return {
+        "code": code,
+        "message": "Treść posta zmieniła się w innej sesji. Zapis został wstrzymany; odśwież i rozwiąż konflikt.",
+        "current_caption_version": post.caption_version,
+        "current_updated_at": post.updated_at,
+        "current_caption": post.caption,
+        "current_generated_caption": post.generated_caption,
+        "current_threads_caption": post.threads_caption,
+        "current_first_comment": post.first_comment,
+    }
+
+
 def _safe_media_path_or_400(raw_path: str) -> Path:
     try:
         return resolve_safe_media_path(raw_path)
@@ -1103,6 +1118,7 @@ def api_update_post(
         raise HTTPException(status_code=404, detail="Post not found")
     card = get_card(existing.kanban_card_id)
     update_data = update_in.model_dump(exclude_unset=True)
+    base_caption_version = update_data.pop("base_caption_version", None)
 
     # The generated-caption snapshot is write-once provenance (first AI output
     # wins); later re-composes/edits update generated_caption but never this.
@@ -1125,6 +1141,12 @@ def api_update_post(
 
     if existing.publish_status == "published" or (card and card.status == "published"):
         raise HTTPException(status_code=409, detail="Opublikowany post jest tylko do odczytu.")
+
+    if set(update_data) & CAPTION_TEXT_FIELDS and base_caption_version is None:
+        raise HTTPException(
+            status_code=409,
+            detail=_caption_version_conflict_detail(existing, "caption_base_version_required"),
+        )
 
     _validate_post_media_payload(update_data)
 
@@ -1152,7 +1174,17 @@ def api_update_post(
         update_data["scheduled_for"] = None
 
     before = _audit_snapshot(existing, card)
-    post = update_post(post_id, PostUpdate(**update_data))
+    try:
+        post = update_post(
+            post_id,
+            PostUpdate(**update_data),
+            expected_caption_version=base_caption_version,
+        )
+    except PostVersionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_caption_version_conflict_detail(exc.current_post, "caption_version_conflict"),
+        ) from exc
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
 

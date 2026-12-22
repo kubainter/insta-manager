@@ -51,7 +51,11 @@ def _make_post(client, thumbnail_url=None):
     assert len(matching) == 1
     post_id = matching[0]["post"]["id"]
 
-    update = {"caption": "Test caption #planszowki", "generated_caption": "Test caption"}
+    update = {
+        "caption": "Test caption #planszowki",
+        "generated_caption": "Test caption",
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
+    }
     if thumbnail_url:
         update["thumbnail_url"] = thumbnail_url
     upd = client.put(f"/api/posts/{post_id}", json=update)

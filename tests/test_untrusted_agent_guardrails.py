@@ -102,6 +102,7 @@ def test_agent_can_create_edit_and_move_within_working_stages(
     image = media_factory()
     fake_author_stamp = "2000-01-01T00:00:00+00:00"
     updated = agent_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": agent_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Roboczy opis od asystenta. #planszowki",
         "media_paths": [_media_path(image)],
         "operator_note": "Kadr i opis są gotowe do sprawdzenia przez operatora.",
@@ -202,6 +203,7 @@ def test_agent_cannot_move_to_approved_or_tamper_after_approval(
     original_caption = "Oryginalny opis zatwierdzony przez operatora."
 
     update = agent_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": agent_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": original_caption,
         "media_paths": [_media_path(image)],
     })
@@ -251,6 +253,7 @@ def test_content_edit_auto_unapproves_post(admin_client, media_factory, card_cle
     image = media_factory()
 
     update = admin_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": admin_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Opis gotowy do zatwierdzenia.",
         "media_paths": [_media_path(image)],
     })
@@ -260,6 +263,7 @@ def test_content_edit_auto_unapproves_post(admin_client, media_factory, card_cle
     assert approve.json()["is_approved"] is True
 
     edited = admin_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": admin_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Opis zmieniony po zatwierdzeniu.",
     })
     assert edited.status_code == 200
@@ -340,6 +344,7 @@ def test_pre_approval_media_gate_blocks_bad_aspect_ratio(admin_client, media_fac
 
     bad_image = media_factory(width=1000, height=300)
     update_bad = admin_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": admin_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Opis ze zdjęciem o złych proporcjach.",
         "media_paths": [_media_path(bad_image)],
     })
@@ -368,6 +373,7 @@ def test_is_test_card_never_publishes_live(admin_client, media_factory, card_cle
     image = media_factory()
 
     update = admin_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": admin_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Karta testowa do lokalnej symulacji.",
         "media_paths": [_media_path(image)],
         "is_test": True,
@@ -428,9 +434,9 @@ def test_audit_log_records_agent_edits_and_admin_can_revert(agent_client, admin_
 
     original_caption = "Pierwotny opis roboczy."
     changed_caption = "Opis zmieniony przez asystenta."
-    first = agent_client.put(f"/api/posts/{post_id}", json={"caption": original_caption})
+    first = agent_client.put(f"/api/posts/{post_id}", json={"base_caption_version": agent_client.get(f"/api/posts/{post_id}").json()["caption_version"], "caption": original_caption})
     assert first.status_code == 200
-    second = agent_client.put(f"/api/posts/{post_id}", json={"caption": changed_caption})
+    second = agent_client.put(f"/api/posts/{post_id}", json={"base_caption_version": agent_client.get(f"/api/posts/{post_id}").json()["caption_version"], "caption": changed_caption})
     assert second.status_code == 200
 
     audit = admin_client.get(f"/api/posts/{post_id}/audit-log")
@@ -491,6 +497,7 @@ def test_dry_run_blocked_for_agent_on_approved_and_for_all_on_published(
     image = media_factory()
 
     update = agent_client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": agent_client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Roboczy opis gotowy do zatwierdzenia. #planszowki",
         "media_paths": [_media_path(image)],
     })

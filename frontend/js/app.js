@@ -685,6 +685,9 @@ const app = createApp({
       validationMessage.value = '';
       pendingCaptionProposal.value = null;
       captionUndoSnapshot.value = null;
+      captionConflict.value = null;
+      captionBaseVersion.value = null;
+      clearTimeout(captionSaveTimer);
 
       // Ensure post object exists on card
       if (!card.post && card.id) {
@@ -700,6 +703,10 @@ const app = createApp({
           console.error('Error fetching post for card:', err);
         }
       }
+
+      captionBaseVersion.value = card.post && typeof card.post.caption_version === 'number'
+        ? card.post.caption_version
+        : null;
 
       // 2. Sync Post content into Studio & Copywriter
       if (card.post) {
@@ -767,6 +774,9 @@ const app = createApp({
     };
 
     const clearActiveCard = () => {
+      captionConflict.value = null;
+      captionBaseVersion.value = null;
+      clearTimeout(captionSaveTimer);
       activeKanbanCard.value = null;
       showToast('Odłączono aktywny post');
     };
@@ -1263,6 +1273,17 @@ const app = createApp({
         parts.push('Permalink zapisany po publikacji');
       }
       return parts.join(' · ');
+    };
+
+    const auditCaptionVersions = (ev) => {
+      const before = ev?.before_state || {};
+      const after = ev?.after_state || {};
+      const changedField = ['caption', 'generated_caption'].find((field) => before[field] !== after[field]);
+      if (!changedField) return null;
+      return {
+        before: before[changedField] || '',
+        after: after[changedField] || '',
+      };
     };
 
     const loadAuditLog = async (postId) => {
@@ -2347,6 +2368,8 @@ const app = createApp({
     const generationElapsed = ref(0);
     const pendingCaptionProposal = ref(null);
     const captionUndoSnapshot = ref(null);
+    const captionBaseVersion = ref(null);
+    const captionConflict = ref(null);
     let generationTimer = null;
 
     const startGenerationPhase = (phase) => {
@@ -2372,16 +2395,68 @@ const app = createApp({
 
     // Caption writes to /api/posts/{id} are serialized through a FIFO chain:
     // HTTP requests can complete out of order, and a stale autosave must never
-    // overwrite an explicit apply/undo write.
+    // overwrite an explicit apply/undo write. The base version is read when the
+    // queued write executes, so same-session FIFO writes chain onto the newest
+    // successful server version instead of overwriting each other.
     let captionWriteChain = Promise.resolve();
-    const enqueueCaptionWrite = (postId, payload) => {
-      const run = captionWriteChain.then(() => apiFetch(`/api/posts/${postId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      }));
+    const enqueueCaptionWrite = (postId, payload, conflictSource = 'editor') => {
+      const run = captionWriteChain.then(async () => {
+        if (captionConflict.value) {
+          return new Response(JSON.stringify({ detail: 'caption write paused until conflict resolution' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (captionBaseVersion.value === null || captionBaseVersion.value === undefined) {
+          showToast('Brak wersji captionu — zamknij i otwórz kartę ponownie przed edycją.');
+          throw new Error('missing caption base version');
+        }
+        const body = { ...payload, base_caption_version: captionBaseVersion.value };
+        const res = await apiFetch(`/api/posts/${postId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.clone().json().catch(() => null);
+        if (res.ok && data && typeof data.caption_version === 'number') {
+          captionBaseVersion.value = data.caption_version;
+          if (activeKanbanCard.value?.post?.id === postId) {
+            activeKanbanCard.value.post.caption_version = data.caption_version;
+          }
+          captionConflict.value = null;
+        } else if (res.status === 409) {
+          handleCaptionConflict(postId, data, payload, conflictSource);
+        }
+        return res;
+      });
       captionWriteChain = run.catch(() => {});
       return run;
+    };
+
+    const handleCaptionConflict = (postId, responseData, attemptedPayload, conflictSource = 'editor') => {
+      const detail = responseData && typeof responseData.detail === 'object' ? responseData.detail : null;
+      if (!detail || !['caption_version_conflict', 'caption_base_version_required'].includes(detail.code)) {
+        return false;
+      }
+      clearTimeout(captionSaveTimer);
+      captionConflict.value = {
+        postId,
+        attemptedPayload: attemptedPayload ? { ...attemptedPayload } : null,
+        source: conflictSource,
+        remoteVersion: detail.current_caption_version,
+        remoteCaption: detail.current_generated_caption || detail.current_caption || '',
+        remoteThreadsCaption: detail.current_threads_caption || '',
+        remoteFirstComment: detail.current_first_comment || '',
+        localCaption: activeCaption.value,
+        attemptedCaption: attemptedPayload && typeof attemptedPayload.caption === 'string' ? attemptedPayload.caption : null,
+      };
+      return true;
+    };
+
+    const captionConflictBlocksWrite = (notify = false) => {
+      if (!captionConflict.value) return false;
+      if (notify) showToast('Najpierw rozwiąż konflikt edycji captionu.');
+      return true;
     };
 
     const fetchCopyEngineStatus = async () => {
@@ -2681,20 +2756,22 @@ const app = createApp({
       // longer matches what apply wrote.
       captionUndoSnapshot.value = null;
       clearTimeout(captionSaveTimer);
+      if (captionConflict.value) return;
       captionSaveTimer = setTimeout(() => {
         saveCaptionToActiveCard();
       }, 500);
     };
 
     const saveCaptionToActiveCard = async () => {
+      if (captionConflictBlocksWrite(false)) return;
       const postId = await getActivePostId();
       if (postId) {
         try {
-          await enqueueCaptionWrite(postId, {
+          const res = await enqueueCaptionWrite(postId, {
             caption: activeCaption.value,
             generated_caption: activeCaption.value,
           });
-          if (activeKanbanCard.value && activeKanbanCard.value.post) {
+          if (res.ok && activeKanbanCard.value && activeKanbanCard.value.post) {
             activeKanbanCard.value.post.caption = activeCaption.value;
             activeKanbanCard.value.post.generated_caption = activeCaption.value;
           }
@@ -2705,15 +2782,12 @@ const app = createApp({
     };
 
     const saveFirstComment = async () => {
+      if (captionConflictBlocksWrite(false)) return;
       const postId = await getActivePostId();
       if (postId) {
         try {
-          await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ first_comment: firstComment.value || null }),
-          });
-          if (activeKanbanCard.value && activeKanbanCard.value.post) {
+          const res = await enqueueCaptionWrite(postId, { first_comment: firstComment.value || null }, 'payload');
+          if (res.ok && activeKanbanCard.value && activeKanbanCard.value.post) {
             activeKanbanCard.value.post.first_comment = firstComment.value || null;
           }
         } catch (err) {
@@ -2723,6 +2797,7 @@ const app = createApp({
     };
 
     const sanitizeCaption = async () => {
+      if (captionConflictBlocksWrite(true)) return;
       const pairs = [
         [activeCaption, 'caption'],
         [threadsCaption, 'threads_caption'],
@@ -2746,14 +2821,17 @@ const app = createApp({
             captionUndoSnapshot.value = null;
             const postId = await getActivePostId();
             if (postId) {
-              await enqueueCaptionWrite(postId, { [field]: data.cleaned, ...(field === 'caption' ? { generated_caption: data.cleaned } : {}) });
+              const writeRes = await enqueueCaptionWrite(postId, { [field]: data.cleaned, ...(field === 'caption' ? { generated_caption: data.cleaned } : {}) }, 'payload');
+              if (writeRes.status === 409) break;
             }
           }
         }
-        showToast(changedAny
-          ? 'Wyczyszczono artefakty AI (długie myślniki, cudzysłowy, markdown)'
-          : 'Tekst jest już czysty — brak artefaktów AI');
-        if (activeKanbanCard.value && activeKanbanCard.value.post) {
+        if (!captionConflict.value) {
+          showToast(changedAny
+            ? 'Wyczyszczono artefakty AI (długie myślniki, cudzysłowy, markdown)'
+            : 'Tekst jest już czysty — brak artefaktów AI');
+        }
+        if (!captionConflict.value && activeKanbanCard.value && activeKanbanCard.value.post) {
           activeKanbanCard.value.post.caption = activeCaption.value;
           activeKanbanCard.value.post.generated_caption = activeCaption.value;
           activeKanbanCard.value.post.threads_caption = threadsCaption.value;
@@ -2874,6 +2952,7 @@ const app = createApp({
     };
 
     const applyCaptionProposal = async () => {
+      if (captionConflictBlocksWrite(true)) return;
       const proposal = pendingCaptionProposal.value;
       if (!proposal) return;
       const postId = await getActivePostId();
@@ -2906,10 +2985,12 @@ const app = createApp({
           persona_version: proposal.persona_version,
           copy_engine: proposal.copy_engine || proposal.engine || null,
           ...snapshotPayload,
-        });
+        }, 'payload');
         if (!res.ok) {
           captionUndoSnapshot.value = null;
-          showToast('Nie udało się zapisać propozycji w poście');
+          if (!(res.status === 409 && captionConflict.value)) {
+            showToast('Nie udało się zapisać propozycji w poście');
+          }
           return;
         }
         activeCaption.value = proposal.caption;
@@ -2943,6 +3024,7 @@ const app = createApp({
     };
 
     const undoCaptionApply = async () => {
+      if (captionConflictBlocksWrite(true)) return;
       const snapshot = captionUndoSnapshot.value;
       if (!snapshot) return;
       const postId = await getActivePostId();
@@ -2956,9 +3038,11 @@ const app = createApp({
           hook_type: snapshot.hook_type,
           persona_version: snapshot.persona_version,
           copy_engine: snapshot.copy_engine,
-        });
+        }, 'payload');
         if (!res.ok) {
-          showToast('Nie udało się cofnąć zastosowania');
+          if (!(res.status === 409 && captionConflict.value)) {
+            showToast('Nie udało się cofnąć zastosowania');
+          }
           return;
         }
         activeCaption.value = snapshot.generated_caption || snapshot.caption || '';
@@ -3000,6 +3084,56 @@ const app = createApp({
       }).catch(() => {
         showToast('Nie udało się skopiować automatycznie.');
       });
+    };
+
+    const resolveCaptionConflictUseServer = async () => {
+      const conflict = captionConflict.value;
+      if (!conflict) return;
+      captionBaseVersion.value = typeof conflict.remoteVersion === 'number' ? conflict.remoteVersion : null;
+      activeCaption.value = conflict.remoteCaption || '';
+      threadsCaption.value = conflict.remoteThreadsCaption || '';
+      firstComment.value = conflict.remoteFirstComment || '';
+      const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
+      activeHashtagCount.value = tags.length;
+      if (activeKanbanCard.value?.post?.id === conflict.postId) {
+        activeKanbanCard.value.post.caption = conflict.remoteCaption || null;
+        activeKanbanCard.value.post.generated_caption = conflict.remoteCaption || null;
+        activeKanbanCard.value.post.threads_caption = conflict.remoteThreadsCaption || null;
+        activeKanbanCard.value.post.first_comment = conflict.remoteFirstComment || null;
+        activeKanbanCard.value.post.caption_version = conflict.remoteVersion;
+      }
+      captionConflict.value = null;
+      clearTimeout(captionSaveTimer);
+      await fetchKanban();
+      showToast('Wczytano wersję z serwera.');
+    };
+
+    const resolveCaptionConflictKeepMine = async () => {
+      const conflict = captionConflict.value;
+      if (!conflict) return;
+      captionBaseVersion.value = typeof conflict.remoteVersion === 'number' ? conflict.remoteVersion : null;
+      captionConflict.value = null;
+      clearTimeout(captionSaveTimer);
+      if (conflict.source === 'payload' && conflict.attemptedPayload) {
+        await enqueueCaptionWrite(conflict.postId, { ...conflict.attemptedPayload }, 'payload');
+      } else {
+        await saveCaptionToActiveCard();
+      }
+      if (!captionConflict.value) {
+        showToast('Ponowiono zapis twojej wersji.');
+      }
+    };
+
+    const copyCaptionConflictMine = () => {
+      const conflict = captionConflict.value;
+      if (!conflict) return;
+      const attempted = conflict.attemptedCaption;
+      const local = activeCaption.value || conflict.localCaption || '';
+      let text = attempted || local;
+      if (attempted && local && attempted !== local) {
+        text = `PRÓBA ZAPISU:\n${attempted}\n\nAKTUALNY EDYTOR:\n${local}`;
+      }
+      if (text) copyText(text);
     };
 
     const renderedMockupUrl = ref(null);
@@ -3532,6 +3666,7 @@ const app = createApp({
         showToast('Najpierw wybierz aktywny projekt, do którego wstawić sygnaturę.');
         return;
       }
+      if (captionConflictBlocksWrite(true)) return;
       if (sig.kind === 'first_comment') {
         firstComment.value = firstComment.value.trim() ? `${firstComment.value.trim()}\n\n${content}` : content;
         await saveFirstComment();
@@ -3545,12 +3680,8 @@ const app = createApp({
         const body = sig.kind === 'threads'
           ? { threads_caption: threadsCaption.value }
           : { caption: activeCaption.value, generated_caption: activeCaption.value };
-        await apiFetch(`/api/posts/${postId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-        if (activeKanbanCard.value.post) {
+        const res = await enqueueCaptionWrite(postId, body, 'payload');
+        if (res.ok && activeKanbanCard.value.post) {
           if (sig.kind === 'threads') {
             activeKanbanCard.value.post.threads_caption = threadsCaption.value;
           } else {
@@ -3559,7 +3690,9 @@ const app = createApp({
           }
         }
       }
-      showToast('Wstawiono sygnaturę do aktywnej treści');
+      if (!captionConflict.value) {
+        showToast('Wstawiono sygnaturę do aktywnej treści');
+      }
     };
 
     // ----------------------------------------------------
@@ -4982,6 +5115,9 @@ const app = createApp({
       boardLoading.value = false;
       appReady.value = false;
       activeKanbanCard.value = null;
+      captionConflict.value = null;
+      captionBaseVersion.value = null;
+      clearTimeout(captionSaveTimer);
       games.value = [];
       publishers.value = [];
       publisherFilter.value = '';
@@ -5239,6 +5375,11 @@ const app = createApp({
       generationElapsed,
       pendingCaptionProposal,
       captionUndoSnapshot,
+      captionBaseVersion,
+      captionConflict,
+      resolveCaptionConflictUseServer,
+      resolveCaptionConflictKeepMine,
+      copyCaptionConflictMine,
       composeSelectedCaption,
       applyCaptionProposal,
       undoCaptionApply,
@@ -5439,6 +5580,7 @@ const app = createApp({
       formatDateTimeWithSeconds,
       getAuditActionLabel,
       formatAuditEventDetail,
+      auditCaptionVersions,
 
       // Plan 017: Inbound IG comments
       postComments,

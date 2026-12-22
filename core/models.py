@@ -223,6 +223,7 @@ class Post(BaseModel):
     operator_note: Optional[str] = Field(default=None, max_length=1000)
     operator_note_author: Optional[str] = None
     operator_note_at: Optional[str] = None
+    caption_version: int = 0
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -311,6 +312,7 @@ class PostUpdate(BaseModel):
     operator_note: Optional[str] = Field(default=None, max_length=1000)
     operator_note_author: Optional[str] = None
     operator_note_at: Optional[str] = None
+    base_caption_version: Optional[int] = None
 
 
 class EvidenceItem(BaseModel):

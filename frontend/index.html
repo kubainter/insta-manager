@@ -1624,6 +1624,19 @@
                     <div v-if="formatAuditEventDetail(ev)" class="text-neutral-300 break-words">
                       {{ formatAuditEventDetail(ev) }}
                     </div>
+                    <details v-if="auditCaptionVersions(ev)" data-testid="audit-caption-diff" class="pt-1">
+                      <summary class="cursor-pointer text-neutral-400 hover:text-neutral-200">Pokaż caption przed/po</summary>
+                      <div class="mt-1.5 grid gap-2">
+                        <div>
+                          <div class="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 mb-0.5">Przed</div>
+                          <pre class="whitespace-pre-wrap max-h-40 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-300 font-sans">{{ auditCaptionVersions(ev).before }}</pre>
+                        </div>
+                        <div>
+                          <div class="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 mb-0.5">Po</div>
+                          <pre class="whitespace-pre-wrap max-h-40 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-300 font-sans">{{ auditCaptionVersions(ev).after }}</pre>
+                        </div>
+                      </div>
+                    </details>
                   </div>
                   <button
                     v-if="authState.role === 'admin' && !['publish', 'publish_failed'].includes(ev.action)"
@@ -2466,6 +2479,60 @@
                   {{ activeCaption || 'Twój post pojawi się tutaj po zastosowaniu propozycji lub ręcznej edycji...' }}
                 </div>
 
+                <!-- Caption concurrency conflict recovery -->
+                <div
+                  v-if="captionConflict"
+                  data-testid="caption-conflict-panel"
+                  class="mt-2 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-2.5 text-xs"
+                >
+                  <div class="font-semibold text-amber-300">Konflikt równoległej edycji — autozapis wstrzymany</div>
+                  <p class="text-neutral-300 leading-relaxed">
+                    Treść zmieniła się w innej sesji. Porównaj wersje, skopiuj swoją treść albo świadomie nadpisz serwer.
+                  </p>
+                  <div>
+                    <div class="text-[11px] font-semibold text-neutral-400 mb-1">Wersja na serwerze</div>
+                    <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.remoteCaption }}</pre>
+                  </div>
+                  <div v-if="captionConflict.attemptedCaption">
+                    <div class="text-[11px] font-semibold text-neutral-400 mb-1">Próba zapisu</div>
+                    <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.attemptedCaption }}</pre>
+                  </div>
+                  <div v-if="captionConflict.localCaption && captionConflict.localCaption !== captionConflict.attemptedCaption">
+                    <div class="text-[11px] font-semibold text-neutral-400 mb-1">Twoja nieszapisana wersja</div>
+                    <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.localCaption }}</pre>
+                  </div>
+                  <div v-if="!captionConflict.attemptedCaption && captionConflict.localCaption">
+                    <div class="text-[11px] font-semibold text-neutral-400 mb-1">Twoja nieszapisana wersja</div>
+                    <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.localCaption }}</pre>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid="caption-conflict-use-server"
+                      @click="resolveCaptionConflictUseServer"
+                      class="px-2.5 py-1.5 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 font-semibold"
+                    >
+                      Użyj wersji z serwera
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="caption-conflict-keep-mine"
+                      @click="resolveCaptionConflictKeepMine"
+                      class="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 font-semibold"
+                    >
+                      Zapisz moją wersję
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="caption-conflict-copy-mine"
+                      @click="copyCaptionConflictMine"
+                      class="px-2.5 py-1.5 rounded-lg bg-elevated hover:bg-subtle text-neutral-300 font-semibold"
+                    >
+                      Kopiuj moją wersję
+                    </button>
+                  </div>
+                </div>
+
                 <!-- Live Quick Edit Area -->
                 <div class="pt-2 border-t border-subtle">
                   <label class="block text-xs text-neutral-400 mb-1" for="live-caption">
@@ -2667,6 +2734,19 @@
                     <div v-if="formatAuditEventDetail(ev)" class="text-neutral-300 break-words">
                       {{ formatAuditEventDetail(ev) }}
                     </div>
+                    <details v-if="auditCaptionVersions(ev)" data-testid="audit-caption-diff" class="pt-1">
+                      <summary class="cursor-pointer text-neutral-400 hover:text-neutral-200">Pokaż caption przed/po</summary>
+                      <div class="mt-1.5 grid gap-2">
+                        <div>
+                          <div class="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 mb-0.5">Przed</div>
+                          <pre class="whitespace-pre-wrap max-h-40 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-300 font-sans">{{ auditCaptionVersions(ev).before }}</pre>
+                        </div>
+                        <div>
+                          <div class="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 mb-0.5">Po</div>
+                          <pre class="whitespace-pre-wrap max-h-40 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-300 font-sans">{{ auditCaptionVersions(ev).after }}</pre>
+                        </div>
+                      </div>
+                    </details>
                   </div>
                   <button
                     v-if="authState.role === 'admin' && !['publish', 'publish_failed'].includes(ev.action)"

@@ -321,6 +321,7 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             ("persona_version", "INTEGER"),
             ("copy_engine", "TEXT"),
             ("generated_caption_snapshot", "TEXT"),
+            ("caption_version", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in post_cols:
                 conn.execute(f"ALTER TABLE posts ADD COLUMN {col} {ddl}")
@@ -695,11 +696,21 @@ def create_post(post_in: PostCreate, db_path: Path | str = DEFAULT_DB_PATH) -> P
     return get_post(post_id, db_path)  # type: ignore
 
 
+CAPTION_TEXT_FIELDS = {"caption", "generated_caption", "threads_caption", "first_comment"}
+
+
+class PostVersionConflictError(Exception):
+    def __init__(self, current_post: Post):
+        super().__init__("post caption version conflict")
+        self.current_post = current_post
+
+
 def _row_to_post(row: sqlite3.Row) -> Post:
     d = dict(row)
     d["is_approved"] = bool(d["is_approved"])
     d["is_test"] = bool(d.get("is_test") or 0)
     d["publish_attempts"] = int(d.get("publish_attempts") or 0)
+    d["caption_version"] = int(d.get("caption_version") or 0)
     insights_raw = d.pop("insights_json", None)
     if insights_raw and not d.get("insights"):
         try:
@@ -725,14 +736,31 @@ def get_post_by_card_id(card_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> 
         return _row_to_post(row)
 
 
-def update_post(post_id: str, post_update: PostUpdate, db_path: Path | str = DEFAULT_DB_PATH) -> Optional[Post]:
+def update_post(
+    post_id: str,
+    post_update: PostUpdate,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    *,
+    expected_caption_version: Optional[int] = None,
+) -> Optional[Post]:
     existing = get_post(post_id, db_path)
     if not existing:
         return None
 
     update_dict = post_update.model_dump(exclude_unset=True)
+    update_dict.pop("base_caption_version", None)
+    # The version is server-computed optimistic-concurrency state, never a
+    # client-writable column.
+    update_dict.pop("caption_version", None)
     if not update_dict:
         return existing
+
+    caption_text_changed = any(
+        field in update_dict and getattr(existing, field, None) != update_dict[field]
+        for field in CAPTION_TEXT_FIELDS
+    )
+    if caption_text_changed:
+        update_dict["caption_version"] = int(existing.caption_version or 0) + 1
 
     if "is_approved" in update_dict and update_dict["is_approved"] is not None:
         update_dict["is_approved"] = 1 if update_dict["is_approved"] else 0
@@ -749,9 +777,20 @@ def update_post(post_id: str, post_update: PostUpdate, db_path: Path | str = DEF
     clauses = [f"{k} = :{k}" for k in update_dict.keys()]
     params = dict(update_dict)
     params["id"] = post_id
+    where_clause = "WHERE id = :id"
+    if expected_caption_version is not None:
+        where_clause += " AND caption_version = :expected_caption_version"
+        params["expected_caption_version"] = expected_caption_version
 
     with db_session(db_path) as conn:
-        conn.execute(f"UPDATE posts SET {', '.join(clauses)} WHERE id = :id", params)
+        cursor = conn.execute(f"UPDATE posts SET {', '.join(clauses)} {where_clause}", params)
+        rowcount = cursor.rowcount
+
+    if rowcount == 0:
+        current = get_post(post_id, db_path)
+        if current:
+            raise PostVersionConflictError(current)
+        return None
 
     return get_post(post_id, db_path)
 
