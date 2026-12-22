@@ -1003,6 +1003,7 @@ const app = createApp({
       photoSettings.value.denoiseStrength = p.denoiseStrength;
       photoSettings.value.wbShift = p.wbShift;
       clampPhotoSettings();
+      if (photoOpsMode.value === 'advanced') seedOpsDraft();
       // The deep photoSettings watcher already schedules the same preview path
       // used by manual slider changes, so avoid a duplicate direct request here.
       showToast(`Preset: ${p.label}`);
@@ -1428,6 +1429,12 @@ const app = createApp({
       schedulePreview();
     }, { deep: true });
 
+    // Plan 053: catalog load + histogram refresh triggers
+    watch(uploadedImagePath, (p) => {
+      if (p && !photoOpsCatalogLoaded.value) loadPhotoOpsCatalog();
+    });
+    watch(photoPreviewUrl, () => nextTick(updateHistogram));
+
     watch(studioMode, () => {
       if (studioMode.value === 'spotlight' && photoSettings.value.aspectRatio === '1.91:1') {
         photoSettings.value.aspectRatio = '4:5';
@@ -1591,6 +1598,12 @@ const app = createApp({
       ...(cropTouched.value
         ? { crop_zoom: cropZoom.value, crop_cx: cropCx.value, crop_cy: cropCy.value }
         : {}),
+      // Plan 053: ops stack — compiled basic ops, user draft in advanced mode,
+      // plus the perspective quad when the picker is active. Omitted entirely
+      // when the catalog failed and mode is basic -> pure legacy request.
+      ...(photoOpsCatalogLoaded.value || photoOpsMode.value === 'advanced'
+        ? { ops: [...perspectiveOps(), ...effectiveOps()] }
+        : {}),
     });
 
     const processPhotoPreview = async () => {
@@ -1603,6 +1616,10 @@ const app = createApp({
           body: JSON.stringify(buildPhotoPayload()),
         });
         const data = await res.json();
+        if (!res.ok) {
+          showToast(`Błąd podglądu: ${data.detail || res.status}`);
+          return;
+        }
         photoPreviewUrl.value = data.preview_url + '?t=' + Date.now();
       } catch (err) {
         console.error('Preview error:', err);
@@ -1684,6 +1701,7 @@ const app = createApp({
           photoSettings.value.denoiseStrength = p.denoise_strength;
           photoSettings.value.wbShift = p.color_temperature_shift;
           clampPhotoSettings();
+          if (photoOpsMode.value === 'advanced') seedOpsDraft();
           if (Array.isArray(p.crop_box_normalized) && p.crop_box_normalized.length === 4) {
             const [ymin, xmin, ymax, xmax] = p.crop_box_normalized;
             const { w: iw, h: ih } = cropImgNatural.value;
@@ -1730,6 +1748,351 @@ const app = createApp({
         console.error('Auto-WB error:', err);
       }
     };
+
+    // ---- Plan 053: ops catalog, advanced ops draft, perspective picker, histogram ----
+    const photoOpsCatalog = ref([]);
+    const photoOpsCatalogLoaded = ref(false);
+    const photoOpsCatalogLoading = ref(false);
+    const photoOpsMode = ref('basic');        // 'basic' | 'advanced'
+    const photoOpsDraft = ref(null);          // null = compiled basic ops
+    const perspectiveQuad = ref(null);        // null | [[x,y]×4] TL,TR,BR,BL normalized
+    const perspectiveMode = ref(false);
+    const photoHistogram = ref(null);
+    const histCanvasRef = ref(null);
+    const opsJsonText = ref({});              // 'opId.param' -> raw invalid JSON buffer
+    const opsJsonErrors = ref({});            // 'opId.param' -> true while invalid
+
+    const PERSPECTIVE_LABELS = ['Lewy górny', 'Prawy górny', 'Prawy dolny', 'Lewy dolny'];
+
+    const loadPhotoOpsCatalog = async () => {
+      if (photoOpsCatalogLoaded.value || photoOpsCatalogLoading.value) return;
+      photoOpsCatalogLoading.value = true;
+      try {
+        const res = await apiFetch('/api/photo/ops');
+        if (res.ok) {
+          const data = await res.json();
+          photoOpsCatalog.value = Array.isArray(data.ops) ? data.ops : [];
+          photoOpsCatalogLoaded.value = true;
+        }
+      } catch (err) {
+        console.error('Ops catalog error:', err);
+      } finally {
+        photoOpsCatalogLoading.value = false;
+      }
+    };
+
+    const opsCatalogById = computed(() =>
+      Object.fromEntries(photoOpsCatalog.value.map(o => [o.id, o]))
+    );
+    // Geometry-stage ops are framing, not grading — the perspective picker
+    // owns them; they must never come from the ops draft (double-warp guard).
+    const isFramingOp = (opId) => opsCatalogById.value[opId]?.stage === 'geometry';
+    const hasPerspectiveOp = computed(() => !!opsCatalogById.value['geometry.perspective']);
+
+    const compileBasicOps = () => [
+      { op: 'denoise.fastnlm', enabled: true,
+        params: { strength: Math.round(Number(photoSettings.value.denoiseStrength) || 0) } },
+      { op: 'color.wb_clahe', enabled: true,
+        params: {
+          wb_shift: Math.round(Number(photoSettings.value.wbShift) || 0),
+          clahe_clip: Number(photoSettings.value.claheClip) || 1.0,
+          apply_clahe: photoSettings.value.claheClip > 1.0,
+        } },
+      { op: 'enhance.unsharp', enabled: true,
+        params: { amount: Number(photoSettings.value.sharpenAmount) || 0 } },
+    ];
+
+    const seedParamValue = (p) => {
+      if (p.default !== undefined && p.default !== null) return p.default;
+      if (p.type === 'bool') return false;
+      if (p.type === 'select' && Array.isArray(p.options) && p.options.length) return p.options[0];
+      return null; // required/complex params — filled via JSON textarea or picker
+    };
+
+    const seedOpsDraft = () => {
+      const core = {
+        'denoise.fastnlm': { strength: Math.round(Number(photoSettings.value.denoiseStrength) || 0) },
+        'color.wb_clahe': {
+          wb_shift: Math.round(Number(photoSettings.value.wbShift) || 0),
+          clahe_clip: Number(photoSettings.value.claheClip) || 1.0,
+          apply_clahe: photoSettings.value.claheClip > 1.0,
+        },
+        'enhance.unsharp': { amount: Number(photoSettings.value.sharpenAmount) || 0 },
+      };
+      photoOpsDraft.value = photoOpsCatalog.value.map(op => ({
+        op: op.id,
+        enabled: op.id in core,
+        params: Object.fromEntries(
+          Object.entries(op.params || {}).map(([name, p]) => [
+            name,
+            core[op.id]?.[name] !== undefined ? core[op.id][name] : seedParamValue(p),
+          ])
+        ),
+      }));
+    };
+
+    const setPhotoOpsMode = (mode) => {
+      if (mode === 'advanced') {
+        if (!photoOpsCatalogLoaded.value) {
+          showToast('Katalog operacji niedostępny — wgraj zdjęcie i spróbuj ponownie');
+          return;
+        }
+        photoOpsMode.value = 'advanced';
+        if (!Array.isArray(photoOpsDraft.value)) seedOpsDraft();
+      } else {
+        photoOpsMode.value = 'basic';
+      }
+    };
+
+    const findOpsDraft = (opId) =>
+      (photoOpsDraft.value || []).find(o => o.op === opId) || { op: opId, enabled: false, params: {} };
+
+    const effectiveOps = () => {
+      const list = (photoOpsMode.value === 'advanced' && Array.isArray(photoOpsDraft.value))
+        ? photoOpsDraft.value
+        : compileBasicOps();
+      // Coerce int-typed params — number inputs can yield floats the strict
+      // backend validator would reject with 422.
+      return list
+        .filter(o => !isFramingOp(o.op))
+        .map(o => ({
+          ...o,
+          params: Object.fromEntries(
+            Object.entries(o.params || {}).map(([k, v]) => [
+              k,
+              opsCatalogById.value[o.op]?.params?.[k]?.type === 'int' && typeof v === 'number'
+                ? Math.round(v)
+                : v,
+            ])
+          ),
+        }));
+    };
+
+    const perspectiveOps = () =>
+      (perspectiveMode.value && perspectiveQuad.value && hasPerspectiveOp.value)
+        ? [{ op: 'geometry.perspective', enabled: true,
+             params: { quad: perspectiveQuad.value.map(p => p.map(v => +v.toFixed(4))), method: 'rectify' } }]
+        : [];
+
+    // Perspective picker — quad lives outside opsDraft deliberately (framing).
+    const defaultPerspectiveQuad = () => [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]];
+
+    const togglePerspectiveMode = () => {
+      if (!hasPerspectiveOp.value) return;
+      perspectiveMode.value = !perspectiveMode.value;
+      if (perspectiveMode.value && !perspectiveQuad.value) {
+        perspectiveQuad.value = defaultPerspectiveQuad();
+      }
+    };
+
+    const resetPerspective = () => {
+      perspectiveQuad.value = null;
+      perspectiveMode.value = false;
+    };
+
+    // Client-side sanity mirror of the backend contract: coords 0..1,
+    // area > 2% of frame, convex (no bow-tie). Backend 422 is the backstop.
+    const perspQuadSane = (q) => {
+      if (!Array.isArray(q) || q.length !== 4) return false;
+      const pts = q.map(p =>
+        (Array.isArray(p) && p.length === 2) ? [+p[0], +p[1]] : null);
+      if (pts.some(p => !p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])
+          || p[0] < 0 || p[0] > 1 || p[1] < 0 || p[1] > 1)) return false;
+      let area2 = 0;
+      for (let i = 0; i < 4; i++) {
+        const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % 4];
+        area2 += x1 * y2 - x2 * y1;
+      }
+      if (Math.abs(area2) / 2 < 0.02) return false;
+      const crosses = [];
+      for (let i = 0; i < 4; i++) {
+        const [ax, ay] = pts[i], [bx, by] = pts[(i + 1) % 4], [cx2, cy2] = pts[(i + 2) % 4];
+        crosses.push((bx - ax) * (cy2 - by) - (by - ay) * (cx2 - bx));
+      }
+      const nz = crosses.filter(c => Math.abs(c) > 1e-9);
+      return !(nz.some(c => c > 0) && nz.some(c => c < 0));
+    };
+
+    const perspFramePointToNorm = (clientX, clientY) => {
+      const frame = cropFrameRef.value;
+      const { w: iw, h: ih } = cropImgNatural.value;
+      const { w: fw, h: fh } = cropFrameSize.value;
+      if (!frame || !iw || !fw) return null;
+      const r = frame.getBoundingClientRect();
+      const px = clientX - r.left;
+      const py = clientY - r.top;
+      const scale = Math.max(fw / iw, fh / ih) * cropZoom.value;
+      const dw = iw * scale;
+      const dh = ih * scale;
+      return [
+        cropCx.value + (px - fw / 2) / dw,
+        cropCy.value + (py - fh / 2) / dh,
+      ];
+    };
+
+    // Normalized image coords -> % position inside the crop frame, using the
+    // exact same transform as cropImgStyle (image may be zoomed/panned).
+    const perspDisplayPoints = computed(() => {
+      const { w: iw, h: ih } = cropImgNatural.value;
+      const { w: fw, h: fh } = cropFrameSize.value;
+      if (!iw || !fw || !perspectiveQuad.value) return [];
+      const scale = Math.max(fw / iw, fh / ih) * cropZoom.value;
+      const dw = iw * scale;
+      const dh = ih * scale;
+      return perspectiveQuad.value.map(([nx, ny]) => ({
+        left: ((fw / 2 + (nx - cropCx.value) * dw) / fw) * 100,
+        top: ((fh / 2 + (ny - cropCy.value) * dh) / fh) * 100,
+      }));
+    });
+
+    const perspSvgPoints = computed(() =>
+      perspDisplayPoints.value.map(p => `${p.left.toFixed(2)},${p.top.toFixed(2)}`).join(' ')
+    );
+
+    let perspDrag = null;
+    const onPerspHandleDown = (i, e) => {
+      if (!perspectiveQuad.value) return;
+      e.stopPropagation();
+      e.preventDefault();
+      try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch (_) { /* jsdom */ }
+      perspDrag = { index: i, pointerId: e.pointerId, invalid: false };
+    };
+    const onPerspHandleMove = (i, e) => {
+      if (!perspDrag || perspDrag.index !== i || perspDrag.pointerId !== e.pointerId) return;
+      const pt = perspFramePointToNorm(e.clientX, e.clientY);
+      if (!pt) return;
+      const nx = Math.min(1, Math.max(0, pt[0]));
+      const ny = Math.min(1, Math.max(0, pt[1]));
+      const cand = perspectiveQuad.value.map((p, j) => (j === i ? [nx, ny] : p));
+      if (perspQuadSane(cand)) {
+        perspectiveQuad.value = cand.map(p => [+p[0].toFixed(4), +p[1].toFixed(4)]);
+        perspDrag.invalid = false;
+      } else {
+        perspDrag.invalid = true;
+      }
+    };
+    const onPerspHandleUp = (i, e) => {
+      if (!perspDrag || perspDrag.index !== i) return;
+      const wasInvalid = perspDrag.invalid;
+      perspDrag = null;
+      if (wasInvalid) showToast('Quad perspektywy jest degenerowany — popraw kolejność narożników');
+    };
+    const onPerspHandleKey = (i, e) => {
+      const deltas = {
+        ArrowLeft: [-0.005, 0], ArrowRight: [0.005, 0],
+        ArrowUp: [0, -0.005], ArrowDown: [0, 0.005],
+      };
+      const d = deltas[e.key];
+      if (!d || !perspectiveQuad.value) return;
+      e.preventDefault();
+      const cand = perspectiveQuad.value.map((p, j) =>
+        j === i
+          ? [Math.min(1, Math.max(0, +(p[0] + d[0]).toFixed(4))),
+             Math.min(1, Math.max(0, +(p[1] + d[1]).toFixed(4)))]
+          : p);
+      if (perspQuadSane(cand)) perspectiveQuad.value = cand;
+    };
+
+    // Advanced-panel param helpers
+    const opsParamWarn = (opId, pname) => {
+      const spec = opsCatalogById.value[opId];
+      const p = spec?.params?.[pname];
+      const v = findOpsDraft(opId)?.params?.[pname];
+      if (!p || !Array.isArray(p.recommended) || typeof v !== 'number') return '';
+      const [lo, hi] = p.recommended;
+      if (v < lo || v > hi) return p.note_pl || `Zalecany zakres: ${lo}–${hi}`;
+      return '';
+    };
+
+    const opsParamJsonText = (opId, pname) => {
+      const key = `${opId}.${pname}`;
+      if (Object.prototype.hasOwnProperty.call(opsJsonText.value, key)) {
+        return opsJsonText.value[key];
+      }
+      const v = findOpsDraft(opId)?.params?.[pname];
+      return v === null || v === undefined ? '' : JSON.stringify(v);
+    };
+
+    const onOpsParamJson = (opId, pname, e) => {
+      const key = `${opId}.${pname}`;
+      const raw = e.target.value;
+      try {
+        const parsed = JSON.parse(raw);
+        const draft = findOpsDraft(opId);
+        if (draft && draft.params) draft.params[pname] = parsed;
+        delete opsJsonText.value[key];
+        delete opsJsonErrors.value[key];
+      } catch (_) {
+        opsJsonText.value[key] = raw;
+        opsJsonErrors.value[key] = true;
+      }
+    };
+
+    // Luminance histogram (F13) — client-side, luma-only, cheap
+    const updateHistogram = () => {
+      const url = photoPreviewUrl.value;
+      if (!url) { photoHistogram.value = null; return; }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const W = 512;
+          const k = Math.min(1, W / img.naturalWidth);
+          const w = Math.max(1, Math.round(img.naturalWidth * k));
+          const h = Math.max(1, Math.round(img.naturalHeight * k));
+          const cv = document.createElement('canvas');
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(img, 0, 0, w, h);
+          const px = ctx.getImageData(0, 0, w, h).data;
+          const bins = new Uint32Array(256);
+          let sum = 0;
+          let dark = 0;
+          let bright = 0;
+          const n = w * h;
+          for (let i = 0; i < px.length; i += 4) {
+            const l = (px[i] * 299 + px[i + 1] * 587 + px[i + 2] * 114) / 1000;
+            bins[l | 0]++;
+            sum += l;
+            if (l < 16) dark++;
+            if (l > 240) bright++;
+          }
+          photoHistogram.value = {
+            bins,
+            mean: Math.round(sum / n),
+            shadows: Math.round((dark / n) * 1000) / 10,
+            highlights: Math.round((bright / n) * 1000) / 10,
+            max: Math.max(...bins) || 1,
+          };
+          nextTick(drawHistogram);
+        } catch (err) {
+          photoHistogram.value = null;
+        }
+      };
+      img.onerror = () => { photoHistogram.value = null; };
+      img.src = url;
+    };
+
+    const drawHistogram = () => {
+      const cv = histCanvasRef.value;
+      const hst = photoHistogram.value;
+      if (!cv || !hst) return;
+      const ctx = cv.getContext('2d');
+      const W = cv.width;
+      const H = cv.height;
+      ctx.clearRect(0, 0, W, H);
+      const step = W / 256;
+      for (let i = 0; i < 256; i++) {
+        const bh = Math.max(1, (hst.bins[i] / hst.max) * (H - 2));
+        ctx.fillStyle = (i < 8 || i > 247) ? '#f59e0b' : '#8f8f8f';
+        ctx.fillRect(i * step, H - bh, Math.max(0.5, step - 0.4), bh);
+      }
+    };
+
+    // Ops draft / perspective quad changes re-run the debounced preview.
+    // (Registered here — the refs are declared in this block above.)
+    watch(photoOpsDraft, () => schedulePreview(), { deep: true });
+    watch(perspectiveQuad, () => schedulePreview(), { deep: true });
 
     // Carousel hint — posts with >1 media publish as a CAROUSEL container.
     const carouselMediaCount = computed(() =>
@@ -4536,6 +4899,39 @@ const app = createApp({
       loadAuditLog,
       toggleAuditLog,
       revertAuditEvent,
+
+      // Plan 053: ops catalog panel, perspective picker, luminance histogram
+      photoOpsCatalog,
+      photoOpsCatalogLoaded,
+      photoOpsCatalogLoading,
+      photoOpsMode,
+      photoOpsDraft,
+      opsCatalogById,
+      hasPerspectiveOp,
+      isFramingOp,
+      compileBasicOps,
+      seedOpsDraft,
+      setPhotoOpsMode,
+      findOpsDraft,
+      opsParamWarn,
+      opsParamJsonText,
+      onOpsParamJson,
+      perspectiveQuad,
+      perspectiveMode,
+      togglePerspectiveMode,
+      resetPerspective,
+      perspDisplayPoints,
+      perspSvgPoints,
+      PERSPECTIVE_LABELS,
+      onPerspHandleDown,
+      onPerspHandleMove,
+      onPerspHandleUp,
+      onPerspHandleKey,
+      photoHistogram,
+      histCanvasRef,
+      updateHistogram,
+      drawHistogram,
+      loadPhotoOpsCatalog,
     };
   },
 });
