@@ -2478,6 +2478,31 @@ def activate_persona_version(
     return get_persona_version(version_no, db_path=db_path)
 
 
+def reject_persona_version(
+    version_no: int,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[PersonaVersion]:
+    """
+    Mark a non-active persona version as rejected. Returns None when missing;
+    raises ValueError for the active version or an already rejected row.
+    """
+    with db_session(db_path) as conn:
+        target = conn.execute(
+            "SELECT status FROM persona_versions WHERE version_no = ?", (version_no,)
+        ).fetchone()
+        if not target:
+            return None
+        if target["status"] == "active":
+            raise ValueError("cannot reject the active persona version")
+        if target["status"] == "rejected":
+            raise ValueError("persona version already rejected")
+        conn.execute(
+            "UPDATE persona_versions SET status = 'rejected' WHERE version_no = ?",
+            (version_no,),
+        )
+    return get_persona_version(version_no, db_path=db_path)
+
+
 def rollback_persona_to(
     version_no: int,
     created_by: str = "admin",

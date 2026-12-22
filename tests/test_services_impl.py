@@ -1253,6 +1253,9 @@ async def test_persona_refresh_llm_and_stats(tmp_path, monkeypatch):
     assert profile["captions_analyzed"] == 2
     assert set(profile["top_hashtags"]) & {"gryplanszowe", "solo", "botangrasam"}
 
+    from core.db import activate_persona_version
+
+    activate_persona_version(profile["candidate_version"])
     loaded = load_persona(tmp_path / "persona.json")
     assert loaded["style_summary"] == profile["style_summary"]
 

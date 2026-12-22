@@ -142,28 +142,31 @@ def test_load_persona_falls_back_to_file(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_refresh_creates_and_activates_version(tmp_path):
+async def test_refresh_creates_candidate_without_activation(tmp_path):
     svc = PersonaService(llm=None, path=tmp_path / "persona.json")
 
     profile = await svc.refresh(publisher=None, media=_media())
 
-    assert profile["persona_version"] == 1
-    active = get_active_persona_version()
-    assert active is not None and active.version_no == 1
-    assert active.source_type == "refresh"
-    assert (tmp_path / "persona.json").exists()
+    assert profile["candidate_version"] == 1
+    assert profile["activated"] is False
+    assert "persona_version" not in profile
+    assert get_active_persona_version() is None
+    candidate = get_persona_version(1)
+    assert candidate is not None and candidate.status == "candidate"
+    assert candidate.source_type == "refresh"
+    assert not (tmp_path / "persona.json").exists()
 
 
 @pytest.mark.asyncio
-async def test_second_refresh_supersedes_first(tmp_path):
+async def test_second_refresh_creates_second_candidate(tmp_path):
     svc = PersonaService(llm=None, path=tmp_path / "persona.json")
     await svc.refresh(publisher=None, media=_media())
     await svc.refresh(publisher=None, media=_media())
 
     versions = list_persona_versions()
     assert [v.version_no for v in versions] == [2, 1]
-    assert versions[0].status == "active"
-    assert versions[1].status == "superseded"
+    assert versions[0].status == "candidate"
+    assert versions[1].status == "candidate"
 
 
 # ---------- API endpoints ----------

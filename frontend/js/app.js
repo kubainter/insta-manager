@@ -3848,8 +3848,8 @@ const app = createApp({
         if (data.status === 'done') {
           personaLoading.value = false;
           stopPersonaPoll();
-          await fetchPersona();
-          showToast(`Persona wypracowana (${data.result?.analysis_engine || '?'}) — copywriter pisze Twoim głosem`);
+          await fetchPersonaReviewData();
+          showToast('Kandydat gotowy — sprawdź diff i zatwierdź');
         } else if (data.status === 'failed') {
           personaLoading.value = false;
           stopPersonaPoll();
@@ -4036,6 +4036,511 @@ const app = createApp({
       } catch (err) {
         console.error('Import legacy error:', err);
         briefActionError.value = 'Błąd importu legacy persony';
+      }
+    };
+
+    // ----------------------------------------------------
+    // PERSONA REVIEW CONSOLE (Plan 032)
+    // ----------------------------------------------------
+    const personaSuggestions = ref([]);
+    const personaSectionLoading = ref(false);
+    const selectedSuggestionId = ref(null);
+    const selectedCandidateVersion = ref(null);
+    const candidateProfile = ref(null);
+    const suggestionRejectNote = ref('');
+    const suggestionAcceptArmedId = ref(null);
+    const candidateActivateArmedNo = ref(null);
+    const versionRejectArmedNo = ref(null);
+    const rollbackArmedNo = ref(null);
+    const personaReviewError = ref('');
+
+    const PERSONA_FIELD_ORDER = [
+      'style_summary', 'tone_traits', 'emoji_usage', 'sentence_style',
+      'signature_phrases', 'do', 'dont', 'posts_analyzed', 'captions_analyzed',
+      'avg_caption_length', 'emoji_post_ratio', 'question_post_ratio',
+      'top_hashtags', 'sources', 'phrases_verified_in_corpus', 'validation_flags',
+    ];
+    const PERSONA_DIFF_IGNORED_KEYS = new Set([
+      'exists', 'persona_version', 'persona_version_sha', 'candidate_version',
+      'activated', 'captions_excluded_unedited_ai', 'game_memory', 'generated_at',
+      'analysis_engine',
+    ]);
+    const SUGGESTION_ALLOWED_FIELDS = new Set([
+      'tone_traits', 'emoji_usage', 'sentence_style', 'do', 'dont', 'style_summary',
+    ]);
+    const SUGGESTION_LIST_FIELDS = new Set(['tone_traits', 'do', 'dont']);
+    const SUGGESTION_STRING_FIELDS = new Set(['emoji_usage', 'sentence_style', 'style_summary']);
+
+    const escapeInvisible = (value) => {
+      if (value === null || value === undefined) return '';
+      let out = '';
+      for (const ch of String(value)) {
+        const cp = ch.codePointAt(0);
+        const isControl = cp < 32 || cp === 127;
+        const isAllowedWhitespace = ch === '\n' || ch === '\t';
+        const isFormat = /\p{Cf}/u.test(ch);
+        if ((isControl && !isAllowedWhitespace) || isFormat) {
+          out += '\\u' + cp.toString(16).padStart(4, '0');
+        } else {
+          out += ch;
+        }
+      }
+      return out;
+    };
+
+    const stablePersonaKey = (value) => {
+      if (Array.isArray(value)) return `[${value.map(stablePersonaKey).join(',')}]`;
+      if (value && typeof value === 'object') {
+        return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stablePersonaKey(value[key])}`).join(',')}}`;
+      }
+      return JSON.stringify(value);
+    };
+
+    const personaFieldSort = (a, b) => {
+      const ai = PERSONA_FIELD_ORDER.indexOf(a);
+      const bi = PERSONA_FIELD_ORDER.indexOf(b);
+      if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+      return a.localeCompare(b);
+    };
+
+    const personaValueText = (value) => {
+      if (value === null || value === undefined) return '—';
+      if (typeof value === 'string') return escapeInvisible(value);
+      if (Array.isArray(value)) return escapeInvisible(value.map(item => String(item)).join('\n'));
+      if (typeof value === 'object') return escapeInvisible(JSON.stringify(value, null, 2));
+      return escapeInvisible(String(value));
+    };
+
+    const diffListItems = (before, after) => {
+      const a = Array.isArray(before) ? before.map(item => String(item)) : [];
+      const b = Array.isArray(after) ? after.map(item => String(item)) : [];
+      const dp = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+      for (let i = a.length - 1; i >= 0; i -= 1) {
+        for (let j = b.length - 1; j >= 0; j -= 1) {
+          dp[i][j] = a[i] === b[j]
+            ? dp[i + 1][j + 1] + 1
+            : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+      const lines = [];
+      let i = 0;
+      let j = 0;
+      while (i < a.length && j < b.length) {
+        if (a[i] === b[j]) {
+          lines.push({ kind: 'same', text: escapeInvisible(a[i]) });
+          i += 1;
+          j += 1;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          lines.push({ kind: 'removed', text: escapeInvisible(a[i]) });
+          i += 1;
+        } else {
+          lines.push({ kind: 'added', text: escapeInvisible(b[j]) });
+          j += 1;
+        }
+      }
+      while (i < a.length) {
+        lines.push({ kind: 'removed', text: escapeInvisible(a[i]) });
+        i += 1;
+      }
+      while (j < b.length) {
+        lines.push({ kind: 'added', text: escapeInvisible(b[j]) });
+        j += 1;
+      }
+      return lines;
+    };
+
+    const diffFields = (baseProfile, candidateProfile) => {
+      const base = baseProfile || {};
+      const candidate = candidateProfile || {};
+      const keys = Array.from(new Set([...Object.keys(base), ...Object.keys(candidate)]))
+        .filter(key => !PERSONA_DIFF_IGNORED_KEYS.has(key))
+        .sort(personaFieldSort);
+      const rows = [];
+      for (const key of keys) {
+        const hasBefore = Object.prototype.hasOwnProperty.call(base, key);
+        const hasAfter = Object.prototype.hasOwnProperty.call(candidate, key);
+        const before = base[key];
+        const after = candidate[key];
+        if (hasBefore && hasAfter && stablePersonaKey(before) === stablePersonaKey(after)) continue;
+        const type = !hasBefore ? 'added' : !hasAfter ? 'removed' : 'changed';
+        const isList = Array.isArray(before) || Array.isArray(after);
+        rows.push({
+          field: key,
+          type,
+          beforeText: hasBefore ? personaValueText(before) : '—',
+          afterText: hasAfter ? personaValueText(after) : '—',
+          lines: isList ? diffListItems(before, after) : null,
+        });
+      }
+      return rows;
+    };
+
+    const profileDisplayEntries = (profile) => {
+      if (!profile || typeof profile !== 'object') return [];
+      return Object.keys(profile)
+        .filter(key => !PERSONA_DIFF_IGNORED_KEYS.has(key))
+        .sort(personaFieldSort)
+        .map(key => ({
+          key,
+          isList: Array.isArray(profile[key]),
+          items: Array.isArray(profile[key]) ? profile[key].map(item => escapeInvisible(item)) : [],
+          text: personaValueText(profile[key]),
+        }));
+    };
+
+    const applySuggestionOperationsPreview = (baseProfile, operations) => {
+      const patched = JSON.parse(JSON.stringify(baseProfile || {}));
+      const errors = [];
+      (operations || []).forEach((op, index) => {
+        const label = `operacja ${index + 1}`;
+        if (!op || typeof op !== 'object') {
+          errors.push(`${label}: niepoprawny kształt`);
+          return;
+        }
+        const hasIndex = op.item_index !== null && op.item_index !== undefined;
+        if (!SUGGESTION_ALLOWED_FIELDS.has(op.field)) {
+          errors.push(`${label}: pole ${op.field || '?'} jest niedozwolone`);
+          return;
+        }
+        if (typeof op.value !== 'string' || !op.value) {
+          errors.push(`${label}: wartość musi być niepustym tekstem`);
+          return;
+        }
+        if (SUGGESTION_STRING_FIELDS.has(op.field)) {
+          if (op.op !== 'replace_field' || hasIndex) {
+            errors.push(`${label}: pole skalarne przyjmuje tylko replace_field bez indeksu`);
+            return;
+          }
+          patched[op.field] = op.value;
+          return;
+        }
+        if (!SUGGESTION_LIST_FIELDS.has(op.field)) {
+          errors.push(`${label}: nieznany typ pola`);
+          return;
+        }
+        const current = patched[op.field];
+        if (!Array.isArray(current)) {
+          errors.push(`${label}: aktywna persona nie ma listy ${op.field}`);
+          return;
+        }
+        const items = [...current];
+        if (op.op === 'append_item') {
+          if (hasIndex) {
+            errors.push(`${label}: append_item nie przyjmuje indeksu`);
+            return;
+          }
+          items.push(op.value);
+        } else if (op.op === 'remove_item') {
+          if (hasIndex) {
+            if (op.item_index >= items.length || items[op.item_index] !== op.value) {
+              errors.push(`${label}: element do usunięcia nie pasuje do aktywnej persony`);
+              return;
+            }
+            items.splice(op.item_index, 1);
+          } else {
+            const at = items.indexOf(op.value);
+            if (at === -1) {
+              errors.push(`${label}: element do usunięcia nie istnieje w aktywnej personie`);
+              return;
+            }
+            items.splice(at, 1);
+          }
+        } else if (op.op === 'replace_field') {
+          if (!hasIndex || op.item_index < 0 || op.item_index >= items.length) {
+            errors.push(`${label}: element do podmiany nie istnieje w aktywnej personie`);
+            return;
+          }
+          items[op.item_index] = op.value;
+        } else {
+          errors.push(`${label}: nieobsługiwana operacja ${op.op || '?'}`);
+          return;
+        }
+        patched[op.field] = items;
+      });
+      return { profile: patched, errors };
+    };
+
+    const personaCandidates = computed(() =>
+      personaVersions.value.filter(version => version.status === 'candidate')
+    );
+    const activePersonaVersion = computed(() =>
+      personaVersions.value.find(version => version.status === 'active') || null
+    );
+    const personaHistory = computed(() => personaVersions.value);
+    const activePersonaProfile = computed(() =>
+      persona.value && persona.value.exists ? persona.value : null
+    );
+    const activeProfileEntries = computed(() => profileDisplayEntries(activePersonaProfile.value));
+    const selectedSuggestion = computed(() =>
+      personaSuggestions.value.find(row => row.id === selectedSuggestionId.value) || null
+    );
+    const selectedCandidateProfile = computed(() => {
+      if (!candidateProfile.value || candidateProfile.value.version_no !== selectedCandidateVersion.value) return null;
+      return candidateProfile.value.profile || null;
+    });
+    const candidateDiff = computed(() =>
+      selectedCandidateProfile.value ? diffFields(activePersonaProfile.value, selectedCandidateProfile.value) : []
+    );
+    const suggestionOperations = computed(() => {
+      const suggestion = selectedSuggestion.value;
+      return suggestion && suggestion.patch && Array.isArray(suggestion.patch.operations)
+        ? suggestion.patch.operations
+        : [];
+    });
+    const suggestionPreview = computed(() => {
+      const suggestion = selectedSuggestion.value;
+      if (!suggestion) return null;
+      if (!activePersonaProfile.value) {
+        return {
+          conflict: true,
+          errors: ['Brak aktywnej persony — najpierw aktywuj kandydata'],
+          diff: [],
+        };
+      }
+      const applied = applySuggestionOperationsPreview(activePersonaProfile.value, suggestionOperations.value);
+      const baseConflict = activePersonaVersionNo.value !== suggestion.base_version_no;
+      const errors = [...applied.errors];
+      if (baseConflict) {
+        errors.unshift(`bazuje na v${suggestion.base_version_no}, aktywna jest v${activePersonaVersionNo.value || '?'}`);
+      }
+      return {
+        conflict: baseConflict || applied.errors.length > 0,
+        errors,
+        diff: applied.errors.length ? [] : diffFields(activePersonaProfile.value, applied.profile),
+      };
+    });
+
+    const describeSuggestionOperation = (op) => {
+      if (!op) return '';
+      const index = op.item_index !== null && op.item_index !== undefined ? `[${op.item_index}]` : '';
+      return `${op.op} · ${op.field}${index} → ${escapeInvisible(op.value)}`;
+    };
+
+    const formatSuggestionEvidence = (item) => {
+      if (!item || typeof item !== 'object') return escapeInvisible(item);
+      const key = Object.keys(item)[0];
+      return `${key}: ${escapeInvisible(item[key])}`;
+    };
+
+    const suggestionStatusClass = (status) => {
+      if (status === 'pending') return 'bg-amber-500/15 text-amber-300';
+      if (status === 'conflicted') return 'bg-red-500/15 text-red-300';
+      if (status === 'accepted') return 'bg-emerald-500/10 text-emerald-400';
+      return 'bg-subtle text-neutral-400';
+    };
+
+    const diffTypeLabel = (type) => {
+      if (type === 'added') return 'dodane';
+      if (type === 'removed') return 'usunięte';
+      return 'zmienione';
+    };
+
+    const versionStatusClass = (status) => {
+      if (status === 'active') return 'bg-emerald-500/10 text-emerald-400';
+      if (status === 'candidate') return 'bg-amber-500/15 text-amber-300';
+      if (status === 'rejected') return 'bg-red-500/10 text-red-300';
+      return 'bg-subtle text-neutral-400';
+    };
+
+    const personaActionError = (prefix, data) => {
+      const detail = data && data.detail ? data.detail : 'nieznany błąd';
+      const msg = `${prefix}: ${detail}`;
+      personaReviewError.value = msg;
+      showToast(msg);
+    };
+
+    const selectPersonaCandidate = async (versionNo) => {
+      selectedCandidateVersion.value = versionNo;
+      candidateActivateArmedNo.value = null;
+      versionRejectArmedNo.value = null;
+      candidateProfile.value = null;
+      if (!versionNo) return;
+      try {
+        const res = await apiFetch(`/api/persona/versions/${versionNo}`);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          candidateProfile.value = data;
+        } else {
+          personaActionError('Nie udało się pobrać kandydata', data);
+        }
+      } catch (err) {
+        console.error('Candidate persona fetch error:', err);
+        personaReviewError.value = 'Błąd pobierania profilu kandydata';
+      }
+    };
+
+    const selectSuggestion = (suggestion) => {
+      selectedSuggestionId.value = suggestion && suggestion.id ? suggestion.id : null;
+      suggestionAcceptArmedId.value = null;
+      suggestionRejectNote.value = '';
+    };
+
+    const fetchPersonaSuggestions = async () => {
+      if (isAgent.value) return;
+      try {
+        const res = await apiFetch('/api/persona/suggestions?limit=100');
+        if (res.ok) {
+          const data = await res.json();
+          personaSuggestions.value = data.suggestions || [];
+        } else if (![403, 404].includes(res.status)) {
+          personaReviewError.value = 'Nie udało się pobrać sugestii persony';
+        }
+      } catch (err) {
+        console.error('Persona suggestions fetch error:', err);
+        personaReviewError.value = 'Błąd pobierania sugestii persony';
+      }
+    };
+
+    const fetchPersonaReviewData = async () => {
+      if (isAgent.value) return;
+      personaSectionLoading.value = true;
+      personaReviewError.value = '';
+      try {
+        await Promise.all([
+          fetchPersona(),
+          fetchPersonaVersions(),
+          fetchBriefs(),
+          fetchPersonaSuggestions(),
+        ]);
+        const selectedNo = selectedCandidateVersion.value;
+        const stillCandidate = personaCandidates.value.some(version => version.version_no === selectedNo);
+        if (selectedNo && !stillCandidate) {
+          selectedCandidateVersion.value = null;
+          candidateProfile.value = null;
+        } else if (selectedNo) {
+          await selectPersonaCandidate(selectedNo);
+        } else if (personaCandidates.value.length) {
+          await selectPersonaCandidate(personaCandidates.value[0].version_no);
+        }
+        if (selectedSuggestionId.value && !personaSuggestions.value.some(row => row.id === selectedSuggestionId.value)) {
+          selectSuggestion(null);
+        }
+      } finally {
+        personaSectionLoading.value = false;
+      }
+    };
+
+    const activateCandidate = async (versionNo) => {
+      if (!versionNo) return;
+      if (candidateActivateArmedNo.value !== versionNo) {
+        candidateActivateArmedNo.value = versionNo;
+        return;
+      }
+      candidateActivateArmedNo.value = null;
+      personaReviewError.value = '';
+      try {
+        const res = await apiFetch(`/api/persona/versions/${versionNo}/activate`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          personaActionError('Aktywacja odrzucona', data);
+          return;
+        }
+        showToast(`Persona v${versionNo} aktywowana`);
+        selectedCandidateVersion.value = null;
+        candidateProfile.value = null;
+        await fetchPersonaReviewData();
+      } catch (err) {
+        console.error('Persona activate error:', err);
+        personaReviewError.value = 'Błąd aktywacji kandydata';
+      }
+    };
+
+    const rejectCandidate = async (versionNo) => {
+      if (!versionNo) return;
+      if (versionRejectArmedNo.value !== versionNo) {
+        versionRejectArmedNo.value = versionNo;
+        return;
+      }
+      versionRejectArmedNo.value = null;
+      personaReviewError.value = '';
+      try {
+        const res = await apiFetch(`/api/persona/versions/${versionNo}/reject`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          personaActionError('Odrzucenie kandydata odrzucone', data);
+          return;
+        }
+        showToast(`Kandydat v${versionNo} odrzucony`);
+        if (selectedCandidateVersion.value === versionNo) {
+          selectedCandidateVersion.value = null;
+          candidateProfile.value = null;
+        }
+        await fetchPersonaReviewData();
+      } catch (err) {
+        console.error('Persona reject error:', err);
+        personaReviewError.value = 'Błąd odrzucania kandydata';
+      }
+    };
+
+    const rollbackToVersion = async (versionNo) => {
+      if (!versionNo) return;
+      if (rollbackArmedNo.value !== versionNo) {
+        rollbackArmedNo.value = versionNo;
+        return;
+      }
+      rollbackArmedNo.value = null;
+      personaReviewError.value = '';
+      try {
+        const res = await apiFetch(`/api/persona/versions/${versionNo}/rollback`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          personaActionError('Rollback odrzucony', data);
+          return;
+        }
+        showToast(`Wycofano do profilu v${versionNo} — aktywna jest v${data.version_no}`);
+        await fetchPersonaReviewData();
+      } catch (err) {
+        console.error('Persona rollback error:', err);
+        personaReviewError.value = 'Błąd rollbacku persony';
+      }
+    };
+
+    const acceptSuggestion = async (suggestion) => {
+      if (!suggestion || !suggestion.id) return;
+      const hasFlags = Array.isArray(suggestion.flags) && suggestion.flags.length > 0;
+      if (hasFlags && suggestionAcceptArmedId.value !== suggestion.id) {
+        suggestionAcceptArmedId.value = suggestion.id;
+        return;
+      }
+      suggestionAcceptArmedId.value = null;
+      personaReviewError.value = '';
+      try {
+        const res = await apiFetch(`/api/persona/suggestions/${suggestion.id}/accept`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          personaActionError('Akceptacja sugestii odrzucona', data);
+          await fetchPersonaReviewData();
+          return;
+        }
+        showToast(`Sugestia zaakceptowana — aktywna persona v${data.resolution_version_no || '?'}`);
+        selectSuggestion(null);
+        await fetchPersonaReviewData();
+      } catch (err) {
+        console.error('Suggestion accept error:', err);
+        personaReviewError.value = 'Błąd akceptacji sugestii';
+      }
+    };
+
+    const rejectSuggestion = async (suggestion) => {
+      if (!suggestion || !suggestion.id) return;
+      personaReviewError.value = '';
+      try {
+        const res = await apiFetch(`/api/persona/suggestions/${suggestion.id}/reject`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: suggestionRejectNote.value || '' }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          personaActionError('Odrzucenie sugestii nie powiodło się', data);
+          return;
+        }
+        showToast('Sugestia odrzucona');
+        selectSuggestion(null);
+        await fetchPersonaReviewData();
+      } catch (err) {
+        console.error('Suggestion reject error:', err);
+        personaReviewError.value = 'Błąd odrzucania sugestii';
       }
     };
 
@@ -4397,9 +4902,7 @@ const app = createApp({
         } catch (_) {}
       }
       await fetchCopyEngineStatus();
-      await fetchPersona();
-      await fetchPersonaVersions();
-      await fetchBriefs();
+      await fetchPersonaReviewData();
       await applyHashFromLocation();
       appReady.value = true;
     };
@@ -4807,6 +5310,43 @@ const app = createApp({
       persona,
       personaLoading,
       fetchPersona,
+      personaSuggestions,
+      personaSectionLoading,
+      selectedSuggestionId,
+      selectedSuggestion,
+      selectedCandidateVersion,
+      candidateProfile,
+      selectedCandidateProfile,
+      suggestionRejectNote,
+      suggestionAcceptArmedId,
+      candidateActivateArmedNo,
+      versionRejectArmedNo,
+      rollbackArmedNo,
+      personaReviewError,
+      personaCandidates,
+      activePersonaVersion,
+      personaHistory,
+      activePersonaProfile,
+      activeProfileEntries,
+      candidateDiff,
+      suggestionOperations,
+      suggestionPreview,
+      escapeInvisible,
+      diffFields,
+      describeSuggestionOperation,
+      formatSuggestionEvidence,
+      suggestionStatusClass,
+      diffTypeLabel,
+      versionStatusClass,
+      selectPersonaCandidate,
+      selectSuggestion,
+      fetchPersonaSuggestions,
+      fetchPersonaReviewData,
+      activateCandidate,
+      rejectCandidate,
+      rollbackToVersion,
+      acceptSuggestion,
+      rejectSuggestion,
       // Agent brief console (Plan 044)
       briefs,
       briefsLoading,
