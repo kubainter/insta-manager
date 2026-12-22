@@ -857,9 +857,12 @@ const app = createApp({
         if (res.ok) {
           const body = await res.json();
           candidates.value = Array.isArray(body) ? body : (body.candidates || []);
+        } else {
+          showToast('Nie udało się pobrać kandydatów');
         }
       } catch (err) {
         console.error('Error fetching candidates:', err);
+        showToast('Nie udało się pobrać kandydatów');
       } finally {
         candidatesLoading.value = false;
       }
@@ -869,8 +872,10 @@ const app = createApp({
       try {
         const res = await apiFetch('/api/editorial/context');
         if (res.ok) editorialContext.value = await res.json();
+        else showToast('Nie udało się pobrać kontekstu redakcyjnego');
       } catch (err) {
         console.error('Error fetching editorial context:', err);
+        showToast('Nie udało się pobrać kontekstu redakcyjnego');
       }
     };
 
@@ -922,7 +927,10 @@ const app = createApp({
           payload.evidence_owner = d.evidence_owner || 'system';
           if (d.evidence_due_at) payload.evidence_due_at = new Date(d.evidence_due_at).toISOString();
         }
-        const key = `ui-candidate-${selectedCandidateId.value}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const rand = (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function')
+          ? globalThis.crypto.randomUUID()
+          : Math.random().toString(36).slice(2);
+        const key = `ui-candidate-${selectedCandidateId.value}-${Date.now()}-${rand}`;
         const res = await apiFetch(`/api/candidates/${selectedCandidateId.value}/decide`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
@@ -2031,6 +2039,7 @@ const app = createApp({
     };
 
     // Luminance histogram (F13) — client-side, luma-only, cheap
+    let histogramCorsWarned = false;
     const updateHistogram = () => {
       const url = photoPreviewUrl.value;
       if (!url) { photoHistogram.value = null; return; }
@@ -2069,6 +2078,10 @@ const app = createApp({
           nextTick(drawHistogram);
         } catch (err) {
           photoHistogram.value = null;
+          if (err && err.name === 'SecurityError' && !histogramCorsWarned) {
+            histogramCorsWarned = true;
+            showToast('Histogram niedostępny dla obrazów z innego originu');
+          }
         }
       };
       img.onerror = () => { photoHistogram.value = null; };
@@ -2247,39 +2260,47 @@ const app = createApp({
         renderedSpotlightUrl.value = data.render_url + '?t=' + Date.now();
         showToast('Wygenerowano grafikę Radar 4:5');
 
-        if (activeKanbanCard.value?.id) {
-          await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              graphic_hook: hook,
-              media_format: 'template_radar',
-            }),
-          });
-          activeKanbanCard.value.graphic_hook = hook;
-          activeKanbanCard.value.media_format = 'template_radar';
-        }
+        try {
+          if (activeKanbanCard.value?.id) {
+            const cardRes = await apiFetch(`/api/kanban/${activeKanbanCard.value.id}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                graphic_hook: hook,
+                media_format: 'template_radar',
+              }),
+            });
+            if (!cardRes.ok) throw new Error('kanban update failed');
+            activeKanbanCard.value.graphic_hook = hook;
+            activeKanbanCard.value.media_format = 'template_radar';
+          }
 
-        const postId = await getActivePostId();
-        if (postId) {
-          await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              thumbnail_url: data.render_url,
-              media_paths: [data.render_path],
-            }),
-          });
-          if (activeKanbanCard.value) {
-            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
-            activeKanbanCard.value.post.thumbnail_url = data.render_url;
-            activeKanbanCard.value.post.media_paths = [data.render_path];
-            if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
-              await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
-            } else {
-              await fetchKanban();
+          const postId = await getActivePostId();
+          if (postId) {
+            const postRes = await apiFetch(`/api/posts/${postId}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                thumbnail_url: data.render_url,
+                media_paths: [data.render_path],
+              }),
+            });
+            if (!postRes.ok) throw new Error('post update failed');
+            if (activeKanbanCard.value) {
+              if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+              activeKanbanCard.value.post.thumbnail_url = data.render_url;
+              activeKanbanCard.value.post.media_paths = [data.render_path];
+              if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+                await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+              } else {
+                await fetchKanban();
+              }
             }
           }
+        } catch (syncErr) {
+          console.error('Radar sync error:', syncErr);
+          showToast('Grafika gotowa, ale zapis karty/postu nie powiódł się — odświeżam dane');
+          await fetchKanban();
         }
       } catch (err) {
         console.error('Radar render error:', err);

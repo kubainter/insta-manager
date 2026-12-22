@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import http.client
 import re
 import sys
 import urllib.error
@@ -35,15 +36,38 @@ def _fetch_headers(url: str, timeout: float = 15.0):
                 if exc.headers:
                     return exc.headers
             break
-        except Exception as exc:  # noqa: BLE001 - report as verification failure
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             last_error = exc
             break
     raise RuntimeError(f"request failed: {last_error}")
 
 
+def _split_directives(policy: str):
+    """Split a CSP header on ';' while respecting quoted source expressions."""
+    chunks = []
+    current = []
+    quote = ""
+    for ch in policy:
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+            current.append(ch)
+        elif ch == ";":
+            chunks.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
 def _parse_csp(policy: str):
     directives = {}
-    for chunk in policy.split(";"):
+    for chunk in _split_directives(policy):
         parts = chunk.strip().split()
         if not parts:
             continue
@@ -70,7 +94,7 @@ def main(argv=None) -> int:
 
     try:
         headers = _fetch_headers(url)
-    except Exception as exc:  # noqa: BLE001
+    except RuntimeError as exc:
         print(f"FAIL request: {exc}")
         return 1
 

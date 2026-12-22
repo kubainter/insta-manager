@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core.db import (
+    count_candidates_by_statuses,
     db_session,
     get_card,
     get_candidate,
@@ -502,3 +503,63 @@ def test_render_radar_endpoint_returns_upload_path(client, tmp_path):
     path = Path(body["render_path"])
     assert path.exists()
     path.unlink(missing_ok=True)
+
+
+def test_render_radar_truncates_oversized_hook():
+    composer = Composer4K()
+    img = composer.render_radar("x" * 5000, "KAMPANIA", game_title="Test Campaign")
+    assert img.size == (1080, 1350)
+    assert img.mode == "RGB"
+
+
+def test_update_candidate_fields_rejects_unknown_columns(temp_db):
+    candidate, _ = upsert_candidate(make_candidate("dedupe-unknown-column"), db_path=temp_db)
+    with pytest.raises(ValueError, match="unsupported column"):
+        update_candidate_fields(candidate.id, {"title = 'x' --": "boom"}, db_path=temp_db)
+    assert get_candidate(candidate.id, db_path=temp_db).title == candidate.title
+
+
+def test_list_candidates_filters_by_cluster_and_counts_by_statuses(temp_db):
+    first, _ = upsert_candidate(
+        make_candidate(
+            "dedupe-cluster-a",
+            source_ref="gf:cluster-a",
+            source_url="https://example.com/cluster-a",
+            cluster_id="cluster-1",
+        ),
+        db_path=temp_db,
+    )
+    second, _ = upsert_candidate(
+        make_candidate(
+            "dedupe-cluster-b",
+            source_ref="gf:cluster-b",
+            source_url="https://example.com/cluster-b",
+            cluster_id="cluster-1",
+        ),
+        db_path=temp_db,
+    )
+    other, _ = upsert_candidate(
+        make_candidate(
+            "dedupe-cluster-c",
+            source_ref="gf:cluster-c",
+            source_url="https://example.com/cluster-c",
+            cluster_id="cluster-2",
+        ),
+        db_path=temp_db,
+    )
+    cluster = list_candidates(cluster_id="cluster-1", db_path=temp_db)
+    assert {item.id for item in cluster} == {first.id, second.id}
+    assert other.id not in {item.id for item in cluster}
+    assert count_candidates_by_statuses({"new"}, db_path=temp_db) >= 3
+    assert count_candidates_by_statuses(set(), db_path=temp_db) == 0
+
+
+def test_media_validator_rejects_unc_paths_and_warns_unknown_targets():
+    from core.media_validator import validate_media_for_instagram
+
+    unc = validate_media_for_instagram(["\\\\server\\share\\photo.jpg"], ["instagram"])
+    assert any("invalid or disallowed media path" in issue for issue in unc["blocking_issues"])
+
+    threads = validate_media_for_instagram([], ["threads", "bogus_target"])
+    assert threads["blocking_issues"] == []
+    assert any("unknown publish targets" in warning for warning in threads["warnings"])

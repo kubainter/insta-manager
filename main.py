@@ -46,6 +46,7 @@ from core.db import (
     approve_persona_brief,
     canonicalize_source_url,
     claim_post_for_publish,
+    count_candidates_by_statuses,
     count_new_candidates_older_than,
     count_pending_suggestions,
     count_recent_publishes,
@@ -118,6 +119,7 @@ from core.models import (
     IG_CAPTION_MAX_CHARS,
     IG_HASHTAG_MAX,
     BoardGame,
+    BatchCandidateDecision,
     CandidateDecision,
     ContentAngle,
     ContentCandidate,
@@ -2007,8 +2009,8 @@ def api_get_candidate(
     cluster = []
     if candidate.cluster_id:
         cluster = [
-            item.model_dump() for item in list_candidates(limit=500)
-            if item.cluster_id == candidate.cluster_id and item.id != candidate.id
+            item.model_dump() for item in list_candidates(cluster_id=candidate.cluster_id, limit=100)
+            if item.id != candidate.id
         ]
     memory = None
     if candidate.game_id:
@@ -2042,18 +2044,23 @@ def _merge_candidate_into(source: ContentCandidate, target: ContentCandidate, ac
         url=source.source_url,
         source_label=source.source_type,
     ))
-    update_candidate_fields(target.id, {
+    target_updated = update_candidate_fields(target.id, {
         "evidence_items": merged_evidence[:10],
         "confidence_score": max(target.confidence_score, source.confidence_score),
         "editorial_priority": max(target.editorial_priority, source.editorial_priority),
         "last_verified_at": utc_now_iso(),
     })
-    return update_candidate_fields(source.id, {
+    if target_updated is None:
+        raise HTTPException(status_code=500, detail="Nie udało się zapisać docelowego kandydata.")
+    source_updated = update_candidate_fields(source.id, {
         "status": "rejected",
         "rejection_reason": "duplicate",
         "merged_into_candidate_id": target.id,
         **_decision_common_fields(actor_role, note),
-    }) or source
+    })
+    if source_updated is None:
+        raise HTTPException(status_code=500, detail="Nie udało się zapisać scalonego kandydata.")
+    return source_updated
 
 
 def _relation_for_post(post: Post) -> str:
@@ -2272,7 +2279,7 @@ def api_decide_candidate(
 
 class BatchCandidateDecisionPayload(BaseModel):
     candidate_ids: List[str] = Field(min_length=1, max_length=100)
-    decision: CandidateDecision
+    decision: BatchCandidateDecision
 
 
 @app.post("/api/candidates/batch-decide")
@@ -2281,9 +2288,6 @@ def api_batch_decide_candidates(
     request: Request,
     actor: ActorContext = Depends(resolve_request_actor),
 ):
-    if payload.decision.action not in {"reject", "defer", "needs_evidence"}:
-        raise HTTPException(status_code=422, detail="batch-decide obsługuje wyłącznie reject/defer/needs_evidence.")
-
     idem_key = _extract_idempotency_key(request)
     scope_key = None
     payload_hash = ""
@@ -2412,10 +2416,7 @@ async def _autopopulate_radar_ideas():
     Radar signals no longer materialize Kanban cards directly — promotion is
     an explicit agent-editor decision through /api/candidates/{id}/decide.
     """
-    pending = sum(
-        len(list_candidates(status=status, limit=500))
-        for status in ("new", "triaged", "needs_evidence", "deferred")
-    )
+    pending = count_candidates_by_statuses({"new", "triaged", "needs_evidence", "deferred"})
     if pending >= RADAR_AUTOPOPULATE_MAX_PENDING:
         logger.info(
             f"Radar candidate ingestion skipped: {pending} pending candidates "
