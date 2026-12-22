@@ -26,6 +26,9 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Public surface guard
+        run: python scripts/check_public_surface.py
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip

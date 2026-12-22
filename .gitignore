@@ -23,3 +23,6 @@ data/
 exports/
 assets/uploads/
 assets/covers/
+
+# Operator-private docs/runbooks (never publish)
+ops/

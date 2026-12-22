@@ -43,4 +43,4 @@ GitHub Actions (`.github/workflows/ci.yml`) runs both backend (`py_compile` + `p
 
 ## Production Deployment
 
-See [deploy/README.md](deploy/README.md) for the Linux VPS deployment runbook, encrypted backups, and credential vault setup.
+See [deploy/README.md](deploy/README.md) for public-safe deployment expectations. Operator-specific infrastructure and recovery runbooks are intentionally kept outside the public repository.
