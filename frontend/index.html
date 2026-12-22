@@ -3080,29 +3080,42 @@
             </div>
 
             <!-- Publishers Verification -->
-            <div v-if="!isAgent" class="bg-surface p-4 rounded-2xl border border-subtle border-l-2 border-l-emerald-400/60 space-y-3">
+            <div data-testid="publishers-card" class="bg-surface p-4 rounded-2xl border border-subtle border-l-2 border-l-emerald-400/60 space-y-3">
               <h3 class="text-[13px] font-semibold text-neutral-200 flex items-center gap-2">
                 <span class="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/></svg>
                 </span>
-                Weryfikacja Wydawców
+                {{ isAgent ? 'Zweryfikowane @ wydawców' : 'Weryfikacja Wydawców' }}
               </h3>
-              <p class="text-xs text-neutral-400">Żaden niepotwierdzony tag nie trafi do posta bez Twojej ręcznej akceptacji. Edytuj błędne handle zanim je zatwierdzisz.</p>
+              <p v-if="isAgent" class="text-xs text-neutral-400">Używaj wyłącznie zweryfikowanych handle z tej listy. Jeśli wydawcy brakuje, zostaw notatkę dla operatora — nie zgaduj i nie zamieniaj @ na hashtag.</p>
+              <p v-else class="text-xs text-neutral-400">Żaden niepotwierdzony tag nie trafi do posta bez Twojej ręcznej akceptacji. Edytuj błędne handle zanim je zatwierdzisz.</p>
 
-              <!-- Add new publisher -->
-              <div class="flex gap-1.5 items-center bg-canvas rounded-lg border border-subtle p-1.5">
-                <input v-model="newPubName" placeholder="Nazwa BGG wydawcy" aria-label="Nazwa BGG wydawcy" class="flex-1 min-w-0 bg-transparent text-xs text-neutral-200 px-1.5 py-1 focus:outline-none placeholder:text-neutral-400" />
-                <input v-model="newPubHandle" placeholder="@handle" aria-label="Handle Instagram wydawcy" class="w-28 bg-transparent font-mono text-xs text-ig-bright px-1.5 py-1 focus:outline-none placeholder:text-neutral-400" />
-                <button 
-                  @click="addPublisher"
-                  :disabled="!newPubName.trim() || !newPubHandle.trim()"
-                  class="px-2.5 py-1 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition disabled:opacity-40"
-                >+ Dodaj</button>
+              <!-- Add new publisher (admin only) -->
+              <div v-if="!isAgent" class="space-y-1.5 bg-canvas rounded-lg border border-subtle p-1.5">
+                <div class="flex gap-1.5 items-center">
+                  <input v-model="newPubName" placeholder="Nazwa BGG wydawcy" aria-label="Nazwa BGG wydawcy" class="flex-1 min-w-0 bg-transparent text-xs text-neutral-200 px-1.5 py-1 focus:outline-none placeholder:text-neutral-400" />
+                  <input v-model="newPubHandle" placeholder="@handle" aria-label="Handle Instagram" class="w-28 bg-transparent font-mono text-xs text-ig-bright px-1.5 py-1 focus:outline-none placeholder:text-neutral-400" />
+                  <button
+                    @click="addPublisher"
+                    :disabled="!newPubName.trim() || !newPubHandle.trim()"
+                    class="px-2.5 py-1 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition disabled:opacity-40"
+                  >+ Dodaj</button>
+                </div>
+                <input v-model="newPubThreadsHandle" placeholder="@handle Threads (opcjonalnie)" aria-label="Handle Threads (opcjonalnie)" class="w-full bg-transparent font-mono text-xs text-neutral-300 px-1.5 py-1 focus:outline-none placeholder:text-neutral-400" />
               </div>
+
+              <!-- Filter -->
+              <input
+                v-model="publisherFilter"
+                data-testid="publisher-filter"
+                aria-label="Filtruj wydawców"
+                placeholder="Szukaj wydawcy lub @handle..."
+                class="w-full bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle px-2 py-1.5 focus:outline-none focus:border-ig-bright placeholder:text-neutral-400"
+              />
 
               <div class="space-y-2 max-h-64 overflow-y-auto custom-scrollbar pr-1">
                 <div 
-                  v-for="pub in publishers" 
+                  v-for="pub in filteredPublishers" 
                   :key="pub.id"
                   class="p-2 rounded-lg bg-elevated text-xs"
                 >
@@ -3110,6 +3123,7 @@
                   <div v-if="editingPubId === pub.id" class="space-y-1.5">
                     <input v-model="editPubName" aria-label="Nazwa wydawcy" class="w-full bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle px-1.5 py-1 focus:outline-none focus:border-ig-bright" />
                     <input v-model="editPubHandle" placeholder="@handle" aria-label="Handle Instagram" class="w-full bg-canvas font-mono text-xs text-ig-bright rounded-lg border border-subtle px-1.5 py-1 focus:outline-none focus:border-ig-bright" />
+                    <input v-model="editPubThreadsHandle" placeholder="@handle Threads (opcjonalnie)" aria-label="Handle Threads (opcjonalnie)" class="w-full bg-canvas font-mono text-xs text-neutral-300 rounded-lg border border-subtle px-1.5 py-1 focus:outline-none focus:border-ig-bright" />
                     <div class="flex items-center gap-1.5 justify-end">
                       <label class="flex items-center gap-1 text-xs text-neutral-400 mr-auto">
                         <input type="checkbox" v-model="editPubVerified" class="accent-ig" /> zweryfikowany
@@ -3122,23 +3136,34 @@
                   <div v-else class="flex items-center justify-between">
                     <div class="truncate mr-2">
                       <div class="font-semibold text-neutral-200 truncate">{{ pub.bgg_publisher_name }}</div>
-                      <div class="font-mono text-xs text-ig-bright">{{ pub.ig_handle }}</div>
+                      <template v-if="hasDistinctThreadsHandle(pub)">
+                        <div class="font-mono text-xs text-ig-bright"><span class="text-neutral-400">IG</span> {{ pub.ig_handle }}</div>
+                        <div class="font-mono text-xs text-neutral-300"><span class="text-neutral-400">Threads</span> {{ pub.threads_handle }}</div>
+                      </template>
+                      <div v-else class="font-mono text-xs text-ig-bright">{{ pub.ig_handle }}</div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                       <span v-if="pub.is_verified" class="text-emerald-400 font-semibold text-xs px-2 py-0.5 rounded-full bg-emerald-500/10">
                         ✓
                       </span>
-                      <button 
-                        v-else 
-                        @click="verifyPub(pub.id)"
-                        class="px-2.5 py-1 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition"
-                      >
-                        Zatwierdź
-                      </button>
-                      <button @click="startEditPub(pub)" title="Edytuj nazwę / handle" aria-label="Edytuj wydawcę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
-                      <button @click="deletePub(pub)" title="Usuń mapowanie" aria-label="Usuń wydawcę" class="px-1.5 py-1 bg-subtle hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                      <template v-if="!isAgent">
+                        <button
+                          v-if="!pub.is_verified"
+                          @click="verifyPub(pub.id)"
+                          class="px-2.5 py-1 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition"
+                        >
+                          Zatwierdź
+                        </button>
+                        <button @click="startEditPub(pub)" title="Edytuj nazwę / handle" aria-label="Edytuj wydawcę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
+                        <button @click="deletePub(pub)" title="Usuń mapowanie" aria-label="Usuń wydawcę" class="px-1.5 py-1 bg-subtle hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                      </template>
                     </div>
                   </div>
+                </div>
+                <div v-if="filteredPublishers.length === 0" data-testid="publishers-empty-state" class="text-center py-4 text-neutral-400 text-xs">
+                  {{ isAgent
+                    ? 'Brak zweryfikowanego wydawcy dla tego filtru — zgłoś brak operatorowi zamiast zgadywać handle.'
+                    : 'Brak wydawców pasujących do filtru.' }}
                 </div>
               </div>
             </div>

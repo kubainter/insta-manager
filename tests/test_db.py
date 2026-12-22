@@ -21,6 +21,8 @@ from core.db import (
     upsert_publisher_map,
     get_publisher_by_name,
     verify_publisher,
+    update_publisher,
+    list_publishers,
     create_signature,
     list_signatures,
     update_signature,
@@ -34,6 +36,7 @@ from core.models import (
     PostCreate,
     PostUpdate,
     PublisherMapCreate,
+    PublisherMapUpdate,
     SignatureCreate,
     SignatureUpdate,
 )
@@ -148,6 +151,111 @@ def test_publishers_map_crud(temp_db):
     # Verify
     verified = verify_publisher(pub.id, is_verified=True, db_path=temp_db)
     assert verified.is_verified is True
+
+
+def test_publisher_threads_handle_roundtrip_and_clear(temp_db):
+    pub = upsert_publisher_map(
+        PublisherMapCreate(
+            bgg_publisher_name="Split Handle Games",
+            ig_handle="@splitig",
+            threads_handle="@differentthreads",
+            is_verified=True,
+        ),
+        db_path=temp_db,
+    )
+    assert pub.threads_handle == "@differentthreads"
+
+    updated = update_publisher(
+        pub.id,
+        PublisherMapUpdate(threads_handle="@anotherthreads"),
+        db_path=temp_db,
+    )
+    assert updated.threads_handle == "@anotherthreads"
+
+    cleared = update_publisher(
+        pub.id,
+        PublisherMapUpdate(threads_handle=None),
+        db_path=temp_db,
+    )
+    assert cleared.threads_handle is None
+
+    # omission must not clobber an existing threads_handle
+    restored = update_publisher(
+        pub.id,
+        PublisherMapUpdate(threads_handle="@keptthreads"),
+        db_path=temp_db,
+    )
+    assert restored.threads_handle == "@keptthreads"
+    untouched = update_publisher(
+        pub.id,
+        PublisherMapUpdate(notes="unrelated edit"),
+        db_path=temp_db,
+    )
+    assert untouched.threads_handle == "@keptthreads"
+
+    # blank strings normalize to None
+    blanked = upsert_publisher_map(
+        PublisherMapCreate(
+            bgg_publisher_name="Blank Threads Games",
+            ig_handle="@blankig",
+            threads_handle="   ",
+        ),
+        db_path=temp_db,
+    )
+    assert blanked.threads_handle is None
+
+    # verified_only depends only on is_verified, not handle presence
+    verified_rows = list_publishers(verified_only=True, db_path=temp_db)
+    names = {p.bgg_publisher_name for p in verified_rows}
+    assert "Split Handle Games" in names
+    assert "Blank Threads Games" not in names
+
+
+def test_seed_repairs_untouched_awaken_default(temp_db):
+    from core.publishers import seed_default_publishers
+
+    upsert_publisher_map(
+        PublisherMapCreate(
+            bgg_publisher_name="Awaken Realms",
+            ig_handle="@awakenrealms",
+            is_verified=True,
+            notes="Preloaded default publisher",
+        ),
+        db_path=temp_db,
+    )
+    seed_default_publishers(db_path=temp_db)
+    entry = get_publisher_by_name("Awaken Realms", db_path=temp_db)
+    assert entry.ig_handle == "@awakenrealmspolska"
+
+
+def test_seed_does_not_overwrite_manually_edited_awaken_row(temp_db):
+    from core.publishers import seed_default_publishers
+
+    upsert_publisher_map(
+        PublisherMapCreate(
+            bgg_publisher_name="Awaken Realms",
+            ig_handle="@awakenrealms",
+            is_verified=True,
+            notes="Operator confirmed this mapping manually",
+        ),
+        db_path=temp_db,
+    )
+    seed_default_publishers(db_path=temp_db)
+    entry = get_publisher_by_name("Awaken Realms", db_path=temp_db)
+    assert entry.ig_handle == "@awakenrealms"
+
+
+def test_fresh_seed_inserts_awaken_polish_handle(temp_db):
+    from core.publishers import seed_default_publishers
+
+    seed_default_publishers(db_path=temp_db)
+    entry = get_publisher_by_name("Awaken Realms", db_path=temp_db)
+    assert entry is not None
+    assert entry.ig_handle == "@awakenrealmspolska"
+    # Awaken Realms Lite must remain unchanged
+    lite = get_publisher_by_name("Awaken Realms Lite", db_path=temp_db)
+    assert lite is not None
+    assert lite.ig_handle == "@awakenrealms"
 
 
 def test_signature_crud_and_default_per_kind(temp_db):

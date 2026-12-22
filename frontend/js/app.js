@@ -3316,12 +3316,29 @@ const app = createApp({
 
     const fetchPublishers = async () => {
       try {
-        const res = await apiFetch('/api/publishers');
+        const suffix = isAgent.value ? '?verified_only=1' : '';
+        const res = await apiFetch(`/api/publishers${suffix}`);
         const data = await res.json();
         publishers.value = data.publishers || [];
       } catch (err) {
         console.error('Error fetching publishers:', err);
       }
+    };
+
+    const publisherFilter = ref('');
+    const filteredPublishers = computed(() => {
+      const q = publisherFilter.value.trim().toLowerCase();
+      if (!q) return publishers.value;
+      return publishers.value.filter((pub) =>
+        (pub.bgg_publisher_name || '').toLowerCase().includes(q) ||
+        (pub.ig_handle || '').toLowerCase().includes(q) ||
+        (pub.threads_handle || '').toLowerCase().includes(q)
+      );
+    });
+    const hasDistinctThreadsHandle = (pub) => {
+      const ig = (pub?.ig_handle || '').trim().toLowerCase();
+      const th = (pub?.threads_handle || '').trim().toLowerCase();
+      return !!th && th !== ig;
     };
 
     const verifyPub = async (pubId) => {
@@ -3340,9 +3357,11 @@ const app = createApp({
 
     const newPubName = ref('');
     const newPubHandle = ref('');
+    const newPubThreadsHandle = ref('');
     const editingPubId = ref(null);
     const editPubName = ref('');
     const editPubHandle = ref('');
+    const editPubThreadsHandle = ref('');
     const editPubVerified = ref(false);
 
     const normalizeHandle = (h) => {
@@ -3358,6 +3377,7 @@ const app = createApp({
           body: JSON.stringify({
             bgg_publisher_name: newPubName.value.trim(),
             ig_handle: normalizeHandle(newPubHandle.value),
+            threads_handle: normalizeHandle(newPubThreadsHandle.value) || null,
             is_verified: true, // manually entered = human-confirmed
             notes: 'Dodany ręcznie z zakładki Wydawcy',
           }),
@@ -3365,6 +3385,7 @@ const app = createApp({
         if (!res.ok) throw new Error('save failed');
         newPubName.value = '';
         newPubHandle.value = '';
+        newPubThreadsHandle.value = '';
         showToast('Dodano wydawcę (ręczny wpis = zweryfikowany)');
         await fetchPublishers();
       } catch (err) {
@@ -3377,6 +3398,7 @@ const app = createApp({
       editingPubId.value = pub.id;
       editPubName.value = pub.bgg_publisher_name;
       editPubHandle.value = pub.ig_handle;
+      editPubThreadsHandle.value = pub.threads_handle || '';
       editPubVerified.value = !!pub.is_verified;
     };
 
@@ -3388,6 +3410,7 @@ const app = createApp({
           body: JSON.stringify({
             bgg_publisher_name: editPubName.value.trim(),
             ig_handle: normalizeHandle(editPubHandle.value),
+            threads_handle: normalizeHandle(editPubThreadsHandle.value) || null,
             is_verified: editPubVerified.value,
           }),
         });
@@ -4889,8 +4912,8 @@ const app = createApp({
       await fetchForumThreads();
       await fetchCandidates();
       await fetchEditorialContext();
+      await fetchPublishers();
       if (!isAgent.value) {
-        await fetchPublishers();
         await fetchSignatures();
       }
       await fetchExports();
@@ -4961,6 +4984,7 @@ const app = createApp({
       activeKanbanCard.value = null;
       games.value = [];
       publishers.value = [];
+      publisherFilter.value = '';
       signatures.value = [];
       forumThreads.value = [];
       candidates.value = [];
@@ -5258,12 +5282,17 @@ const app = createApp({
       fetchForumThreads,
       synthesizeThread,
       publishers,
+      publisherFilter,
+      filteredPublishers,
+      hasDistinctThreadsHandle,
       verifyPub,
       newPubName,
       newPubHandle,
+      newPubThreadsHandle,
       editingPubId,
       editPubName,
       editPubHandle,
+      editPubThreadsHandle,
       editPubVerified,
       addPublisher,
       startEditPub,
