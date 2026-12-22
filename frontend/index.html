@@ -1767,13 +1767,307 @@
           </button>
           <div v-if="persona && persona.exists" class="flex items-center gap-2 min-w-0 flex-1">
             <span class="text-xs text-ig-bright font-semibold shrink-0">Persona:</span>
-            <span class="text-xs text-neutral-300 truncate" :title="persona.style_summary">
-              {{ persona.style_summary || `${persona.posts_analyzed} postów · śr. ${persona.avg_caption_length} zn.` }}
+            <span class="text-xs text-neutral-300 truncate" :title="escapeInvisible(persona.style_summary || `${persona.posts_analyzed} postów · śr. ${persona.avg_caption_length} zn.`)">
+              {{ escapeInvisible(persona.style_summary || `${persona.posts_analyzed} postów · śr. ${persona.avg_caption_length} zn.`) }}
             </span>
             <span class="text-xs text-neutral-400 shrink-0">({{ persona.analysis_engine }})</span>
           </div>
           <span v-else-if="isAgent" class="text-xs text-neutral-400">Persona: zarządzana przez operatora — stosowana automatycznie server-side</span>
           <span v-else class="text-xs text-neutral-400">Brak persony — kliknij, aby wypracować styl z Twoich postów</span>
+        </div>
+
+        <!-- Persona review console (Plan 032) — candidate diff, suggestions and history -->
+        <div v-if="!isAgent" class="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start min-w-0">
+          <div class="bg-surface border border-subtle rounded-2xl p-4 space-y-3 min-w-0">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-white">Review persony — aktywna wersja</h3>
+              <span v-if="activePersonaVersion" class="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400">
+                v{{ activePersonaVersion.version_no }} · {{ activePersonaVersion.sha256 }}
+              </span>
+              <span v-else-if="activePersonaProfile" class="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300">legacy fallback</span>
+            </div>
+            <p v-if="personaReviewError" role="alert" class="text-xs text-red-400">{{ personaReviewError }}</p>
+            <div v-if="!activePersonaVersion && !activePersonaProfile" class="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300">
+              Brak aktywnej persony — wybierz kandydata po refreshu i zatwierdź go ręcznie. Copywriter do tego czasu działa bez persony.
+            </div>
+            <template v-else>
+              <div v-if="activePersonaVersion" class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-neutral-400">
+                <span>utworzona: {{ formatDateTime(activePersonaVersion.created_at) }}</span>
+                <span>źródło: {{ activePersonaVersion.source_type }}</span>
+                <span v-if="activePersonaVersion.activated_at">aktywowana: {{ formatDateTime(activePersonaVersion.activated_at) }}</span>
+              </div>
+              <div class="bg-canvas rounded-lg border border-subtle p-3 text-xs space-y-2 max-h-64 overflow-y-auto custom-scrollbar">
+                <div v-for="entry in activeProfileEntries" :key="entry.key" class="min-w-0">
+                  <div class="font-mono text-[10px] text-violet-300 uppercase tracking-wide">{{ entry.key }}</div>
+                  <ul v-if="entry.isList" class="list-disc pl-5 text-neutral-300 space-y-0.5">
+                    <li v-for="(item, idx) in entry.items" :key="idx" class="break-words">{{ item }}</li>
+                  </ul>
+                  <p v-else class="text-neutral-300 whitespace-pre-line break-words">{{ entry.text }}</p>
+                </div>
+                <p v-if="!activeProfileEntries.length" class="text-neutral-500">Profil nie ma jeszcze pól do wyświetlenia.</p>
+              </div>
+            </template>
+          </div>
+
+          <div class="bg-surface border border-subtle rounded-2xl p-4 space-y-3 min-w-0">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-white">Kandydaci na personę</h3>
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold" :class="personaCandidates.length ? 'bg-amber-500/15 text-amber-300' : 'bg-subtle text-neutral-400'">
+                {{ personaCandidates.length }} oczekuje
+              </span>
+            </div>
+            <div v-if="!personaCandidates.length" class="text-xs text-neutral-400">
+              Brak kandydatów. „Analizuj mój styl z IG” utworzy nowego kandydata bez zmieniania aktywnej persony.
+            </div>
+            <div v-else class="flex flex-wrap gap-2">
+              <button
+                v-for="version in personaCandidates"
+                :key="version.version_no"
+                type="button"
+                @click="selectPersonaCandidate(version.version_no)"
+                :class="[
+                  'px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition',
+                  selectedCandidateVersion === version.version_no
+                    ? 'border-ig-bright bg-ig-faint text-white'
+                    : 'border-subtle bg-elevated text-neutral-300 hover:bg-subtle'
+                ]"
+              >
+                v{{ version.version_no }} · {{ version.source_type }} · {{ formatDateTime(version.created_at) }}
+              </button>
+            </div>
+
+            <div v-if="selectedCandidateVersion" class="border-t border-subtle pt-3 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-semibold text-amber-300">Diff aktywna persona → kandydat v{{ selectedCandidateVersion }}</div>
+                <div class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    @click="activateCandidate(selectedCandidateVersion)"
+                    :class="[
+                      'px-3 py-1.5 text-xs font-semibold rounded-full transition',
+                      candidateActivateArmedNo === selectedCandidateVersion
+                        ? 'bg-emerald-500 hover:bg-emerald-600 text-white'
+                        : 'bg-ig hover:bg-ig-hover text-white'
+                    ]"
+                  >
+                    {{ candidateActivateArmedNo === selectedCandidateVersion ? 'Na pewno aktywować?' : 'Aktywuj' }}
+                  </button>
+                  <button
+                    type="button"
+                    @click="rejectCandidate(selectedCandidateVersion)"
+                    :class="[
+                      'px-3 py-1.5 text-xs font-semibold rounded-full transition',
+                      versionRejectArmedNo === selectedCandidateVersion
+                        ? 'bg-red-500 hover:bg-red-600 text-white'
+                        : 'bg-elevated hover:bg-subtle text-red-300 border border-red-500/30'
+                    ]"
+                  >
+                    {{ versionRejectArmedNo === selectedCandidateVersion ? 'Na pewno odrzucić?' : 'Odrzuć' }}
+                  </button>
+                </div>
+              </div>
+              <div v-if="!selectedCandidateProfile" class="text-xs text-neutral-400">Ładowanie profilu kandydata…</div>
+              <div v-else-if="!candidateDiff.length" class="text-xs text-neutral-400">Brak różnic względem aktywnej persony.</div>
+              <div v-else class="bg-canvas rounded-lg border border-subtle p-3 max-h-80 overflow-y-auto custom-scrollbar space-y-3">
+                <div v-for="diff in candidateDiff" :key="diff.field" class="border-b border-subtle pb-2.5 last:border-b-0 last:pb-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-mono text-[10px] text-violet-300 uppercase tracking-wide">{{ diff.field }}</span>
+                    <span class="text-[10px] px-1.5 py-0.5 rounded bg-elevated text-neutral-400">{{ diffTypeLabel(diff.type) }}</span>
+                  </div>
+                  <div v-if="diff.lines" class="mt-1.5 space-y-0.5 font-mono text-[11px]">
+                    <div
+                      v-for="(line, lineIdx) in diff.lines"
+                      :key="lineIdx"
+                      :class="[
+                        'px-1.5 py-0.5 rounded whitespace-pre-wrap break-words',
+                        line.kind === 'added' ? 'text-emerald-300 bg-emerald-500/5' :
+                        line.kind === 'removed' ? 'text-red-300 bg-red-500/5' :
+                        'text-neutral-400'
+                      ]"
+                    >{{ line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' ' }} {{ line.text }}</div>
+                  </div>
+                  <div v-else class="mt-1.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                    <div class="min-w-0">
+                      <div class="text-red-300 font-semibold mb-0.5">przed</div>
+                      <pre class="whitespace-pre-wrap break-words font-mono text-red-200/90 bg-red-500/5 rounded p-2">{{ diff.beforeText }}</pre>
+                    </div>
+                    <div class="min-w-0">
+                      <div class="text-emerald-300 font-semibold mb-0.5">po</div>
+                      <pre class="whitespace-pre-wrap break-words font-mono text-emerald-200/90 bg-emerald-500/5 rounded p-2">{{ diff.afterText }}</pre>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bg-surface border border-subtle rounded-2xl p-4 space-y-3 min-w-0">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-white">Sugestie agenta</h3>
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-subtle text-neutral-300">{{ personaSuggestions.length }} w kolejce</span>
+            </div>
+            <div v-if="!personaSuggestions.length" class="text-xs text-neutral-400">
+              Brak sugestii. Agent może je tylko zapisać przez API — decyzja zawsze zostaje u operatora.
+            </div>
+            <div v-else class="grid grid-cols-1 lg:grid-cols-5 gap-3 min-w-0">
+              <div class="lg:col-span-2 space-y-1.5 max-h-72 overflow-y-auto custom-scrollbar pr-1">
+                <button
+                  v-for="suggestion in personaSuggestions"
+                  :key="suggestion.id"
+                  type="button"
+                  @click="selectSuggestion(suggestion)"
+                  :class="[
+                    'w-full text-left px-2.5 py-2 rounded-lg border transition min-w-0',
+                    selectedSuggestionId === suggestion.id
+                      ? 'border-ig-bright bg-ig-faint'
+                      : 'border-subtle bg-elevated hover:bg-subtle'
+                  ]"
+                >
+                  <span class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-[11px] text-neutral-200 truncate">{{ suggestion.id.slice(0, 8) }}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold" :class="suggestionStatusClass(suggestion.status)">{{ suggestion.status }}</span>
+                  </span>
+                  <span class="block mt-1 text-[11px] text-neutral-400">baza v{{ suggestion.base_version_no }} · {{ formatDateTime(suggestion.created_at) }}</span>
+                </button>
+              </div>
+
+              <div class="lg:col-span-3 min-w-0">
+                <div v-if="!selectedSuggestion" class="text-xs text-neutral-400">Wybierz sugestię, aby zobaczyć uzasadnienie, flagi i podgląd zmian.</div>
+                <div v-else class="space-y-3 min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-semibold text-white">Sugestia {{ selectedSuggestion.id.slice(0, 8) }}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold" :class="suggestionStatusClass(selectedSuggestion.status)">{{ selectedSuggestion.status }}</span>
+                    <span class="text-[11px] text-neutral-400">baza v{{ selectedSuggestion.base_version_no }}</span>
+                  </div>
+
+                  <div v-if="selectedSuggestion.flags && selectedSuggestion.flags.length" class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 space-y-2">
+                    <div class="text-xs font-semibold text-red-300">Flagi bezpieczeństwa — sprawdź dokładnie przed akceptacją</div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <span v-for="flag in selectedSuggestion.flags" :key="flag" class="px-2 py-0.5 rounded-full bg-red-500/15 text-red-200 text-[11px] font-semibold">{{ escapeInvisible(flag) }}</span>
+                    </div>
+                  </div>
+
+                  <div class="space-y-1.5 text-xs">
+                    <div class="font-semibold text-neutral-300">Uzasadnienie</div>
+                    <p class="text-neutral-300 whitespace-pre-line break-words">{{ escapeInvisible(selectedSuggestion.rationale) }}</p>
+                    <div v-if="selectedSuggestion.evidence && selectedSuggestion.evidence.length" class="pt-1">
+                      <div class="font-semibold text-neutral-300 mb-1">Dowody</div>
+                      <p v-for="(item, idx) in selectedSuggestion.evidence" :key="idx" class="text-neutral-400 break-words">{{ formatSuggestionEvidence(item) }}</p>
+                    </div>
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <div class="text-xs font-semibold text-neutral-300">Operacje</div>
+                    <div v-for="(op, idx) in suggestionOperations" :key="idx" class="px-2 py-1 rounded bg-canvas border border-subtle font-mono text-[11px] text-neutral-300 break-words">
+                      {{ describeSuggestionOperation(op) }}
+                    </div>
+                  </div>
+
+                  <div v-if="suggestionPreview && suggestionPreview.conflict" class="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 space-y-1">
+                    <div class="font-semibold">Nie da się czysto zaaplikować na aktywnej personie (konflikt).</div>
+                    <p v-for="(error, idx) in suggestionPreview.errors" :key="idx">{{ escapeInvisible(error) }}</p>
+                  </div>
+                  <div v-else-if="suggestionPreview && suggestionPreview.diff.length" class="bg-canvas rounded-lg border border-subtle p-3 max-h-72 overflow-y-auto custom-scrollbar space-y-3">
+                    <div v-for="diff in suggestionPreview.diff" :key="diff.field" class="border-b border-subtle pb-2.5 last:border-b-0 last:pb-0">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-mono text-[10px] text-violet-300 uppercase tracking-wide">{{ diff.field }}</span>
+                        <span class="text-[10px] px-1.5 py-0.5 rounded bg-elevated text-neutral-400">{{ diffTypeLabel(diff.type) }}</span>
+                      </div>
+                      <div v-if="diff.lines" class="mt-1.5 space-y-0.5 font-mono text-[11px]">
+                        <div
+                          v-for="(line, lineIdx) in diff.lines"
+                          :key="lineIdx"
+                          :class="[
+                            'px-1.5 py-0.5 rounded whitespace-pre-wrap break-words',
+                            line.kind === 'added' ? 'text-emerald-300 bg-emerald-500/5' :
+                            line.kind === 'removed' ? 'text-red-300 bg-red-500/5' :
+                            'text-neutral-400'
+                          ]"
+                        >{{ line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' ' }} {{ line.text }}</div>
+                      </div>
+                      <div v-else class="mt-1.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                        <div class="min-w-0">
+                          <div class="text-red-300 font-semibold mb-0.5">przed</div>
+                          <pre class="whitespace-pre-wrap break-words font-mono text-red-200/90 bg-red-500/5 rounded p-2">{{ diff.beforeText }}</pre>
+                        </div>
+                        <div class="min-w-0">
+                          <div class="text-emerald-300 font-semibold mb-0.5">po</div>
+                          <pre class="whitespace-pre-wrap break-words font-mono text-emerald-200/90 bg-emerald-500/5 rounded p-2">{{ diff.afterText }}</pre>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-else-if="suggestionPreview" class="text-xs text-neutral-400">Operacje nie zmieniają treści aktywnej persony.</div>
+
+                  <div v-if="['pending', 'conflicted'].includes(selectedSuggestion.status)" class="space-y-2 border-t border-subtle pt-3">
+                    <textarea
+                      v-model="suggestionRejectNote"
+                      rows="2"
+                      class="w-full bg-elevated text-xs text-neutral-200 border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none"
+                      placeholder="Notatka do odrzucenia (opcjonalna)"
+                    ></textarea>
+                    <div class="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        @click="acceptSuggestion(selectedSuggestion)"
+                        :disabled="suggestionPreview && suggestionPreview.conflict"
+                        :class="[
+                          'px-3 py-1.5 text-xs font-semibold rounded-full transition disabled:opacity-45',
+                          suggestionAcceptArmedId === selectedSuggestion.id
+                            ? 'bg-emerald-500 hover:bg-emerald-600 text-white'
+                            : 'bg-ig hover:bg-ig-hover text-white'
+                        ]"
+                      >
+                        {{ suggestionAcceptArmedId === selectedSuggestion.id ? 'Na pewno zaakceptuj mimo flag?' : (selectedSuggestion.flags && selectedSuggestion.flags.length ? 'Akceptuj mimo flag' : 'Akceptuj') }}
+                      </button>
+                      <button
+                        type="button"
+                        @click="rejectSuggestion(selectedSuggestion)"
+                        class="px-3 py-1.5 text-xs font-semibold rounded-full bg-elevated hover:bg-subtle text-red-300 border border-red-500/30 transition"
+                      >Odrzuć sugestię</button>
+                    </div>
+                  </div>
+                  <div v-else-if="selectedSuggestion.review_note" class="text-[11px] text-neutral-400 border-t border-subtle pt-2">
+                    Notatka review: {{ escapeInvisible(selectedSuggestion.review_note) }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bg-surface border border-subtle rounded-2xl p-4 space-y-3 min-w-0">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-white">Historia wersji</h3>
+              <span v-if="personaSectionLoading" class="text-xs text-neutral-400">Odświeżanie…</span>
+            </div>
+            <div v-if="!personaHistory.length" class="text-xs text-neutral-400">Brak wersjonowanej persony.</div>
+            <div v-else class="space-y-2 max-h-96 overflow-y-auto custom-scrollbar pr-1">
+              <div v-for="version in personaHistory" :key="version.version_no" class="px-3 py-2.5 rounded-lg bg-elevated/60 border border-subtle space-y-1.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    <span class="font-semibold text-white text-xs">v{{ version.version_no }}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold" :class="versionStatusClass(version.status)">{{ version.status }}</span>
+                    <span class="text-[11px] text-neutral-400">{{ version.source_type }} · {{ formatDateTime(version.created_at) }}</span>
+                  </div>
+                  <button
+                    v-if="!['active', 'rejected'].includes(version.status)"
+                    type="button"
+                    @click="rollbackToVersion(version.version_no)"
+                    :class="[
+                      'px-2.5 py-1 text-[11px] font-semibold rounded-full transition',
+                      rollbackArmedNo === version.version_no
+                        ? 'bg-amber-500 text-black'
+                        : 'bg-canvas text-amber-300 border border-amber-500/30 hover:bg-amber-500/10'
+                    ]"
+                  >
+                    {{ rollbackArmedNo === version.version_no ? 'Na pewno wycofać?' : `wycofaj do v${version.version_no}` }}
+                  </button>
+                </div>
+                <div class="text-[11px] text-neutral-500 font-mono">{{ version.sha256 }}<template v-if="version.parent_version_no"> · parent v{{ version.parent_version_no }}</template></div>
+                <div v-if="version.note" class="text-[11px] text-neutral-400 break-words">{{ escapeInvisible(version.note) }}</div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Agent brief console (Plan 044) — admin-only lifecycle of the

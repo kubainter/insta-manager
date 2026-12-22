@@ -96,6 +96,7 @@ from core.db import (
     persona_version_count,
     postpone_card,
     promote_candidate_to_card,
+    reject_persona_version,
     rollback_persona_to,
     search_board_games,
     set_post_publish_error,
@@ -191,6 +192,7 @@ from services.persona import (
     load_legacy_persona_file,
     load_persona,
     normalize_caption_for_compare,
+    sync_legacy_persona_file,
 )
 from services.persona_brief import build_brief_projection, validate_brief
 from services.persona_schema import validate_persona_profile
@@ -2794,6 +2796,14 @@ def _persona_version_meta(version) -> dict:
     }
 
 
+def _sync_active_persona_mirror(profile: Dict[str, Any]) -> None:
+    """Best-effort legacy projection; DB stays authoritative if the write fails."""
+    try:
+        sync_legacy_persona_file(profile)
+    except Exception:
+        logger.warning("Legacy persona mirror sync failed", exc_info=True)
+
+
 @app.get("/api/persona/versions")
 def api_persona_versions(
     limit: int = 50,
@@ -2824,7 +2834,38 @@ def api_persona_version_activate(
     if existing.status == "rejected":
         raise HTTPException(status_code=409, detail="Cannot activate a rejected persona version")
     activated = activate_persona_version(version_no)
+    if activated is None:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    _sync_active_persona_mirror(activated.profile)
     return {"version_no": activated.version_no, "status": activated.status}
+
+
+@app.post("/api/persona/versions/{version_no}/reject")
+def api_persona_version_reject(
+    version_no: int,
+    request: Request,
+    admin_actor: ActorContext = Depends(require_admin),
+):
+    """Rejects a non-active persona version after operator review."""
+    existing = get_persona_version(version_no)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    try:
+        rejected = reject_persona_version(version_no)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    if rejected is None:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    append_security_audit_event(
+        actor_role=admin_actor.role,
+        auth_method=admin_actor.auth_method,
+        action="persona_version_reject",
+        object_type="persona_version",
+        object_ref=str(version_no),
+        client_ip=get_client_ip(request),
+        metadata={"version_no": version_no, "source_type": existing.source_type},
+    )
+    return {"version_no": rejected.version_no, "status": rejected.status}
 
 
 @app.post("/api/persona/versions/{version_no}/rollback")
@@ -2844,6 +2885,7 @@ def api_persona_version_rollback(
         raise HTTPException(status_code=409, detail=str(e))
     if not rolled:
         raise HTTPException(status_code=404, detail="Persona version not found")
+    _sync_active_persona_mirror(rolled.profile)
     return {
         "version_no": rolled.version_no,
         "status": rolled.status,
@@ -3144,6 +3186,7 @@ def api_persona_suggestion_accept(
     activated = activate_persona_version(new_version.version_no)
     if activated is None:
         raise HTTPException(status_code=500, detail="persona_version_activation_failed")
+    _sync_active_persona_mirror(activated.profile)
     reviewed = update_suggestion_status(
         suggestion.id,
         "accepted",

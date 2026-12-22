@@ -6,8 +6,9 @@ synthesizes a reusable style profile — first through the LLM provider chain
 (the same one that writes copy: OpenRouter/Ollama/Devin/Agy/BoteX), falling back to
 deterministic caption statistics when no provider is reachable.
 
-The profile is persisted to data/persona.json and injected into the copywriter
+The active profile is stored in versioned DB rows and injected into the copywriter
 system prompt, so generated hooks/captions imitate the creator, not generic AI.
+data/persona.json is only a legacy mirror of the active version.
 """
 from __future__ import annotations
 
@@ -22,7 +23,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core.db import (
-    activate_persona_version,
     create_persona_version,
     get_active_persona_version,
 )
@@ -111,9 +111,11 @@ def load_persona(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
             file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
             created_at = datetime.fromisoformat(str(active.created_at).replace("Z", "+00:00"))
             if file_mtime > created_at:
-                logger.warning(
-                    "persona.json is newer than active DB persona version — DB wins"
-                )
+                mirror = load_legacy_persona_file(path)
+                if mirror != active.profile:
+                    logger.warning(
+                        "persona.json is newer than active DB persona version and diverges — DB wins"
+                    )
         except Exception:
             pass
         profile = dict(active.profile)
@@ -121,6 +123,13 @@ def load_persona(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
         profile["persona_version_sha"] = active.sha256[:12]
         return profile
     return load_legacy_persona_file(path)
+
+
+def sync_legacy_persona_file(profile: Dict[str, Any]) -> None:
+    """Writes the active-persona projection to the legacy mirror path."""
+    path = PERSONA_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def normalize_caption_for_compare(text: Optional[str]) -> str:
@@ -186,11 +195,6 @@ class PersonaService:
         cleaned["validation_flags"] = flags
         profile = cleaned
 
-        # Legacy mirror is written BEFORE the version row so its mtime stays
-        # older than created_at and load_persona's drift warning stays quiet.
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
-
         try:
             version = create_persona_version(
                 profile,
@@ -198,10 +202,10 @@ class PersonaService:
                 created_by="admin",
                 status="candidate",
             )
-            activate_persona_version(version.version_no)
-            profile["persona_version"] = version.version_no
+            profile["candidate_version"] = version.version_no
         except Exception as e:
-            logger.warning("Persona version bookkeeping failed (%s); file mirror kept", e)
+            logger.warning("Persona candidate bookkeeping failed (%s)", e)
+        profile["activated"] = False
         profile["captions_excluded_unedited_ai"] = excluded_count
         return profile
 

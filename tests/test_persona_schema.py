@@ -95,13 +95,13 @@ async def test_refresh_validates_llm_output(tmp_path, monkeypatch):
     svc = PersonaService(writer, path=tmp_path / "persona.json")
     profile = await svc.refresh(FakePublisher())
 
-    raw = (tmp_path / "persona.json").read_text(encoding="utf-8")
+    raw = json.dumps(profile, ensure_ascii=False)
     assert "evil_key" not in raw
     assert "pwned" not in raw
-    data = json.loads(raw)
-    assert data["validation_flags"]
-    assert any("prompt_injection" in f for f in data["validation_flags"])
+    assert profile["validation_flags"]
+    assert any("prompt_injection" in f for f in profile["validation_flags"])
     assert profile["style_summary"]  # soft flag — field kept
+    assert not (tmp_path / "persona.json").exists()
 
 
 @pytest.mark.asyncio
@@ -123,12 +123,13 @@ async def test_refresh_drops_llm_field_with_bidi(tmp_path, monkeypatch):
 
     monkeypatch.setattr(writer, "_llm_call", fake_llm)
     svc = PersonaService(writer, path=tmp_path / "persona.json")
-    await svc.refresh(FakePublisher())
+    profile = await svc.refresh(FakePublisher())
 
-    data = json.loads((tmp_path / "persona.json").read_text(encoding="utf-8"))
+    data = profile
     blob = json.dumps(data, ensure_ascii=False)
     assert "\u202e" not in blob
     assert data.get("dont") in (None, ["ok"])
+    assert not (tmp_path / "persona.json").exists()
 
 
 def test_validate_persona_preserves_operator_optional_keys():
