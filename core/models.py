@@ -557,6 +557,7 @@ class PublisherMap(BaseModel):
     ig_handle: str
     is_verified: bool = False
     notes: Optional[str] = None
+    threads_handle: Optional[str] = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -566,6 +567,7 @@ class PublisherMapCreate(BaseModel):
     ig_handle: str
     is_verified: bool = False
     notes: Optional[str] = None
+    threads_handle: Optional[str] = None
 
 
 class PublisherMapUpdate(BaseModel):
@@ -573,6 +575,7 @@ class PublisherMapUpdate(BaseModel):
     ig_handle: Optional[str] = None
     is_verified: Optional[bool] = None
     notes: Optional[str] = None
+    threads_handle: Optional[str] = None
 
 
 SignatureKind = Literal["caption", "first_comment", "threads"]

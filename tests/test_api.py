@@ -169,6 +169,24 @@ def test_api_publishers_endpoints(client):
     assert ver_res.status_code == 200
     assert ver_res.json()["is_verified"] is True
 
+    # verified_only=1 must exclude unverified rows but keep verified ones
+    unique_name = f"Unverified Probe {uuid4().hex[:8]}"
+    create_res = client.post("/api/publishers", json={
+        "bgg_publisher_name": unique_name,
+        "ig_handle": "@unverifiedprobe",
+        "is_verified": False,
+    })
+    assert create_res.status_code == 200
+    try:
+        filtered = client.get("/api/publishers?verified_only=1")
+        assert filtered.status_code == 200
+        filtered_pubs = filtered.json()["publishers"]
+        assert all(p["is_verified"] for p in filtered_pubs)
+        assert unique_name not in {p["bgg_publisher_name"] for p in filtered_pubs}
+        assert len(filtered_pubs) > 0
+    finally:
+        client.delete(f"/api/publishers/{create_res.json()['id']}")
+
 
 def test_api_photo_upload_validation(client):
     # 1. Zero-byte file upload must return 400

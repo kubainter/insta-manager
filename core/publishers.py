@@ -7,13 +7,14 @@ from typing import Dict, List, Optional, Tuple
 from core.db import (
     DEFAULT_DB_PATH,
     get_publisher_by_name,
+    update_publisher,
     upsert_publisher_map,
 )
-from core.models import PublisherMap, PublisherMapCreate
+from core.models import PublisherMap, PublisherMapCreate, PublisherMapUpdate
 
 KNOWN_PUBLISHERS: Dict[str, Tuple[str, bool]] = {
     # BGG publisher name -> (Instagram handle, is_verified)
-    "Awaken Realms": ("@awakenrealms", True),
+    "Awaken Realms": ("@awakenrealmspolska", True),
     "Awaken Realms Lite": ("@awakenrealms", True),
     "Portal Games": ("@portalgamespl", True),
     "Rebel": ("@wydawnictworebel", True),
@@ -54,8 +55,37 @@ def guess_instagram_handle(bgg_name: str) -> str:
     return f"@{clean}"
 
 
+SEEDED_HANDLE_CORRECTIONS = {
+    "Awaken Realms": ("@awakenrealms", "@awakenrealmspolska"),
+}
+
+
+def repair_operator_confirmed_seeded_handles(db_path: Path | str = DEFAULT_DB_PATH) -> int:
+    """Repairs seeded rows that are still exactly the untouched preloaded default.
+
+    The exact notes guard is load-bearing: rows the operator manually edited or
+    annotated are never overwritten, even if they still contain the old handle.
+    """
+    repaired = 0
+    for name, (old_handle, new_handle) in SEEDED_HANDLE_CORRECTIONS.items():
+        entry = get_publisher_by_name(name, db_path=db_path)
+        if (
+            entry
+            and entry.ig_handle == old_handle
+            and (entry.notes or "").strip() == "Preloaded default publisher"
+        ):
+            update_publisher(
+                entry.id,
+                PublisherMapUpdate(ig_handle=new_handle),
+                db_path=db_path,
+            )
+            repaired += 1
+    return repaired
+
+
 def seed_default_publishers(db_path: Path | str = DEFAULT_DB_PATH) -> int:
     """Seeds default known publishers into the database."""
+    repair_operator_confirmed_seeded_handles(db_path=db_path)
     count = 0
     for name, (handle, verified) in KNOWN_PUBLISHERS.items():
         existing = get_publisher_by_name(name, db_path=db_path)

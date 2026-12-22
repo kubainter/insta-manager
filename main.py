@@ -3689,7 +3689,10 @@ def serve_one_shot_media(token: str):
 # ============================================================
 
 @app.get("/api/publishers")
-def api_list_publishers(verified_only: bool = False):
+def api_list_publishers(
+    verified_only: bool = False,
+    _actor: ActorContext = Depends(resolve_request_actor),
+):
     pubs = list_publishers(verified_only=verified_only)
     return {"publishers": [p.model_dump() for p in pubs]}
 

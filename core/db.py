@@ -297,6 +297,10 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         if "user_rating" not in game_cols:
             conn.execute("ALTER TABLE board_games ADD COLUMN user_rating REAL")
 
+        publisher_cols = {r["name"] for r in conn.execute("PRAGMA table_info(publishers_map)").fetchall()}
+        if "threads_handle" not in publisher_cols:
+            conn.execute("ALTER TABLE publishers_map ADD COLUMN threads_handle TEXT")
+
         card_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kanban_cards)").fetchall()}
         if "game_ref" not in card_cols:
             conn.execute("ALTER TABLE kanban_cards ADD COLUMN game_ref TEXT")
@@ -1794,20 +1798,23 @@ def list_shelf_summaries(db_path: Path | str = DEFAULT_DB_PATH) -> List[Dict[str
 
 def upsert_publisher_map(pub: PublisherMapCreate, db_path: Path | str = DEFAULT_DB_PATH) -> PublisherMap:
     now = utc_now_iso()
+    threads_handle = (pub.threads_handle or "").strip() or None
     with db_session(db_path) as conn:
         conn.execute("""
-        INSERT INTO publishers_map (bgg_publisher_name, ig_handle, is_verified, notes, created_at, updated_at)
-        VALUES (:name, :handle, :verified, :notes, :now, :now)
+        INSERT INTO publishers_map (bgg_publisher_name, ig_handle, is_verified, notes, threads_handle, created_at, updated_at)
+        VALUES (:name, :handle, :verified, :notes, :threads_handle, :now, :now)
         ON CONFLICT(bgg_publisher_name) DO UPDATE SET
             ig_handle = excluded.ig_handle,
             is_verified = excluded.is_verified,
             notes = coalesce(excluded.notes, publishers_map.notes),
+            threads_handle = coalesce(excluded.threads_handle, publishers_map.threads_handle),
             updated_at = excluded.updated_at
         """, {
             "name": pub.bgg_publisher_name.strip(),
             "handle": pub.ig_handle.strip(),
             "verified": 1 if pub.is_verified else 0,
             "notes": pub.notes,
+            "threads_handle": threads_handle,
             "now": now,
         })
     row = get_publisher_by_name(pub.bgg_publisher_name.strip(), db_path)
@@ -1870,6 +1877,8 @@ def update_publisher(pub_id: int, pub_update: PublisherMapUpdate, db_path: Path 
         update_dict["bgg_publisher_name"] = update_dict["bgg_publisher_name"].strip()
     if "ig_handle" in update_dict and update_dict["ig_handle"] is not None:
         update_dict["ig_handle"] = update_dict["ig_handle"].strip()
+    if "threads_handle" in update_dict and isinstance(update_dict["threads_handle"], str):
+        update_dict["threads_handle"] = update_dict["threads_handle"].strip() or None
     if "is_verified" in update_dict and update_dict["is_verified"] is not None:
         update_dict["is_verified"] = 1 if update_dict["is_verified"] else 0
     update_dict["updated_at"] = utc_now_iso()

@@ -535,6 +535,41 @@ def test_agent_can_read_bgg_resolve(agent_client, monkeypatch):
     assert res.json()["name"] == "Feed the Kraken"
 
 
+def test_agent_can_read_publishers_but_cannot_mutate(agent_client, admin_client):
+    listed = agent_client.get("/api/publishers")
+    assert listed.status_code == 200
+    assert isinstance(listed.json()["publishers"], list)
+
+    verified_listed = agent_client.get("/api/publishers?verified_only=1")
+    assert verified_listed.status_code == 200
+    assert isinstance(verified_listed.json()["publishers"], list)
+
+    pubs = listed.json()["publishers"]
+    if pubs:
+        pub_id = pubs[0]["id"]
+    else:
+        created = admin_client.post("/api/publishers", json={
+            "bgg_publisher_name": "RBAC Probe Publisher",
+            "ig_handle": "@rbacprobe",
+        })
+        assert created.status_code == 200
+        pub_id = created.json()["id"]
+
+    _assert_forbidden([
+        ("POST /api/publishers", lambda: agent_client.post("/api/publishers", json={
+            "bgg_publisher_name": "Agent Smuggled Publisher",
+            "ig_handle": "@agentsmuggle",
+        })),
+        ("PUT /api/publishers/{id}/verify", lambda: agent_client.put(
+            f"/api/publishers/{pub_id}/verify", json={"is_verified": True}
+        )),
+        ("PUT /api/publishers/{id}", lambda: agent_client.put(
+            f"/api/publishers/{pub_id}", json={"ig_handle": "@agenttamper"}
+        )),
+        ("DELETE /api/publishers/{id}", lambda: agent_client.delete(f"/api/publishers/{pub_id}")),
+    ])
+
+
 def test_agent_can_create_card_with_is_test_true_from_start(agent_client, card_cleanup):
     res = agent_client.post("/api/kanban", json={
         "title": "[TEST] Karta od startu",
