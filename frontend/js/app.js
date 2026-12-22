@@ -738,6 +738,7 @@ const app = createApp({
           cropCx.value = 0.5;
           cropCy.value = 0.5;
           cropTouched.value = false;
+          resetPerspective();
         } else {
           uploadedImagePath.value = '';
           uploadedImageName.value = '';
@@ -1531,6 +1532,7 @@ const app = createApp({
           cropCx.value = 0.5;
           cropCy.value = 0.5;
           cropTouched.value = false;
+          resetPerspective();
           if (data.width && data.width < 1080) {
             showToast(`⚠️ Wgrano zdjęcie, ale ma tylko ${data.width}×${data.height}px — feed wyświetla ~1080px, będzie rozmyte`);
           } else {

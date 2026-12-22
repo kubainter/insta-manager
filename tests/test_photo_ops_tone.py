@@ -113,6 +113,12 @@ def test_levels_in_black_crushes_shadows():
     assert l_out.min() <= _lab_l(img).min()
 
 
+def test_levels_rejects_inverted_input_range():
+    img = _bgr_solid((128, 128, 128))
+    with pytest.raises(ValueError, match="in_white"):
+        _run(img, "tone.levels", {"in_black": 200, "in_white": 100})
+
+
 # ---------------------------------------------------------------------------
 # color.vibrance / color.hsl
 # ---------------------------------------------------------------------------

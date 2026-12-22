@@ -113,6 +113,11 @@ def test_perspective_degenerate_quad_rejected(photo_img):
     with pytest.raises(ValueError):
         _run_op(photo_img, "geometry.perspective",
                 {"quad": [[-0.1, 0], [1, 0], [1, 1], [0, 1]], "method": "rectify"})
+    # non-numeric coords -> ValueError (422), never TypeError (500)
+    with pytest.raises(ValueError):
+        _run_op(photo_img, "geometry.perspective",
+                {"quad": [[None, 0.5], [0.8, 0.2], [0.7, 0.9], [0.2, 0.8]],
+                 "method": "rectify"})
 
 
 def test_perspective_missing_quad_is_required_error():

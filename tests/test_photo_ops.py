@@ -139,8 +139,10 @@ def test_run_photo_ops_stage_filter_geometry_only():
         img.copy(), ops, ratio=(4, 5), stages=("geometry",)
     )
     assert geo.shape == full.shape
-    assert not np.array_equal(geo, full) or True  # shapes/dims may coincide
-    # With all-neutral legacy ops, geometry-only output must equal raw crop
+    # Geometry-stage output must equal a crop-only run — proves no
+    # enhancement op leaks into the "before" stage.
+    crop_only = photo_ops.run_photo_ops(img.copy(), [], ratio=(4, 5))
+    assert np.array_equal(geo, crop_only)
     assert geo.size > 0
 
 

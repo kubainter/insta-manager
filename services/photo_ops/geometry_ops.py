@@ -25,7 +25,10 @@ def _validate_quad(quad, h: int, w: int) -> np.ndarray:
     for p in quad:
         if not isinstance(p, (list, tuple)) or len(p) != 2:
             raise ValueError("geometry.perspective: each quad point must be [x, y]")
-        x, y = float(p[0]), float(p[1])
+        try:
+            x, y = float(p[0]), float(p[1])
+        except (TypeError, ValueError):
+            raise ValueError("geometry.perspective: quad coords must be numeric")
         if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
             raise ValueError("geometry.perspective: quad coords must be normalized 0..1")
         pts.append((x * w, y * h))
