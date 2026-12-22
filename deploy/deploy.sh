@@ -82,10 +82,10 @@ fi
 git merge --ff-only "$NEW_SHA"
 
 DEPS_CHANGED=0
-if git diff --name-only "$OLD_SHA" "$NEW_SHA" | grep -qE '^requirements(-prod)?\.txt$'; then
+if git diff --name-only "$OLD_SHA" "$NEW_SHA" | grep -qE '^requirements(-prod)?\.txt$|^requirements-prod\.lock$'; then
   DEPS_CHANGED=1
   echo "[deploy] requirements changed — installing dependencies"
-  "$APP_DIR/.venv/bin/pip" install --disable-pip-version-check -q -r "$APP_DIR/requirements-prod.txt"
+  "$APP_DIR/.venv/bin/pip" install --disable-pip-version-check --require-hashes -q -r "$APP_DIR/requirements-prod.lock"
 fi
 
 sudo systemctl restart "$SERVICE"
@@ -106,7 +106,7 @@ if [ "$healthy" != "1" ]; then
   echo "[deploy] HEALTH GATE FAILED — rolling back to ${OLD_SHA:0:12}" >&2
   git reset --hard "$OLD_SHA"
   if [ "$DEPS_CHANGED" = "1" ]; then
-    "$APP_DIR/.venv/bin/pip" install --disable-pip-version-check -q -r "$APP_DIR/requirements-prod.txt" || true
+    "$APP_DIR/.venv/bin/pip" install --disable-pip-version-check --require-hashes -q -r "$APP_DIR/requirements-prod.lock" || true
   fi
   sudo systemctl restart "$SERVICE" || true
   echo "[deploy] rollback restart issued; inspect with: journalctl -u $SERVICE -n 100 --no-pager" >&2
