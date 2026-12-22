@@ -175,6 +175,7 @@ from services.auth import (
     verify_session_cookie,
 )
 from services import photo_ops
+from services import presence as presence_service
 from core.media_validator import (
     resolve_safe_media_path,
     validate_media_for_instagram,
@@ -986,6 +987,11 @@ def api_duplicate_card(
     return result
 
 
+class PresenceHeartbeatPayload(BaseModel):
+    presence_id: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    card_id: Optional[str] = Field(default=None, max_length=64)
+
+
 class MoveCardPayload(BaseModel):
     status: KanbanStatus
     column_order: int
@@ -1065,6 +1071,16 @@ def api_move_card(
         request=request,
     )
     return card_to_full_dict(card)
+
+
+@app.post("/api/presence/heartbeat")
+def api_presence_heartbeat(
+    payload: PresenceHeartbeatPayload,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    if payload.card_id is not None and not get_card(payload.card_id):
+        raise HTTPException(status_code=404, detail="Card not found")
+    return {"presence": presence_service.heartbeat(actor.role, payload.presence_id, payload.card_id)}
 
 
 class PostponePayload(BaseModel):

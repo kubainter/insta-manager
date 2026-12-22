@@ -4969,7 +4969,101 @@ const app = createApp({
     const loginError = ref('');
     const loginSubmitting = ref(false);
 
+    // Advisory collaborator presence (memory-only backend, no locking semantics)
+    const PRESENCE_HEARTBEAT_MS = 15000;
+    const presenceRoleLabels = { admin: 'Operator', agent: 'Asystent' };
+    const myPresenceId = (() => {
+      try {
+        let id = sessionStorage.getItem('insta_presence_id');
+        if (!id) {
+          id = (globalThis.crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : `presence_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+          sessionStorage.setItem('insta_presence_id', id);
+        }
+        return id;
+      } catch (_) {
+        return `presence_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+      }
+    })();
+    const presenceByCard = ref({});
+    let presenceInFlight = null;
+    let presenceTimer = null;
+
+    const presenceCardIdFor = (card) => {
+      if (!appReady.value || !authState.value.authenticated) return null;
+      if (!card || !canEditCard(card)) return null;
+      return card.id;
+    };
+
+    const presenceEntriesForCard = (card) => {
+      if (!card || !card.id) return [];
+      return presenceByCard.value[card.id] || [];
+    };
+
+    const presenceSummaryForCard = (card) => {
+      const entries = presenceEntriesForCard(card);
+      if (!entries.length) return '';
+      const counts = {};
+      entries.forEach((entry) => {
+        const role = entry && entry.role;
+        if (!presenceRoleLabels[role]) return;
+        counts[role] = (counts[role] || 0) + 1;
+      });
+      return Object.keys(counts).sort().map((role) => {
+        const count = counts[role];
+        return `${presenceRoleLabels[role]}${count > 1 ? ` ×${count}` : ''}`;
+      }).join(' + ');
+    };
+
+    const presenceTitleForCard = (card) => {
+      const summary = presenceSummaryForCard(card);
+      return summary ? `Na tej karcie pracuje: ${summary}` : '';
+    };
+
+    const activePresenceSummary = computed(() => presenceSummaryForCard(activeKanbanCard.value));
+
+    const sendPresenceHeartbeat = () => {
+      if (presenceInFlight) return presenceInFlight;
+      if (!appReady.value || !authState.value.authenticated || document.hidden) {
+        return Promise.resolve();
+      }
+      const cardId = presenceCardIdFor(activeKanbanCard.value);
+      presenceInFlight = (async () => {
+        try {
+          const res = await apiFetch('/api/presence/heartbeat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ presence_id: myPresenceId, card_id: cardId }),
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          const next = data.presence || {};
+          // Avoid a full-template re-render when nothing changed.
+          if (JSON.stringify(next) !== JSON.stringify(presenceByCard.value)) {
+            presenceByCard.value = next;
+          }
+        } catch (_) {
+          // Presence is advisory; never surface errors or break editing.
+        } finally {
+          presenceInFlight = null;
+        }
+      })();
+      return presenceInFlight;
+    };
+
+    watch(() => presenceCardIdFor(activeKanbanCard.value), () => {
+      if (appReady.value) void sendPresenceHeartbeat();
+    });
+
+    const onPresenceVisibilityChange = () => {
+      if (!document.hidden) {
+        void sendPresenceHeartbeat();
+      }
+    };
+
     _onUnauthorized = () => {
+      presenceByCard.value = {};
       authState.value = {
         ...authState.value,
         checked: true,
@@ -5118,6 +5212,7 @@ const app = createApp({
       await fetchPersonaReviewData();
       await applyHashFromLocation();
       appReady.value = true;
+      void sendPresenceHeartbeat();
     };
 
     const submitLogin = async () => {
@@ -5157,6 +5252,8 @@ const app = createApp({
     };
 
     const logout = async () => {
+      activeKanbanCard.value = null;
+      await sendPresenceHeartbeat();
       try {
         await apiFetch('/api/auth/logout', { method: 'POST' });
       } catch (_) {}
@@ -5174,6 +5271,7 @@ const app = createApp({
       boardColumnsFingerprint = '';
       boardDragActive.value = false;
       kanbanRequestSeq += 1;
+      presenceByCard.value = {};
       appReady.value = false;
       activeKanbanCard.value = null;
       captionConflict.value = null;
@@ -5229,7 +5327,9 @@ const app = createApp({
         await loadInitialData();
       }
       document.addEventListener('visibilitychange', onBoardVisibilityChange);
+      document.addEventListener('visibilitychange', onPresenceVisibilityChange);
       boardRefreshTimer = setInterval(refreshBoardIfRelevant, BOARD_REFRESH_INTERVAL_MS);
+      presenceTimer = setInterval(() => { void sendPresenceHeartbeat(); }, PRESENCE_HEARTBEAT_MS);
 
       // Modal a11y: focus moves into the dialog on open, returns on close, Tab is trapped
       let modalPrevFocus = null;
@@ -5277,7 +5377,12 @@ const app = createApp({
         clearInterval(boardRefreshTimer);
         boardRefreshTimer = null;
       }
+      if (presenceTimer) {
+        clearInterval(presenceTimer);
+        presenceTimer = null;
+      }
       document.removeEventListener('visibilitychange', onBoardVisibilityChange);
+      document.removeEventListener('visibilitychange', onPresenceVisibilityChange);
     });
 
     return {
@@ -5324,6 +5429,10 @@ const app = createApp({
       formatEvidenceUrl,
       // Active Project
       activeKanbanCard,
+      presenceEntriesForCard,
+      presenceSummaryForCard,
+      presenceTitleForCard,
+      activePresenceSummary,
       setActiveCard,
       clearActiveCard,
       approveActiveCard,
