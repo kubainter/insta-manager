@@ -80,13 +80,17 @@ def test_catalog_exposes_core_ops_with_calibration_metadata(client):
 
 
 def test_registry_auto_discovery_registers_modules():
-    assert set(photo_ops.REGISTRY) == {
-        "denoise.fastnlm",
-        "color.wb_clahe",
-        "enhance.unsharp",
+    # auto-discovery: later lanes (051/052) add ops — assert the 050 core set
+    # is present, not that the registry is exclusive to it
+    assert {"denoise.fastnlm", "color.wb_clahe", "enhance.unsharp"} <= set(
+        photo_ops.REGISTRY
+    )
+    core_stages = {
+        k: s.stage
+        for k, s in photo_ops.REGISTRY.items()
+        if k in {"denoise.fastnlm", "color.wb_clahe", "enhance.unsharp"}
     }
-    stages = {s.id: s.stage for s in photo_ops.REGISTRY.values()}
-    assert set(stages.values()) == {"enhancement"}
+    assert set(core_stages.values()) == {"enhancement"}
 
 
 # ---------------------------------------------------------------------------
