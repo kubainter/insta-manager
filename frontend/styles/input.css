@@ -1,3 +1,13 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer components {
+  /* Depth taxonomy (DESIGN.md, Plan 055): a scrollable evidence/log/diff region
+     inside a card. Subdued work surface bounded by top/bottom hairlines only —
+     no rounded corners, side borders, shadows or glow, so it never reads as a
+     second card. */
+  .inset-panel {
+    @apply bg-canvas/60 border-y border-subtle;
+  }
+}
