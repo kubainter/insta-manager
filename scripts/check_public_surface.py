@@ -40,7 +40,9 @@ def main():
     # Forbidden patterns (name, regex)
     forbidden = [
         ("personal_windows_user_path", re.compile(r"[CD]:\\Users\\")),
-        ("personal_absolute_path", re.compile(r"[A-Z]:\\")),
+        # requires at least one real path segment pair — a lone `X:\` prefix
+        # false-positives on escape sequences in JS strings (e.g. `U:\n`)
+        ("personal_absolute_path", re.compile(r"[A-Z]:\\(?:[\w .-]+\\)+[\w .-]*")),
         ("unix_home_path", re.compile(r"/(home|Users)/[^/<>\s\"']+")),
         ("private_ai_layout", re.compile(r"\.ai\\(devin_mcp|antigravity_ls_mcp|harness)|(devin_mcp|antigravity_ls_mcp|harness)\\server\.py")),
         ("operator_hostname", re.compile(r"(jg-webtech\.pl|insta\.jg-webtech\.pl)")),
