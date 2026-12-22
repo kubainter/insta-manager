@@ -52,6 +52,7 @@ def _make_post_with_media(client):
     Image.new("RGB", (1080, 1350), (65, 105, 145)).save(media_path, format="JPEG", quality=90)
 
     upd = client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Test caption #planszowki #solo #bgg",
         "generated_caption": "Test caption #planszowki #solo #bgg",
         "media_paths": [media_path.as_posix()],

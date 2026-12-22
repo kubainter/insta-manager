@@ -1663,6 +1663,7 @@ def test_api_publish_not_configured(client, monkeypatch):
     card_id = create_res.json()["id"]
     post_id = create_res.json()["post"]["id"]
     client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Test caption",
         "media_paths": ["assets/uploads/x.png"],
         "is_approved": True,

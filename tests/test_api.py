@@ -338,6 +338,7 @@ def test_api_kanban_post_integration_and_export(client, valid_upload_image):
     # 3. Simulate Studio / Copywriter saving thumbnail and generated caption
     thumb_path = _uploads_api_path(valid_upload_image)
     update_res = client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "thumbnail_url": thumb_path,
         "generated_caption": "Czy warto grać w Nemesis solo? Moje wrażenia! #nemesis #gryplanszowe",
         "caption": "Czy warto grać w Nemesis solo? Moje wrażenia! #nemesis #gryplanszowe",
@@ -423,6 +424,7 @@ def _make_publishable_post(client, image_path: Path):
     card_id = create_res.json()["id"]
     post_id = create_res.json()["post"]["id"]
     update_res = client.put(f"/api/posts/{post_id}", json={
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
         "caption": "Solidna partia solo! #botangrasam",
         "media_paths": [_uploads_api_path(image_path)],
         "is_approved": True,
@@ -497,7 +499,10 @@ def test_api_schedule_accepts_publishable_post(client, valid_upload_image):
 
 def test_api_schedule_rejects_overlong_caption(client, valid_upload_image):
     card_id, post_id = _make_publishable_post(client, valid_upload_image)
-    client.put(f"/api/posts/{post_id}", json={"caption": "x" * 2300})
+    client.put(f"/api/posts/{post_id}", json={
+        "caption": "x" * 2300,
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
+    })
     res = client.post(f"/api/posts/{post_id}/schedule", json={"scheduled_for": "2030-01-01T12:00:00"})
     assert res.status_code == 422
     assert any("2200" in i for i in res.json()["detail"])
@@ -560,7 +565,11 @@ def test_api_publish_422_on_unpublishable_post(client, monkeypatch):
     create_res = client.post("/api/kanban", json={"title": "No media publish"})
     card_id = create_res.json()["id"]
     post_id = create_res.json()["post"]["id"]
-    client.put(f"/api/posts/{post_id}", json={"caption": "jest caption", "is_approved": True})
+    client.put(f"/api/posts/{post_id}", json={
+        "caption": "jest caption",
+        "is_approved": True,
+        "base_caption_version": client.get(f"/api/posts/{post_id}").json()["caption_version"],
+    })
 
     res = client.post(f"/api/posts/{post_id}/publish", json={})
     assert res.status_code == 422
@@ -681,6 +690,7 @@ def test_duplicate_card_copies_draft(client, valid_upload_image):
     src_post_id = src_card["post"]["id"]
 
     upd = client.put(f"/api/posts/{src_post_id}", json={
+        "base_caption_version": client.get(f"/api/posts/{src_post_id}").json()["caption_version"],
         "caption": "Opis główny",
         "generated_caption": "Wygenerowany opis",
         "threads_caption": "Krótki opis Threads",

@@ -101,6 +101,7 @@ async def run_e2e() -> None:
         seed = httpx.put(
             f"{base_url}/api/posts/{post_id}",
             json={
+                "base_caption_version": post_res.json()["caption_version"],
                 "caption": PREEXISTING_CAPTION,
                 "generated_caption": PREEXISTING_CAPTION,
                 "threads_caption": None,
@@ -263,6 +264,41 @@ async def run_e2e() -> None:
             assert "ig-ring" not in situational_cls, \
                 f"post-apply selection fiddle must not survive undo; class={situational_cls!r}"
             print("[OK] Undo restored the operator-visible hook selection (Dylemat)")
+
+            # 4f. Two browser sessions editing the same caption must not be
+            # last-write-wins: session B sees a conflict panel and can choose
+            # the server version explicitly.
+            page_b = await browser.new_page()
+            await page_b.goto(f"{base_url}/#/copy/{card_id}")
+            await page_b.wait_for_selector('[data-app-ready="true"]', timeout=10000)
+            await page_b.wait_for_selector('#live-caption', timeout=5000)
+
+            conflict_a = "E2E conflict version A"
+            conflict_b = "E2E conflict version B"
+            await page.locator('#live-caption').fill(conflict_a)
+            deadline = time.time() + 6
+            post_data = backend_post()
+            while post_data["caption"] != conflict_a and time.time() < deadline:
+                time.sleep(0.2)
+                post_data = backend_post()
+            assert post_data["caption"] == conflict_a, f"session A autosave did not persist: {post_data['caption']!r}"
+
+            await page_b.locator('#live-caption').fill(conflict_b)
+            await page_b.wait_for_selector('[data-testid="caption-conflict-panel"]', timeout=6000)
+            panel_text = await page_b.locator('[data-testid="caption-conflict-panel"]').inner_text()
+            assert conflict_a in panel_text, f"conflict panel missing server version A: {panel_text!r}"
+            assert conflict_b in panel_text, f"conflict panel missing local/attempted version B: {panel_text!r}"
+            print("[OK] Second browser session surfaced caption conflict instead of overwriting")
+
+            await page_b.locator('[data-testid="caption-conflict-use-server"]').click()
+            deadline = time.time() + 5
+            while await page_b.locator('#live-caption').input_value() != conflict_a and time.time() < deadline:
+                await page_b.wait_for_timeout(150)
+            assert await page_b.locator('#live-caption').input_value() == conflict_a
+            await page_b.close()
+            post_data = backend_post()
+            assert post_data["caption"] == conflict_a, f"session B silently overwrote server caption: {post_data['caption']!r}"
+            print("[OK] Conflict resolution loaded server version without silent overwrite")
 
             # Approval is gated server-side by the media preflight (Plan 021+):
             # a post without valid Instagram media cannot be approved, so attach

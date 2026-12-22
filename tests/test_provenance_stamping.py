@@ -130,7 +130,10 @@ def test_agent_normal_and_privileged_post_write_boundaries_unchanged(agent_clien
     try:
         normal = agent_client.put(
             f"/api/posts/{post_id}",
-            json={"caption": "Roboczy opis agenta. #planszowki"},
+            json={
+                "caption": "Roboczy opis agenta. #planszowki",
+                "base_caption_version": agent_client.get(f"/api/posts/{post_id}").json()["caption_version"],
+            },
         )
         assert normal.status_code == 200
         assert normal.json()["caption"] == "Roboczy opis agenta. #planszowki"
