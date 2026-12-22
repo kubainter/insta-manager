@@ -2873,6 +2873,9 @@ const app = createApp({
       // A stale autosave timer must not fire after the explicit write.
       clearTimeout(captionSaveTimer);
       try {
+        const snapshotPayload = post.generated_caption_snapshot
+          ? {}
+          : { generated_caption_snapshot: proposal.caption };
         const res = await enqueueCaptionWrite(postId, {
           draft_notes: creatorNotes.value,
           generated_caption: proposal.caption,
@@ -2881,6 +2884,7 @@ const app = createApp({
           hook_type: proposal.hook_type,
           persona_version: proposal.persona_version,
           copy_engine: proposal.copy_engine || proposal.engine || null,
+          ...snapshotPayload,
         });
         if (!res.ok) {
           captionUndoSnapshot.value = null;
@@ -2894,6 +2898,9 @@ const app = createApp({
           if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
           activeKanbanCard.value.post.draft_notes = creatorNotes.value;
           activeKanbanCard.value.post.generated_caption = proposal.caption;
+          if (!activeKanbanCard.value.post.generated_caption_snapshot) {
+            activeKanbanCard.value.post.generated_caption_snapshot = proposal.caption;
+          }
           activeKanbanCard.value.post.caption = proposal.caption;
           activeKanbanCard.value.post.threads_caption = proposal.threads_caption || null;
           activeKanbanCard.value.post.hook_type = proposal.hook_type;

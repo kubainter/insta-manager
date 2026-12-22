@@ -141,7 +141,7 @@ def test_persona_refresh_shares_one_media_fetch(monkeypatch):
         calls["fetch"] += 1
         return media
 
-    async def fake_persona_refresh(publisher, limit=25, media=None):
+    async def fake_persona_refresh(publisher, limit=25, media=None, exclude_media_ids=None):
         calls["persona_media"] = media
         return {"style_summary": "test"}
 

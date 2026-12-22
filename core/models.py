@@ -196,6 +196,7 @@ class Post(BaseModel):
     caption: Optional[str] = None
     draft_notes: Optional[str] = None
     generated_caption: Optional[str] = None
+    generated_caption_snapshot: Optional[str] = None
     threads_caption: Optional[str] = None
     first_comment: Optional[str] = None
     hook_type: Optional[str] = None
@@ -283,6 +284,7 @@ class PostUpdate(BaseModel):
     caption: Optional[str] = None
     draft_notes: Optional[str] = None
     generated_caption: Optional[str] = None
+    generated_caption_snapshot: Optional[str] = None
     threads_caption: Optional[str] = None
     first_comment: Optional[str] = None
     hook_type: Optional[str] = None

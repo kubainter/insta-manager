@@ -119,6 +119,7 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             caption           TEXT,
             draft_notes       TEXT,
             generated_caption TEXT,
+            generated_caption_snapshot TEXT,
             hook_type         TEXT,
             persona_version   INTEGER,
             copy_engine       TEXT,
@@ -315,6 +316,7 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             ("operator_note_at", "TEXT"),
             ("persona_version", "INTEGER"),
             ("copy_engine", "TEXT"),
+            ("generated_caption_snapshot", "TEXT"),
         ):
             if col not in post_cols:
                 conn.execute(f"ALTER TABLE posts ADD COLUMN {col} {ddl}")
@@ -1628,6 +1630,16 @@ def list_recent_published_posts(limit: int = 14, db_path: Path | str = DEFAULT_D
             (max(1, min(int(limit or 14), 100)),),
         ).fetchall()
         return [_row_to_post(row) for row in rows]
+
+
+def list_posts_with_provenance(db_path: Path | str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    """Returns published-post provenance rows keyed by IG media id for corpus hygiene."""
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT external_id, caption, generated_caption_snapshot FROM posts "
+            "WHERE external_id IS NOT NULL AND external_id != ''"
+        ).fetchall()
+        return [dict(row) for row in rows]
 
 
 def promote_candidate_to_card(

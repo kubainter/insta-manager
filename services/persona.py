@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,6 +123,11 @@ def load_persona(path: Path = PERSONA_PATH) -> Optional[Dict[str, Any]]:
     return load_legacy_persona_file(path)
 
 
+def normalize_caption_for_compare(text: Optional[str]) -> str:
+    """NFKC + whitespace collapse so trivial spacing differences don't count as edits."""
+    return " ".join(unicodedata.normalize("NFKC", text or "").split())
+
+
 class PersonaService:
     def __init__(self, llm=None, path: Path = PERSONA_PATH):
         # llm: an LLMCopywriter instance (reuses its provider chain via _llm_call)
@@ -133,13 +139,25 @@ class PersonaService:
         publisher,
         limit: int = 25,
         media: Optional[List[Dict[str, Any]]] = None,
+        exclude_media_ids: Optional[set] = None,
     ) -> Dict[str, Any]:
         """
         Fetches own IG media, analyzes captions, persists persona profile.
-        Raises MetaPublisherError when Meta is unconfigured/unreachable.
+        Media ids in `exclude_media_ids` (unedited AI output) are dropped from
+        the corpus before chunking so model output never feeds back into the
+        persona. Raises MetaPublisherError when Meta is unconfigured/unreachable.
         """
         if media is None:
             media = await publisher.fetch_recent_media(limit=limit)
+        excluded_count = 0
+        if exclude_media_ids:
+            kept = [m for m in media if str(m.get("id") or "") not in exclude_media_ids]
+            excluded_count = len(media) - len(kept)
+            media = kept
+            if excluded_count:
+                logger.info(
+                    "Persona corpus: excluded %d unedited AI captions", excluded_count
+                )
         captions = [
             str(m.get("caption") or "").strip()
             for m in media
@@ -184,6 +202,7 @@ class PersonaService:
             profile["persona_version"] = version.version_no
         except Exception as e:
             logger.warning("Persona version bookkeeping failed (%s); file mirror kept", e)
+        profile["captions_excluded_unedited_ai"] = excluded_count
         return profile
 
     async def _analyze_corpus(self, captions: List[str]) -> Dict[str, Any]:

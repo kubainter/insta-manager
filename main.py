@@ -85,6 +85,7 @@ from core.db import (
     list_persona_suggestions,
     list_persona_versions,
     list_post_audit_events,
+    list_posts_with_provenance,
     list_publishers,
     list_recent_published_posts,
     list_security_audit_events,
@@ -183,7 +184,12 @@ from services.kickstarter_impl import KickstarterRadar
 from services.llm_copywriter_impl import LLMCopywriter
 from services.media_links import media_links
 from services.meta_publisher_impl import MetaPublisher, MetaPublisherError, REQUIRED_UNIFIED_SCOPES
-from services.persona import PersonaService, load_legacy_persona_file, load_persona
+from services.persona import (
+    PersonaService,
+    load_legacy_persona_file,
+    load_persona,
+    normalize_caption_for_compare,
+)
 from services.persona_brief import build_brief_projection, validate_brief
 from services.persona_schema import validate_persona_profile
 from services.persona_suggestions import (
@@ -1093,6 +1099,11 @@ def api_update_post(
         raise HTTPException(status_code=404, detail="Post not found")
     card = get_card(existing.kanban_card_id)
     update_data = update_in.model_dump(exclude_unset=True)
+
+    # The generated-caption snapshot is write-once provenance (first AI output
+    # wins); later re-composes/edits update generated_caption but never this.
+    if existing.generated_caption_snapshot:
+        update_data.pop("generated_caption_snapshot", None)
 
     if actor.role == "agent":
         privileged = sorted(set(update_data) & AGENT_PRIVILEGED_POST_FIELDS)
@@ -3211,6 +3222,28 @@ _PERSONA_REFRESH_STATE: Dict[str, Any] = {
 _PERSONA_REFRESH_TASK: Optional[asyncio.Task] = None
 
 
+def _excluded_unedited_ai_media_ids() -> set:
+    """
+    Media ids whose published caption is verbatim (normalized) AI output.
+    Unedited model text must never feed back into the persona corpus; posts
+    without a snapshot (pre-provenance era) stay in as operator-written.
+    """
+    excluded: set = set()
+    try:
+        rows = list_posts_with_provenance()
+    except Exception:
+        logger.warning("Persona corpus hygiene lookup failed; keeping full corpus", exc_info=True)
+        return excluded
+    for row in rows:
+        media_id = str(row.get("external_id") or "").strip()
+        snapshot = row.get("generated_caption_snapshot") or ""
+        if not media_id or not snapshot.strip():
+            continue
+        if normalize_caption_for_compare(row.get("caption")) == normalize_caption_for_compare(snapshot):
+            excluded.add(media_id)
+    return excluded
+
+
 async def _run_persona_refresh_background(limit: int) -> None:
     """
     Background persona refresh: shared IG media fetch -> style mining ->
@@ -3224,7 +3257,10 @@ async def _run_persona_refresh_background(limit: int) -> None:
             memory_limit = 100
         fetch_limit = max(limit, memory_limit)
         media = await meta_publisher.fetch_recent_media(limit=fetch_limit)
-        profile = await persona_service.refresh(meta_publisher, limit=limit, media=media)
+        excluded_ids = _excluded_unedited_ai_media_ids()
+        profile = await persona_service.refresh(
+            meta_publisher, limit=limit, media=media, exclude_media_ids=excluded_ids
+        )
 
         if os.getenv("GAME_MEMORY_ENABLED", "1") != "0":
             try:
