@@ -60,6 +60,8 @@ def _levels(img: np.ndarray, params: dict) -> np.ndarray:
     gamma = params["gamma"]
     out_black = params["out_black"]
     out_white = params["out_white"]
+    if in_white <= in_black:
+        raise ValueError("tone.levels: 'in_white' must be greater than 'in_black'")
     if in_black == 0 and in_white == 255 and gamma == 1.0 \
             and out_black == 0 and out_white == 255:
         return img
