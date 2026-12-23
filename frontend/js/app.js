@@ -1325,23 +1325,47 @@ const app = createApp({
       return parts.join(' · ');
     };
 
+    const CAPTION_DIFF_FIELDS = [
+      { key: 'caption', label: 'Opis IG' },
+      { key: 'generated_caption', label: 'Wygenerowany opis' },
+      { key: 'threads_caption', label: 'Wariant Threads' },
+    ];
     const auditCaptionVersions = (ev) => {
       const before = ev?.before_state || {};
       const after = ev?.after_state || {};
-      const changedField = ['caption', 'generated_caption'].find((field) => before[field] !== after[field]);
-      if (!changedField) return null;
+      const field = CAPTION_DIFF_FIELDS.find((f) => (before[f.key] ?? '') !== (after[f.key] ?? ''));
+      if (!field) return null;
       return {
-        before: before[changedField] || '',
-        after: after[changedField] || '',
+        field: field.key,
+        label: field.label,
+        before: before[field.key] || '',
+        after: after[field.key] || '',
+        version: typeof after.caption_version === 'number' ? after.caption_version : null,
       };
     };
+
+    // Plan 069: versioned caption history derived from the audit snapshots.
+    const captionHistoryEvents = computed(() =>
+      auditEvents.value
+        .map((ev) => ({ ev, diff: auditCaptionVersions(ev) }))
+        .filter((item) => item.diff !== null)
+    );
+
+    const captionDraftVsFinal = computed(() => {
+      const post = activeKanbanCard.value?.post;
+      if (!post) return null;
+      const draft = (post.draft_notes || '').trim();
+      const finalCaption = (post.caption || post.generated_caption || '').trim();
+      if (!draft && !finalCaption) return null;
+      return { draft, finalCaption };
+    });
 
     const loadAuditLog = async (postId) => {
       const id = postId || activeKanbanCard.value?.post?.id;
       if (!id) { auditEvents.value = []; return; }
       auditLoading.value = true;
       try {
-        const res = await apiFetch(`/api/posts/${id}/audit-log`);
+        const res = await apiFetch(`/api/posts/${id}/audit-log?limit=100`);
         if (res.ok) {
           const data = await res.json();
           auditEvents.value = Array.isArray(data) ? data : (data.events || []);
@@ -5908,6 +5932,8 @@ const app = createApp({
       getAuditActionLabel,
       formatAuditEventDetail,
       auditCaptionVersions,
+      captionHistoryEvents,
+      captionDraftVsFinal,
 
       // Plan 017: Inbound IG comments
       postComments,
