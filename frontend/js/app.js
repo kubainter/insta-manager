@@ -102,6 +102,9 @@ const app = createApp({
       published: [],
     });
 
+    // Plan 064: below md the Pipeline shows one stage column at a time
+    const mobileKanbanStage = ref('ideas');
+
     // Plan 005: Per-card details expansion state (local UI only)
     const expandedCardDetails = ref({});
     const toggleCardDetails = (cardId) => {
@@ -5553,6 +5556,7 @@ const app = createApp({
       // Kanban
       kanbanColumns,
       boardColumns,
+      mobileKanbanStage,
       showNewCardModal,
       newCardTitle,
       newCardGameId,

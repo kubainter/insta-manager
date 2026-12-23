@@ -1,8 +1,12 @@
-"""Automated responsive, touch-target, and keyboard verification matrix (Plan 004).
+"""Automated responsive, touch-target, and keyboard verification matrix (Plan 004, Plan 064).
 
 Spawns an isolated uvicorn instance on a free localhost port with a throwaway
 SQLite DB and export directory, seeds a sample Kanban card, and verifies five
 viewports plus keyboard tab navigation via Playwright.
+
+Plan 064 extends the mobile viewport (390x844) to every tab: overflow, clipped
+elements, the 11 px font floor and the 44 px touch-target floor, plus the
+mobile stage-tab Pipeline and the active-project bar with a card active.
 """
 
 from __future__ import annotations
@@ -113,8 +117,8 @@ VIEWPORT_EVAL_JS = """
   // 3. Visible tabpanel count
   const visiblePanels = Array.from(document.querySelectorAll('[role="tabpanel"]')).filter(isVisible);
 
-  // 4. Button target heights (24px floor everywhere; 36px on touch unless explicit inline-icon exception)
-  const minBtnHeight = isTouch ? 36 : 24;
+  // 4. Button target sizes (24px floor everywhere; 44px on touch unless explicit inline-icon exception)
+  const minBtnHeight = isTouch ? 44 : 24;
   const smallButtons = [];
   for (const btn of document.querySelectorAll('button')) {
     if (!isVisible(btn)) continue;
@@ -124,7 +128,13 @@ VIEWPORT_EVAL_JS = """
     } else if (isTouch && rect.height < minBtnHeight) {
       // Allow documented inline icon exception only if explicitly marked
       if (btn.dataset.touchException === 'inline-icon') continue;
-      smallButtons.push(`${labelFor(btn)}:${rect.height.toFixed(1)}px<36px`);
+      smallButtons.push(`${labelFor(btn)}:${rect.height.toFixed(1)}px<${minBtnHeight}px`);
+    } else if (isTouch && rect.width < minBtnHeight) {
+      // Icon-only controls (no visible text) must also be 44px wide on touch
+      const text = (btn.innerText || btn.textContent || '').replace(/\\s+/g, '');
+      if (!text && btn.dataset.touchException !== 'inline-icon') {
+        smallButtons.push(`${labelFor(btn)}:${rect.width.toFixed(1)}px<${minBtnHeight}px(width)`);
+      }
     }
   }
 
@@ -179,6 +189,222 @@ VIEWPORT_EVAL_JS = """
   };
 }
 """
+
+
+TAB_EVAL_JS = """
+({ isTouch, activeBarOnly }) => {
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+      return false;
+    }
+    if (el.classList && el.classList.contains('sr-only')) return false;
+    if (style.clip && style.clip !== 'auto') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+
+  const labelFor = (el) => {
+    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const aria = el.getAttribute('aria-label') || '';
+    const title = el.getAttribute('title') || '';
+    const tag = el.tagName.toLowerCase();
+    const label = aria || text || title || el.id || el.className.toString().slice(0, 40);
+    return `${tag}(${label.slice(0, 45)})`;
+  };
+
+  let root = document.body;
+  let barHeight = null;
+  if (activeBarOnly) {
+    const header = document.querySelector('header');
+    const bar = header ? header.nextElementSibling : null;
+    if (!bar || !(bar.textContent || '').includes('Aktywny projekt')) {
+      return { missingBar: true };
+    }
+    root = bar;
+    barHeight = bar.getBoundingClientRect().height;
+  }
+
+  const clientW = document.documentElement.clientWidth;
+  const scrollW = document.body.scrollWidth;
+
+  // Clipping: a visible element may not extend past the viewport unless it sits inside
+  // a horizontally scrollable container (the container itself is still checked).
+  const insideScrollableX = (el) => {
+    let p = el.parentElement;
+    while (p && p !== document.documentElement) {
+      const cs = window.getComputedStyle(p);
+      if (cs.overflowX === 'auto' || cs.overflowX === 'scroll') return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const clipped = [];
+  const candidates = root === document.body ? document.body.querySelectorAll('*') : [root, ...root.querySelectorAll('*')];
+  for (const el of candidates) {
+    if (!isVisible(el)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.right > clientW + 1 || rect.left < -1) {
+      if (insideScrollableX(el)) continue;
+      clipped.push(`${labelFor(el)}:left=${rect.left.toFixed(0)},right=${rect.right.toFixed(0)}`);
+    }
+  }
+
+  // Touch targets: 44px floor for buttons (height always, width for icon-only)
+  const minBtnHeight = isTouch ? 44 : 24;
+  const smallButtons = [];
+  for (const btn of root.querySelectorAll('button')) {
+    if (!isVisible(btn)) continue;
+    const rect = btn.getBoundingClientRect();
+    if (rect.height < 24) {
+      smallButtons.push(`${labelFor(btn)}:${rect.height.toFixed(1)}px<24px`);
+    } else if (isTouch && rect.height < minBtnHeight) {
+      if (btn.dataset.touchException === 'inline-icon') continue;
+      smallButtons.push(`${labelFor(btn)}:${rect.height.toFixed(1)}px<${minBtnHeight}px`);
+    } else if (isTouch && rect.width < minBtnHeight) {
+      const text = (btn.innerText || btn.textContent || '').replace(/\\s+/g, '');
+      if (!text && btn.dataset.touchException !== 'inline-icon') {
+        smallButtons.push(`${labelFor(btn)}:${rect.width.toFixed(1)}px<${minBtnHeight}px(width)`);
+      }
+    }
+  }
+
+  // 11px font floor for visible text-bearing elements
+  const smallFonts = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const checkedEls = new Set();
+  let node;
+  while ((node = walker.nextNode())) {
+    if (!node.nodeValue || !node.nodeValue.trim()) continue;
+    const el = node.parentElement;
+    if (!el || checkedEls.has(el) || !isVisible(el)) continue;
+    checkedEls.add(el);
+    if (el.getAttribute('aria-hidden') === 'true' || el.dataset.decorative === 'true') continue;
+    const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
+    if (fs > 0 && fs < 11) {
+      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px`);
+    }
+  }
+
+  return {
+    missingBar: false,
+    scrollW,
+    clientW,
+    overflow: scrollW > clientW + 1,
+    clipped: clipped.slice(0, 6),
+    clippedCount: clipped.length,
+    smallButtons: smallButtons.slice(0, 8),
+    smallButtonCount: smallButtons.length,
+    smallFonts: smallFonts.slice(0, 8),
+    smallFontCount: smallFonts.length,
+    barHeight,
+    coarsePointer: window.matchMedia('(pointer: coarse)').matches,
+  };
+}
+"""
+
+MOBILE_TAB_IDS: tuple[str, ...] = ("kanban", "photo", "copy", "shelf", "candidates", "forum", "export")
+MOBILE_KANBAN_STAGES: tuple[str, ...] = ("ideas", "preparing", "studio", "approved", "scheduled", "published")
+
+
+async def visible_kanban_columns(page) -> list[str]:
+    """Ids of Kanban column card-lists whose ancestor chain is displayed."""
+    return await page.evaluate(
+        """() => Array.from(document.querySelectorAll('[id^="kanban-col-"]'))
+            .filter((el) => {
+              let node = el;
+              while (node && node !== document.body) {
+                if (window.getComputedStyle(node).display === 'none') return false;
+                node = node.parentElement;
+              }
+              return true;
+            })
+            .map((el) => el.id)"""
+    )
+
+
+async def check_all_tabs(page, card_id: str) -> list[str]:
+    """Plan 064: verify every tab at 390x844 (overflow, clipping, fonts, touch floor)."""
+    failures: list[str] = []
+
+    for tab in MOBILE_TAB_IDS:
+        await page.click(f"#tab-{tab}")
+        await page.wait_for_timeout(300)
+        res = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": False})
+        issues: list[str] = []
+        if res["overflow"]:
+            issues.append(f"overflow({res['scrollW']}>{res['clientW']})")
+        if res["clippedCount"] > 0:
+            issues.append(f"clipped({res['clippedCount']}): {', '.join(res['clipped'])}")
+        if res["smallFontCount"] > 0:
+            issues.append(f"smallFonts({res['smallFontCount']}): {', '.join(res['smallFonts'])}")
+        if res["smallButtonCount"] > 0:
+            issues.append(f"smallButtons({res['smallButtonCount']}): {', '.join(res['smallButtons'])}")
+        status = "PASS" if not issues else "FAIL"
+        if issues:
+            failures.append(f"tab {tab}: {'; '.join(issues)}")
+        summary = "ok" if not issues else "; ".join(issues)
+        print(
+            f"[{status}] mobile tab {tab:<10} | w={res['scrollW']}/{res['clientW']} | {summary}"
+        )
+
+    # Pipeline on a phone: one stage column at a time, 6-button stage strip
+    await page.click("#tab-kanban")
+    await page.wait_for_timeout(300)
+    stage_issues: list[str] = []
+    stage_buttons = await page.locator("[data-testid^='mobile-stage-']").count()
+    if stage_buttons != len(MOBILE_KANBAN_STAGES):
+        stage_issues.append(
+            f"stage strip has {stage_buttons} buttons, expected {len(MOBILE_KANBAN_STAGES)}"
+        )
+    visible_cols = await visible_kanban_columns(page)
+    if visible_cols != ["kanban-col-ideas"]:
+        stage_issues.append(f"default stage shows {visible_cols}")
+    if await page.locator("[data-testid='mobile-stage-preparing']").count() == 1:
+        await page.click("[data-testid='mobile-stage-preparing']")
+        await page.wait_for_timeout(300)
+        visible_cols = await visible_kanban_columns(page)
+        if visible_cols != ["kanban-col-preparing"]:
+            stage_issues.append(f"after clicking preparing stage shows {visible_cols}")
+        await page.click("[data-testid='mobile-stage-ideas']")
+        await page.wait_for_timeout(300)
+    else:
+        stage_issues.append("missing [data-testid='mobile-stage-preparing']")
+    status = "PASS" if not stage_issues else "FAIL"
+    if stage_issues:
+        failures.append("mobile kanban stages: " + "; ".join(stage_issues))
+    print(
+        f"[{status}] mobile stages      | 1 column + 6 stage tabs | "
+        f"{'ok' if not stage_issues else '; '.join(stage_issues)}"
+    )
+
+    # Active card: the active-project bar must wrap instead of clipping
+    await page.click(f"[data-card-id='{card_id}'] [data-testid='card-open-studio']")
+    await page.wait_for_timeout(400)
+    bar = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": True})
+    bar_issues: list[str] = []
+    if bar.get("missingBar"):
+        bar_issues.append("active-project bar not rendered")
+    else:
+        if bar["clippedCount"] > 0:
+            bar_issues.append(f"clipped({bar['clippedCount']}): {', '.join(bar['clipped'])}")
+        if bar["smallFontCount"] > 0:
+            bar_issues.append(f"smallFonts({bar['smallFontCount']}): {', '.join(bar['smallFonts'])}")
+        if bar["smallButtonCount"] > 0:
+            bar_issues.append(
+                f"smallButtons({bar['smallButtonCount']}): {', '.join(bar['smallButtons'])}"
+            )
+    status = "PASS" if not bar_issues else "FAIL"
+    if bar_issues:
+        failures.append("active-project bar: " + "; ".join(bar_issues))
+    bar_height = "n/a" if bar.get("missingBar") else f"{bar['barHeight']:.0f}px"
+    print(
+        f"[{status}] mobile active bar  | height={bar_height} | "
+        f"{'ok' if not bar_issues else '; '.join(bar_issues)}"
+    )
+
+    return failures
 
 
 async def check_keyboard_and_controls(page, card_id: str) -> list[str]:
@@ -344,6 +570,11 @@ async def run_matrix() -> int:
                         f"[{status}] {vp.name:<13} {vp.width:>4}x{vp.height:<4} ({mode:<7}) | "
                         f"w={res['bodyScrollW']}/{res['clientW']} | {summary}"
                     )
+
+                    if vp.name == "mobile":
+                        tab_issues = await check_all_tabs(page, card_id)
+                        if tab_issues:
+                            any_failed = True
 
                     if vp.name == "laptop":
                         kb_issues = await check_keyboard_and_controls(page, card_id)

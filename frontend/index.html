@@ -45,8 +45,8 @@
 
     button, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 24px; }
     @media (pointer: coarse) {
-      button, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 36px; }
-      input[type=range] { height: 32px; }
+      button, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 44px; }
+      input[type=range] { height: 44px; }
     }
 
     /* Range sliders — IG-flat */
@@ -195,16 +195,16 @@
     </div>
 
     <template v-if="authState.checked && authState.authenticated">
-    <!-- Unified sticky top wrapper: header + active-project bar stack naturally
-         at any viewport width instead of overlapping via hardcoded offsets -->
-    <div class="sticky top-0 z-50">
+    <!-- Unified top wrapper: header + active-project bar stack naturally at any
+         viewport width; only sticky from lg up so phones keep their screen -->
+    <div class="z-50 lg:sticky lg:top-0">
     <!-- Top Navigation Header -->
     <header class="border-b border-subtle bg-canvas/95 backdrop-blur-md">
-      <div class="max-w-[1600px] 2xl:max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 lg:h-16 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
+      <div class="max-w-[1600px] 2xl:max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 min-h-0 py-1 lg:h-16 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-1 lg:gap-1.5">
         
         <!-- Brand Identity -->
         <div class="flex items-center gap-3">
-          <div class="w-8 h-8 rounded-[10px] ig-gradient flex items-center justify-center text-white">
+          <div class="hidden sm:flex w-8 h-8 rounded-[10px] ig-gradient items-center justify-center text-white">
             <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect width="18" height="18" x="3" y="3" rx="5" ry="5"/>
               <circle cx="12" cy="12" r="4"/>
@@ -238,7 +238,7 @@
         </div>
 
         <!-- Navigation Tabs -->
-        <nav class="flex items-center gap-0.5 sm:gap-1 p-1 bg-surface rounded-full border border-subtle" role="tablist" aria-label="Główne sekcje aplikacji" @keydown="onTabKeydown">
+        <nav class="order-3 lg:order-2 flex items-center gap-0.5 sm:gap-1 p-0.5 sm:p-1 bg-surface rounded-full border border-subtle" role="tablist" aria-label="Główne sekcje aplikacji" @keydown="onTabKeydown">
           <button 
             v-for="tab in tabs" 
             :key="tab.id"
@@ -251,7 +251,7 @@
             :title="tab.label"
             :aria-label="tab.label"
             :class="[
-              'px-3.5 py-1.5 text-[13px] font-semibold rounded-full transition-all flex items-center gap-2',
+              'px-3.5 py-1.5 min-w-[44px] min-h-[44px] text-[13px] font-semibold rounded-full transition-all flex items-center justify-center gap-2',
               activeTab === tab.id 
                 ? 'bg-elevated text-white' 
                 : 'text-neutral-400 hover:text-white'
@@ -271,12 +271,12 @@
         </nav>
 
         <!-- API Health Status & Auth Controls -->
-        <div class="flex items-center gap-2 ml-2">
+        <div class="order-2 lg:order-3 flex flex-wrap items-center gap-2 lg:ml-2">
           <span
             v-if="authState.auth_required || authState.role === 'agent'"
             data-testid="auth-role-badge"
             :class="[
-              'font-mono text-[11px] font-bold px-2 py-1 rounded-full border',
+              'font-mono text-[11px] font-bold px-2 py-1 rounded-full border max-w-[70%]',
               authState.role === 'agent'
                 ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
                 : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
@@ -326,15 +326,15 @@
     <div v-if="activeKanbanCard" class="border-b border-subtle bg-canvas/95 backdrop-blur-md px-4 sm:px-6 lg:px-8 py-2.5 transition-all">
       <div class="max-w-[1600px] 2xl:max-w-[2000px] mx-auto flex flex-wrap items-center justify-between gap-3">
         
-        <!-- Left: Active Card Info -->
-        <div class="flex items-center gap-3 min-w-0">
+        <!-- Left: Active Card Info (wraps instead of clipping badges on phones) -->
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
           <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-ig text-white text-xs font-semibold shrink-0">
             Aktywny projekt
           </span>
-          <div class="truncate">
-            <span class="font-semibold text-sm text-white truncate mr-2">{{ activeKanbanCard.title }}</span>
-            <span v-if="activeKanbanCard.board_game" class="inline-flex items-center gap-1 font-mono text-xs text-neutral-300 bg-elevated px-2 py-0.5 rounded-full border border-subtle font-medium">
-              {{ activeKanbanCard.board_game.name }}
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <span class="font-semibold text-sm text-white break-words min-w-0">{{ activeKanbanCard.title }}</span>
+            <span v-if="activeKanbanCard.board_game" class="inline-flex items-center gap-1 font-mono text-xs text-neutral-300 bg-elevated px-2 py-0.5 rounded-full border border-subtle font-medium max-w-full min-w-0">
+              <span class="truncate">{{ activeKanbanCard.board_game.name }}</span>
             </span>
             <span v-else class="text-xs text-neutral-400 italic">
               (brak przypisanej gry)
@@ -343,7 +343,7 @@
             <span
               v-if="activePresenceSummary"
               data-testid="active-card-presence"
-              class="px-2 py-0.5 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-300 border border-sky-500/30"
+              class="px-2 py-0.5 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-300 border border-sky-500/30 max-w-full break-words"
               :title="'Na tej karcie pracuje: ' + activePresenceSummary"
             >{{ activePresenceSummary }}</span>
           </div>
@@ -366,7 +366,7 @@
         </div>
 
         <!-- Right: Actions & Jump Tabs -->
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button 
             v-if="activeTab !== 'photo'"
             @click="activeTab = 'photo'"
@@ -464,13 +464,33 @@
           </div>
         </div>
 
+        <!-- Mobile stage tabs: Pipeline shows one stage at a time below md -->
+        <div class="md:hidden flex flex-wrap gap-1.5" role="group" aria-label="Etapy Pipeline">
+          <button
+            v-for="col in kanbanColumns"
+            :key="'mobile-stage-' + col.key"
+            type="button"
+            :data-testid="'mobile-stage-' + col.key"
+            :aria-pressed="mobileKanbanStage === col.key ? 'true' : 'false'"
+            @click="mobileKanbanStage = col.key"
+            :class="[
+              'min-h-[44px] px-3 py-1.5 rounded-full border border-subtle text-xs font-semibold transition flex items-center gap-1.5',
+              mobileKanbanStage === col.key ? 'bg-elevated text-white' : 'bg-surface text-neutral-400'
+            ]"
+          >
+            <span>{{ col.title }}</span>
+            <span class="px-1.5 rounded-full font-mono text-xs font-bold bg-canvas text-neutral-400">{{ boardColumns[col.key] ? boardColumns[col.key].length : 0 }}</span>
+          </button>
+        </div>
+
         <!-- Kanban Columns Grid -->
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3 items-start">
           <div 
             v-for="col in kanbanColumns" 
             :key="col.key"
             :class="[
-              'bg-surface rounded-2xl p-3 border border-subtle border-t-2 min-h-[580px] flex flex-col',
+              'bg-surface rounded-2xl p-3 border border-subtle border-t-2 min-h-0 md:min-h-[580px]',
+              mobileKanbanStage === col.key ? 'flex flex-col' : 'hidden md:flex md:flex-col',
               col.key === 'ideas' ? 'border-t-amber-400/60' :
               col.key === 'preparing' ? 'border-t-sky-400/60' :
               col.key === 'studio' ? 'border-t-purple-400/60' :
@@ -499,7 +519,7 @@
             <div 
               :id="'kanban-col-' + col.key" 
               :data-col="col.key"
-              class="kanban-column-cards space-y-2.5 flex-1 min-h-[480px]"
+              class="kanban-column-cards space-y-2.5 flex-1 min-h-0 md:min-h-[480px]"
             >
               <div 
                 v-for="card in boardColumns[col.key]" 
@@ -536,7 +556,7 @@
                       <button
                         v-if="canEditCard(card)"
                         @click="openEditCardModal(card)"
-                        class="text-neutral-400 hover:text-ig-bright p-1.5 rounded-lg transition"
+                        class="text-neutral-400 hover:text-ig-bright p-1.5 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg transition"
                         title="Edytuj pomysł (Notatki, Tytuł, Gra)" :aria-label="'Edytuj pomysł: ' + card.title" :data-testid="'card-edit-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
@@ -544,7 +564,7 @@
                       <button
                         type="button"
                         @click="duplicateCard(card.id)"
-                        class="text-neutral-400 hover:text-ig-bright p-1.5 rounded-lg transition"
+                        class="text-neutral-400 hover:text-ig-bright p-1.5 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg transition"
                         title="Duplikuj kartę (kopia robocza bez mediów i publikacji)" :aria-label="'Duplikuj kartę: ' + card.title" :data-testid="'card-duplicate-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
@@ -552,7 +572,7 @@
                       <button
                         v-if="!isAgent"
                         @click="deleteCard(card.id)"
-                        class="text-neutral-400 hover:text-rose-400 p-1.5 rounded-lg transition"
+                        class="text-neutral-400 hover:text-rose-400 p-1.5 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg transition"
                         title="Usuń kartę" :aria-label="'Usuń kartę: ' + card.title" :data-testid="'card-delete-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -827,7 +847,7 @@
                       @click="stepCardStage(card, -1)"
                       :disabled="!getPrevStage(card.status, card)"
                       :aria-label="getPrevStage(card.status, card) ? ('Przenieś kartę ' + card.title + ' do etapu ' + getStageLabel(getPrevStage(card.status, card))) : ('Nie można cofnąć karty ' + card.title)"
-                      class="px-2 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed truncate"
+                      class="px-2 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed truncate whitespace-nowrap"
                     >
                       ← Cofnij etap
                     </button>
@@ -837,7 +857,7 @@
                       @click="stepCardStage(card, 1)"
                       :disabled="!getNextStage(card.status, card)"
                       :aria-label="getNextStage(card.status, card) ? ('Przenieś kartę ' + card.title + ' do etapu ' + getStageLabel(getNextStage(card.status, card))) : ('Nie można przekazać dalej karty ' + card.title)"
-                      class="px-2 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed truncate"
+                      class="px-2 py-1.5 bg-subtle hover:bg-neutral-700 rounded-lg text-xs font-medium text-neutral-300 transition disabled:opacity-40 disabled:cursor-not-allowed truncate whitespace-nowrap"
                     >
                       Przekaż dalej →
                     </button>
@@ -1850,7 +1870,7 @@
               </div>
               <div class="inset-panel p-3 text-xs space-y-2 max-h-64 overflow-y-auto custom-scrollbar">
                 <div v-for="entry in activeProfileEntries" :key="entry.key" class="min-w-0">
-                  <div class="font-mono text-[10px] text-violet-300 uppercase tracking-wide">{{ entry.key }}</div>
+                  <div class="font-mono text-[11px] text-violet-300 uppercase tracking-wide">{{ entry.key }}</div>
                   <ul v-if="entry.isList" class="list-disc pl-5 text-neutral-300 space-y-0.5">
                     <li v-for="(item, idx) in entry.items" :key="idx" class="break-words">{{ item }}</li>
                   </ul>
@@ -3315,8 +3335,8 @@
                         >
                           Zatwierdź
                         </button>
-                        <button @click="startEditPub(pub)" title="Edytuj nazwę / handle" aria-label="Edytuj wydawcę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
-                        <button @click="deletePub(pub)" title="Usuń mapowanie" aria-label="Usuń wydawcę" class="px-1.5 py-1 bg-subtle hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                        <button @click="startEditPub(pub)" title="Edytuj nazwę / handle" aria-label="Edytuj wydawcę" class="px-1.5 py-1 min-w-[44px] min-h-[44px] inline-flex items-center justify-center bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
+                        <button @click="deletePub(pub)" title="Usuń mapowanie" aria-label="Usuń wydawcę" class="px-1.5 py-1 min-w-[44px] min-h-[44px] inline-flex items-center justify-center bg-subtle hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
                       </template>
                     </div>
                   </div>
@@ -3781,15 +3801,15 @@
           <div class="space-y-3 transition-opacity" :class="isFetchingForum ? 'opacity-40 pointer-events-none' : ''">
             <div v-for="thread in forumThreads" :key="thread.thread_id" class="bg-elevated rounded-lg p-4 border border-subtle flex flex-col gap-3">
               <div class="flex justify-between items-start gap-4">
-                <div class="flex-1">
-                  <div class="flex items-center gap-2 mb-1">
+                <div class="flex-1 min-w-0">
+                  <div class="flex flex-wrap items-center gap-2 mb-1">
                     <span class="text-xs font-semibold px-2 py-0.5 bg-neutral-800 text-neutral-400 rounded">{{ thread.forum_name }}</span>
                     <span v-if="thread.category === 'DRAMA' || thread.is_drama" class="text-xs font-semibold px-2 py-0.5 bg-rose-500/10 text-rose-300 rounded border border-rose-500/25">DRAMA</span>
                     <span v-else-if="thread.category === 'SOLO'" class="text-xs font-semibold px-2 py-0.5 bg-violet-500/10 text-violet-300 rounded border border-violet-500/25">SOLO</span>
                     <span v-else class="text-xs font-semibold px-2 py-0.5 bg-sky-500/10 text-sky-300 rounded border border-sky-500/25">DEBATA</span>
                     <span class="text-xs text-neutral-400">{{ formatDateTime(thread.last_post_at) }}</span>
                   </div>
-                  <h3 class="text-sm font-semibold text-white leading-tight">
+                  <h3 class="text-sm font-semibold text-white leading-tight break-words">
                     <a :href="thread.url" target="_blank" rel="noopener noreferrer" class="hover:text-ig-bright transition-colors">{{ thread.title }}</a>
                   </h3>
                   <p v-if="thread.summary_snippet" class="text-xs text-neutral-400 mt-1 line-clamp-2">{{ thread.summary_snippet }}</p>
