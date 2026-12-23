@@ -719,6 +719,7 @@ const app = createApp({
       captionConflict.value = null;
       captionBaseVersion.value = null;
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
 
       // Ensure post object exists on card
       if (!card.post && card.id) {
@@ -808,6 +809,7 @@ const app = createApp({
       captionConflict.value = null;
       captionBaseVersion.value = null;
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
       activeKanbanCard.value = null;
       showToast('Odłączono aktywny post');
     };
@@ -1174,8 +1176,12 @@ const app = createApp({
     });
 
     const activePreviewThreads = computed(() => {
-      const p = activeKanbanCard.value?.post;
-      return (p?.threads_caption || '').trim();
+      if (!activeKanbanCard.value) return '';
+      // Plan 059: the Threads variant is hand-editable. `threadsCaption` is
+      // synced from the post on card load / proposal apply / undo / conflict
+      // resolution, so reading the live editor value keeps the Threads preview
+      // in step with the textarea as the operator types.
+      return (threadsCaption.value || '').trim();
     });
 
     // Display-only counter: while a caption proposal is staged it reflects the
@@ -2470,6 +2476,13 @@ const app = createApp({
         return false;
       }
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
+      const attemptedCaption = attemptedPayload && typeof attemptedPayload.caption === 'string'
+        ? attemptedPayload.caption
+        : null;
+      const attemptedThreadsCaption = attemptedPayload && typeof attemptedPayload.threads_caption === 'string'
+        ? attemptedPayload.threads_caption
+        : null;
       captionConflict.value = {
         postId,
         attemptedPayload: attemptedPayload ? { ...attemptedPayload } : null,
@@ -2479,7 +2492,13 @@ const app = createApp({
         remoteThreadsCaption: detail.current_threads_caption || '',
         remoteFirstComment: detail.current_first_comment || '',
         localCaption: activeCaption.value,
-        attemptedCaption: attemptedPayload && typeof attemptedPayload.caption === 'string' ? attemptedPayload.caption : null,
+        attemptedCaption,
+        // Plan 059: a manual/sanitize/signature edit of the Threads variant
+        // carries only `threads_caption`. The conflict panel compares the
+        // Threads variant instead of the IG caption for these writes.
+        attemptedThreadsCaption,
+        threadsOnly: attemptedThreadsCaption !== null && attemptedCaption === null,
+        localThreadsCaption: threadsCaption.value,
       };
       return true;
     };
@@ -2812,6 +2831,36 @@ const app = createApp({
       }
     };
 
+    // Plan 059: manual Threads variant editing mirrors the caption autosave —
+    // 500 ms debounce, paused while a conflict is unresolved, written through
+    // the same optimistic-lock FIFO (base_caption_version + 409 conflict panel).
+    let threadsSaveTimer = null;
+    const onThreadsInput = () => {
+      // Manual editing invalidates the one-step apply undo snapshot.
+      captionUndoSnapshot.value = null;
+      clearTimeout(threadsSaveTimer);
+      if (captionConflict.value) return;
+      threadsSaveTimer = setTimeout(() => {
+        saveThreadsToActiveCard();
+      }, 500);
+    };
+
+    const saveThreadsToActiveCard = async () => {
+      if (captionConflictBlocksWrite(false)) return;
+      const postId = await getActivePostId();
+      if (!postId) return;
+      try {
+        const res = await enqueueCaptionWrite(postId, {
+          threads_caption: threadsCaption.value || null,
+        });
+        if (res.ok && activeKanbanCard.value && activeKanbanCard.value.post) {
+          activeKanbanCard.value.post.threads_caption = threadsCaption.value || null;
+        }
+      } catch (err) {
+        console.error('Error auto-saving threads variant:', err);
+      }
+    };
+
     const saveFirstComment = async () => {
       if (captionConflictBlocksWrite(false)) return;
       const postId = await getActivePostId();
@@ -2829,6 +2878,7 @@ const app = createApp({
 
     const sanitizeCaption = async () => {
       if (captionConflictBlocksWrite(true)) return;
+      clearTimeout(threadsSaveTimer);
       const pairs = [
         [activeCaption, 'caption'],
         [threadsCaption, 'threads_caption'],
@@ -3003,6 +3053,7 @@ const app = createApp({
       };
       // A stale autosave timer must not fire after the explicit write.
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
       try {
         const snapshotPayload = post.generated_caption_snapshot
           ? {}
@@ -3061,6 +3112,7 @@ const app = createApp({
       const postId = await getActivePostId();
       if (!postId) return;
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
       try {
         const res = await enqueueCaptionWrite(postId, {
           caption: snapshot.caption,
@@ -3135,6 +3187,7 @@ const app = createApp({
       }
       captionConflict.value = null;
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
       await fetchKanban();
       showToast('Wczytano wersję z serwera.');
     };
@@ -3145,8 +3198,13 @@ const app = createApp({
       captionBaseVersion.value = typeof conflict.remoteVersion === 'number' ? conflict.remoteVersion : null;
       captionConflict.value = null;
       clearTimeout(captionSaveTimer);
+      clearTimeout(threadsSaveTimer);
       if (conflict.source === 'payload' && conflict.attemptedPayload) {
         await enqueueCaptionWrite(conflict.postId, { ...conflict.attemptedPayload }, 'payload');
+      } else if (conflict.threadsOnly) {
+        // Plan 059: the conflicting write was a manual Threads edit — retry the
+        // Threads variant, not the IG caption.
+        await saveThreadsToActiveCard();
       } else {
         await saveCaptionToActiveCard();
       }
@@ -3158,6 +3216,18 @@ const app = createApp({
     const copyCaptionConflictMine = () => {
       const conflict = captionConflict.value;
       if (!conflict) return;
+      if (conflict.threadsOnly) {
+        // Plan 059: threads-only conflict — copy the attempted/current Threads
+        // variant instead of the IG caption.
+        const attemptedThreads = conflict.attemptedThreadsCaption;
+        const localThreads = threadsCaption.value || conflict.localThreadsCaption || '';
+        let threadsText = attemptedThreads || localThreads;
+        if (attemptedThreads && localThreads && attemptedThreads !== localThreads) {
+          threadsText = `PRÓBA ZAPISU (Threads):\n${attemptedThreads}\n\nAKTUALNY EDYTOR (Threads):\n${localThreads}`;
+        }
+        if (threadsText) copyText(threadsText);
+        return;
+      }
       const attempted = conflict.attemptedCaption;
       const local = activeCaption.value || conflict.localCaption || '';
       let text = attempted || local;
@@ -5530,6 +5600,8 @@ const app = createApp({
       saveNotesToActiveCard,
       onCaptionInput,
       saveCaptionToActiveCard,
+      onThreadsInput,
+      saveThreadsToActiveCard,
       saveFirstComment,
       notesWordCount,
       isGeneratingHooks,
