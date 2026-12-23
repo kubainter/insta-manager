@@ -464,6 +464,113 @@
           </div>
         </div>
 
+        <!-- Plan 071: attention bar — hidden when there is nothing to attend to -->
+        <div
+          v-if="attentionHasItems"
+          data-testid="attention-bar"
+          role="region"
+          aria-label="Do decyzji"
+          class="bg-surface border border-subtle rounded-2xl p-3 space-y-2"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs font-semibold text-neutral-300">Do decyzji:</span>
+            <button
+              v-if="attention.counts.ready_for_review"
+              type="button"
+              data-testid="attention-chip-ready"
+              @click="attentionExpanded = !attentionExpanded"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 min-h-[44px]"
+            >
+              Do przeglądu: {{ attention.counts.ready_for_review }}
+            </button>
+            <button
+              v-if="attention.counts.blocked"
+              type="button"
+              data-testid="attention-chip-blocked"
+              @click="attentionExpanded = !attentionExpanded"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-300 border border-amber-500/30 min-h-[44px]"
+            >
+              Zablokowane: {{ attention.counts.blocked }}
+            </button>
+            <button
+              v-if="attention.counts.candidates_above_threshold"
+              type="button"
+              data-testid="attention-chip-candidates"
+              @click="openAttentionCandidates()"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-300 border border-sky-500/30 min-h-[44px]"
+            >
+              Kandydaci ≥ progu: {{ attention.counts.candidates_above_threshold }}
+            </button>
+            <button
+              v-if="attention.counts.generation_errors"
+              type="button"
+              data-testid="attention-chip-errors"
+              @click="attentionExpanded = !attentionExpanded"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-300 border border-rose-500/30 min-h-[44px]"
+            >
+              Błędy generacji: {{ attention.counts.generation_errors }}
+            </button>
+            <button
+              type="button"
+              data-testid="attention-toggle"
+              @click="attentionExpanded = !attentionExpanded"
+              class="ml-auto text-xs text-neutral-400 hover:text-neutral-200 min-h-[44px] px-2"
+            >
+              {{ attentionExpanded ? 'Zwiń' : 'Szczegóły' }}
+            </button>
+          </div>
+          <div v-if="attentionExpanded" data-testid="attention-list" class="space-y-2 pt-1">
+            <div v-if="attention.ready_for_review.length" class="space-y-1">
+              <div class="text-[11px] font-semibold text-neutral-400">Karty gotowe do przeglądu</div>
+              <button
+                v-for="item in attention.ready_for_review"
+                :key="'att-rfr-' + item.card_id"
+                type="button"
+                @click="openAttentionCard(item)"
+                class="w-full text-left px-2 py-1.5 rounded-lg bg-canvas hover:bg-elevated text-xs text-neutral-200 min-h-[44px] break-words"
+              >
+                {{ item.title }}<span v-if="item.operator_note" class="block text-[11px] text-neutral-400 truncate">{{ item.operator_note }}</span>
+              </button>
+            </div>
+            <div v-if="attention.blocked.length" class="space-y-1">
+              <div class="text-[11px] font-semibold text-neutral-400">Karty wymagające decyzji</div>
+              <button
+                v-for="item in attention.blocked"
+                :key="'att-blk-' + item.card_id"
+                type="button"
+                @click="openAttentionCard(item)"
+                class="w-full text-left px-2 py-1.5 rounded-lg bg-canvas hover:bg-elevated text-xs text-neutral-200 min-h-[44px] break-words"
+              >
+                {{ item.title }}<span v-if="item.operator_note" class="block text-[11px] text-neutral-400 truncate">{{ item.operator_note }}</span>
+              </button>
+            </div>
+            <div v-if="attention.candidates_above_threshold.length" class="space-y-1">
+              <div class="text-[11px] font-semibold text-neutral-400">Kandydaci powyżej progu ({{ attention.threshold }})</div>
+              <button
+                v-for="item in attention.candidates_above_threshold"
+                :key="'att-cand-' + item.candidate_id"
+                type="button"
+                @click="openAttentionCandidates()"
+                class="w-full text-left px-2 py-1.5 rounded-lg bg-canvas hover:bg-elevated text-xs text-neutral-200 min-h-[44px] break-words"
+              >
+                {{ item.title }} <span class="text-[11px] text-neutral-400">(priorytet {{ item.editorial_priority }}, pewność {{ formatConfidence(item.confidence_score) }}%)</span>
+              </button>
+            </div>
+            <div v-if="attention.generation_errors.length" class="space-y-1">
+              <div class="text-[11px] font-semibold text-neutral-400">Błędy generacji</div>
+              <button
+                v-for="item in attention.generation_errors"
+                :key="'att-err-' + item.card_id"
+                type="button"
+                @click="openAttentionCard(item)"
+                class="w-full text-left px-2 py-1.5 rounded-lg bg-canvas hover:bg-elevated text-xs text-rose-200 min-h-[44px] break-words"
+              >
+                {{ item.title }}<span class="block text-[11px] text-rose-300 truncate">{{ item.error }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- Mobile stage tabs: Pipeline shows one stage at a time below md -->
         <div class="md:hidden flex flex-wrap gap-1.5" role="group" aria-label="Etapy Pipeline">
           <button

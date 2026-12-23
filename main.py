@@ -2686,6 +2686,93 @@ def api_editorial_context(actor: ActorContext = Depends(resolve_request_actor)):
 
 
 # ============================================================
+# Pipeline attention summary (Plan 071) — read-only projection
+# ============================================================
+
+ATTENTION_CANDIDATE_PRIORITY_THRESHOLD = 50
+ATTENTION_CANDIDATE_LIMIT = 10
+ATTENTION_ITEMS_LIMIT = 5
+
+_ATTENTION_TERMINAL_CANDIDATE_STATUSES = frozenset({"promoted", "rejected", "expired"})
+_ATTENTION_BLOCKED_HANDOFF_STATES = ("blocked_needs_decision", "needs_decision")
+
+
+@app.get("/api/pipeline/attention")
+def api_pipeline_attention(actor: ActorContext = Depends(resolve_request_actor)):
+    """Aggregate of items needing operator attention; never mutates state."""
+    del actor  # read-only projection: admin and agent see the same fields
+    ready_for_review: List[Dict[str, Any]] = []
+    blocked: List[Dict[str, Any]] = []
+    generation_errors: List[Dict[str, Any]] = []
+    for card in list_cards():
+        if card.status in ("published", "archived"):
+            continue
+        post = get_post_by_card_id(card.id)
+        if not post:
+            continue
+        item = {
+            "card_id": card.id,
+            "post_id": post.id,
+            "title": card.title,
+            "handoff_state": post.handoff_state,
+            "operator_note": post.operator_note,
+        }
+        if post.handoff_state == "ready_for_review":
+            ready_for_review.append(dict(item))
+        elif post.handoff_state in _ATTENTION_BLOCKED_HANDOFF_STATES:
+            blocked.append(dict(item))
+        insights = post.insights or {}
+        raw_error = insights.get("last_generation_error")
+        error_text = raw_error.strip() if isinstance(raw_error, str) else ""
+        if error_text:
+            generation_errors.append({
+                **item,
+                "error": error_text,
+                "at": insights.get("last_generation_error_at"),
+            })
+
+    # Projection sorted by priority/confidence; the inbox itself stays chronological.
+    qualifying = [
+        candidate
+        for candidate in list_candidates(limit=100)
+        if candidate.status not in _ATTENTION_TERMINAL_CANDIDATE_STATUSES
+        and candidate.editorial_priority >= ATTENTION_CANDIDATE_PRIORITY_THRESHOLD
+    ]
+    qualifying.sort(
+        key=lambda c: (-c.editorial_priority, -c.confidence_score, c.created_at)
+    )
+    candidate_items = [
+        {
+            "candidate_id": candidate.id,
+            "title": candidate.title,
+            "editorial_priority": candidate.editorial_priority,
+            "confidence_score": candidate.confidence_score,
+            "urgency": candidate.urgency,
+            "time_sensitivity": candidate.time_sensitivity,
+            "status": candidate.status,
+        }
+        for candidate in qualifying[:ATTENTION_CANDIDATE_LIMIT]
+    ]
+
+    counts = {
+        "ready_for_review": len(ready_for_review),
+        "blocked": len(blocked),
+        "candidates_above_threshold": len(qualifying),
+        "generation_errors": len(generation_errors),
+    }
+    counts["total"] = sum(counts.values())
+
+    return {
+        "ready_for_review": ready_for_review[:ATTENTION_ITEMS_LIMIT],
+        "blocked": blocked[:ATTENTION_ITEMS_LIMIT],
+        "candidates_above_threshold": candidate_items,
+        "generation_errors": generation_errors[:ATTENTION_ITEMS_LIMIT],
+        "counts": counts,
+        "threshold": ATTENTION_CANDIDATE_PRIORITY_THRESHOLD,
+    }
+
+
+# ============================================================
 # Autonomous idea radar — scheduler-driven candidate ingestion (background)
 # ============================================================
 
