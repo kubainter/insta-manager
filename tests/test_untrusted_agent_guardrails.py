@@ -464,7 +464,7 @@ def test_audit_log_records_agent_edits_and_admin_can_revert(agent_client, admin_
     assert current.json()["is_approved"] is False
 
 
-def test_auth_me_exposes_non_consuming_agent_quotas(agent_client):
+def test_auth_me_exposes_non_consuming_agent_quotas(agent_client, monkeypatch):
     first = agent_client.get("/api/auth/me")
     assert first.status_code == 200
     quotas = first.json()["quotas"]
@@ -476,8 +476,30 @@ def test_auth_me_exposes_non_consuming_agent_quotas(agent_client):
     assert second.json()["quotas"]["llm"]["remaining"] == 30
     assert second.json()["quotas"]["upload"]["remaining"] == 40
 
-    hooks = agent_client.post("/api/copy/hooks", json={"notes": "za mało słów"})
-    assert hooks.status_code in (200, 400)
+    # Plan 063: notes rejected by deterministic validation never reach an LLM,
+    # so they must not consume a quota slot.
+    rejected = agent_client.post("/api/copy/hooks", json={"notes": "za mało słów"})
+    assert rejected.status_code == 400
+
+    after_reject = agent_client.get("/api/auth/me")
+    assert after_reject.status_code == 200
+    assert after_reject.json()["quotas"]["llm"]["remaining"] == 30
+    assert after_reject.json()["quotas"]["upload"]["remaining"] == 40
+
+    async def fake_generate_hooks(request):
+        return SimpleNamespace(
+            hooks={"situational": "Krótki hak testowy."},
+            slop_score=0,
+            flagged_phrases=[],
+        )
+
+    monkeypatch.setattr(main.llm_copywriter, "generate_hooks", fake_generate_hooks)
+
+    valid = agent_client.post(
+        "/api/copy/hooks",
+        json={"notes": "W piątej rundzie brakło mi jednego tytanu na ocean, a potwór wszedł w korytarz."},
+    )
+    assert valid.status_code == 200
 
     after = agent_client.get("/api/auth/me")
     assert after.status_code == 200

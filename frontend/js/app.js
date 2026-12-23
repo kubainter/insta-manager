@@ -2971,8 +2971,9 @@ const app = createApp({
           }),
         });
         if (!res.ok) {
-          const errData = await res.json();
+          const errData = await res.json().catch(() => ({}));
           validationMessage.value = errData.detail || 'Błąd walidacji notatki';
+          showToast(errData.detail || 'Błąd walidacji notatki');
           return;
         }
         const data = await res.json();

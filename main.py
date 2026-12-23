@@ -4410,6 +4410,11 @@ async def api_copy_hooks(
     payload: GenerateHooksPayload,
     actor: ActorContext = Depends(resolve_request_actor),
 ):
+    # Deterministic notes validation runs BEFORE quota consumption: a request
+    # rejected without any LLM attempt must not spend a quota slot.
+    valid, message = copy_engine.validate_notes(payload.notes)
+    if not valid:
+        raise HTTPException(status_code=400, detail=message or "Notatki nie przeszły walidacji")
     check_agent_llm_quota(actor)
     game = get_board_game(payload.game_id) if payload.game_id else None
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
@@ -4454,6 +4459,11 @@ async def api_copy_compose(
     payload: ComposePostPayload,
     actor: ActorContext = Depends(resolve_request_actor),
 ):
+    # Deterministic notes validation runs BEFORE quota consumption: a request
+    # rejected without any LLM attempt must not spend a quota slot.
+    valid, message = copy_engine.validate_notes(payload.notes)
+    if not valid:
+        raise HTTPException(status_code=400, detail=message or "Notatki nie przeszły walidacji")
     check_agent_llm_quota(actor)
     game = get_board_game(payload.game_id) if payload.game_id else None
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
