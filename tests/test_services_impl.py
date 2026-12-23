@@ -329,6 +329,106 @@ def test_api_copy_provider_rejects_removed_agents(client):
     assert res.status_code == 422
 
 
+def test_botex_cloud_targets_default_chain_and_guardrail(monkeypatch):
+    monkeypatch.delenv("BOTEX_CLOUD_TARGETS", raising=False)
+    monkeypatch.delenv("BOTEX_CLOUD_PROVIDER", raising=False)
+    monkeypatch.delenv("BOTEX_CLOUD_MODEL", raising=False)
+    targets = LLMCopywriter._botex_cloud_targets()
+    assert [p for p, _ in targets] == ["openrouter-free", "groq", "cloudflare"]
+    assert targets[2][1] == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+
+    # Paid `openrouter` and non-:free slugs under `openrouter-free` must be rejected.
+    monkeypatch.setenv(
+        "BOTEX_CLOUD_TARGETS",
+        "openrouter,openrouter-free:nvidia/nemotron-3.5-lightning,openrouter-free:openrouter/free,groq,cloudflare:@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    )
+    filtered = LLMCopywriter._botex_cloud_targets()
+    assert filtered == [
+        ("openrouter-free", "openrouter/free"),
+        ("groq", ""),
+        ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_botex_cloud_rotates_on_error_and_respects_cooldown(monkeypatch):
+    writer = LLMCopywriter()
+    monkeypatch.setenv("BOTEX_CLOUD_URL", "https://botex.example.com")
+    monkeypatch.setenv("BOTEX_CLOUD_TOKEN", "tok")
+    monkeypatch.delenv("BOTEX_CLOUD_TARGETS", raising=False)
+    monkeypatch.delenv("BOTEX_CLOUD_PROVIDER", raising=False)
+    monkeypatch.delenv("BOTEX_CLOUD_MODEL", raising=False)
+
+    calls = []
+
+    async def fake_single(self, url, token, workspace, provider, model, sys_p, usr_p):
+        calls.append(provider)
+        if provider == "openrouter-free":
+            raise TimeoutError()
+        if provider == "groq":
+            return "ok-from-groq"
+        return "ok-from-cf"
+
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_single_call", fake_single)
+
+    # First call: openrouter-free times out -> rotates to groq and succeeds.
+    res1 = await writer._botex_cloud_call("sys", "usr")
+    assert res1 == "ok-from-groq"
+    assert calls == ["openrouter-free", "groq"]
+
+    # Second call: openrouter-free is in cooldown -> skipped, goes straight to groq.
+    calls.clear()
+    res2 = await writer._botex_cloud_call("sys", "usr")
+    assert res2 == "ok-from-groq"
+    assert calls == ["groq"]
+
+
+@pytest.mark.asyncio
+async def test_botex_cloud_all_targets_fail_then_cooldown_fast_fail(monkeypatch):
+    writer = LLMCopywriter()
+    monkeypatch.setenv("BOTEX_CLOUD_URL", "https://botex.example.com")
+    monkeypatch.setenv("BOTEX_CLOUD_TOKEN", "tok")
+    monkeypatch.setenv("BOTEX_CLOUD_TARGETS", "openrouter-free,groq")
+
+    calls = []
+
+    async def fake_single(self, url, token, workspace, provider, model, sys_p, usr_p):
+        calls.append(provider)
+        raise LLMUnavailableError(f"BoteX Cloud HTTP 503: overloaded ({provider})")
+
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_single_call", fake_single)
+
+    with pytest.raises(LLMUnavailableError, match="all targets failed"):
+        await writer._botex_cloud_call("sys", "usr")
+    assert calls == ["openrouter-free", "groq"]
+
+    # Immediately afterwards: both targets are in cooldown -> zero network calls.
+    calls.clear()
+    with pytest.raises(LLMUnavailableError, match="all targets in cooldown"):
+        await writer._botex_cloud_call("sys", "usr")
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_persona_analyze_corpus_aborts_after_three_consecutive_failures():
+    from services.persona import PersonaService
+
+    calls = 0
+
+    class FailingLLM:
+        async def _llm_call(self, sys_p, usr_p):
+            nonlocal calls
+            calls += 1
+            raise TimeoutError()
+
+    analyzer = PersonaService(llm=FailingLLM())
+    # Enough text to produce >3 chunks (~12k chars each).
+    captions = ["a" * 4000 for _ in range(18)]
+    result = await analyzer._analyze_corpus(captions)
+    assert result == {}
+    assert calls == 3
+
+
 @pytest.mark.asyncio
 async def test_llm_copywriter_json_repair_retry(monkeypatch):
     """Unparseable first response -> one repair retry returns valid JSON."""

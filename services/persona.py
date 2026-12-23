@@ -184,7 +184,8 @@ class PersonaService:
                 else:
                     profile["analysis_engine"] = "stats-only"
             except Exception as e:
-                logger.warning(f"LLM persona analysis failed ({e}); stats only")
+                err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                logger.warning(f"LLM persona analysis failed ({err_msg}); stats only")
                 profile["analysis_engine"] = "stats-only"
         else:
             profile["analysis_engine"] = "stats-only"
@@ -221,6 +222,7 @@ class PersonaService:
 
         chunks = _chunk_captions(captions)
         partials: List[Dict[str, Any]] = []
+        consecutive_failures = 0
         for i, chunk in enumerate(chunks, 1):
             corpus = "\n---\n".join(chunk)
             try:
@@ -230,8 +232,17 @@ class PersonaService:
                 part = _parse_profile(raw)
                 if part.get("style_summary"):
                     partials.append(part)
+                    consecutive_failures = 0
             except Exception as e:
-                logger.warning(f"Persona chunk {i}/{len(chunks)} failed: {e}")
+                consecutive_failures += 1
+                err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                logger.warning(f"Persona chunk {i}/{len(chunks)} failed: {err_msg}")
+                if consecutive_failures >= 3:
+                    logger.warning(
+                        "Persona analysis aborting after %d consecutive failures (remaining chunks skipped)",
+                        consecutive_failures,
+                    )
+                    break
 
         if not partials:
             return {}
