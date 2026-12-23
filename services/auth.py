@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Literal, Optional
@@ -432,7 +433,7 @@ class SlidingQuotaLimiter:
         self.env_key = env_key
         self.exceeded_detail = exceeded_detail
         self.max_keys = max_keys
-        self._events: OrderedDict[str, deque[float]] = OrderedDict()
+        self._events: OrderedDict[str, deque[tuple[float, str]]] = OrderedDict()
         self._lock = threading.Lock()
 
     def _effective_limit(self) -> int:
@@ -441,12 +442,12 @@ class SlidingQuotaLimiter:
         except (TypeError, ValueError):
             return self.default_limit
 
-    def _prune(self, key: str, now: float) -> deque[float]:
+    def _prune(self, key: str, now: float) -> deque[tuple[float, str]]:
         q = self._events.get(key)
         if q is None:
             return deque()
         cutoff = now - self.window_s
-        while q and q[0] <= cutoff:
+        while q and q[0][0] <= cutoff:
             q.popleft()
         if not q:
             self._events.pop(key, None)
@@ -459,7 +460,7 @@ class SlidingQuotaLimiter:
             q = self._prune(key, t)
             limit = self._effective_limit()
             if len(q) >= limit:
-                oldest = q[0] if q else t
+                oldest = q[0][0] if q else t
                 retry_after = max(1, int(self.window_s - (t - oldest)))
                 raise HTTPException(
                     status_code=429,
@@ -467,7 +468,8 @@ class SlidingQuotaLimiter:
                     headers={"Retry-After": str(retry_after)},
                 )
 
-            q.append(t)
+            token = uuid.uuid4().hex
+            q.append((t, token))
             self._events[key] = q
             self._events.move_to_end(key)
             while len(self._events) > self.max_keys:
@@ -478,7 +480,24 @@ class SlidingQuotaLimiter:
                 "limit": limit,
                 "remaining": max(0, limit - len(q)),
                 "window_s": self.window_s,
+                "reservation": token,
             }
+
+    def release(self, key: str, reservation: str) -> bool:
+        """Returns one previously consumed slot identified by its reservation token."""
+        if not reservation:
+            return False
+        with self._lock:
+            q = self._events.get(key)
+            if not q:
+                return False
+            for idx, (_ts, tok) in enumerate(q):
+                if tok == reservation:
+                    del q[idx]
+                    if not q:
+                        self._events.pop(key, None)
+                    return True
+            return False
 
     def peek(self, key: str, now: Optional[float] = None) -> dict:
         """Reads quota state without consuming a slot."""
@@ -533,6 +552,13 @@ def _check_agent_quota(actor: ActorContext, limiter: SlidingQuotaLimiter) -> dic
 def check_agent_llm_quota(actor: ActorContext) -> dict:
     """Consumes one LLM quota slot for the untrusted agent role."""
     return _check_agent_quota(actor, agent_llm_quota_limiter)
+
+
+def release_agent_llm_quota(actor: ActorContext, reservation: Optional[str]) -> bool:
+    """Refunds a consumed LLM slot when no provider actually answered."""
+    if actor.role != "agent" or not reservation:
+        return False
+    return agent_llm_quota_limiter.release("agent", reservation)
 
 
 def check_agent_upload_quota(actor: ActorContext) -> dict:
