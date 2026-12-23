@@ -130,6 +130,20 @@ const app = createApp({
     // Plan 064: below md the Pipeline shows one stage column at a time
     const mobileKanbanStage = ref('ideas');
 
+    // Plan 071: read-only summary of items needing operator attention
+    const attention = ref(null);
+    const attentionExpanded = ref(false);
+    const attentionTotal = computed(() => attention.value?.counts?.total || 0);
+    const attentionHasItems = computed(() => attentionTotal.value > 0);
+    const fetchAttention = async () => {
+      try {
+        const res = await apiFetch('/api/pipeline/attention');
+        if (res.ok) attention.value = await res.json();
+      } catch (err) {
+        console.error('Attention fetch failed:', err);
+      }
+    };
+
     // Plan 005: Per-card details expansion state (local UI only)
     const expandedCardDetails = ref({});
     const toggleCardDetails = (cardId) => {
@@ -482,6 +496,7 @@ const app = createApp({
           initSortable();
         }
         boardFetchedAt.value = new Date();
+        fetchAttention();
       } catch (err) {
         console.error('Error fetching kanban:', err);
       } finally {
@@ -900,6 +915,20 @@ const app = createApp({
       showToast('Odłączono aktywny post');
     };
 
+    const openAttentionCard = async (item) => {
+      if (!item || !item.card_id) return;
+      let card = findCardById(item.card_id);
+      if (!card) {
+        await fetchKanban();
+        card = findCardById(item.card_id);
+      }
+      if (!card) {
+        showToast('Nie znaleziono karty na tablicy');
+        return;
+      }
+      await setActiveCard(card, 'copy');
+    };
+
     // ----------------------------------------------------
     // TAB: CONTENT CANDIDATES / EDITORIAL INBOX
     // ----------------------------------------------------
@@ -1033,6 +1062,18 @@ const app = createApp({
       }
     };
 
+    const openAttentionCandidates = async () => {
+      activeTab.value = 'candidates';
+      if (candidateFilters.value.status) {
+        candidateFilters.value.status = '';
+        await fetchCandidates();
+      }
+      const first = attention.value?.candidates_above_threshold?.[0];
+      if (!first) return;
+      const found = candidates.value.find((c) => c.id === first.candidate_id);
+      if (found) await selectCandidate(found);
+    };
+
     const submitCandidateDecision = async () => {
       if (!selectedCandidateId.value) return;
       candidateDecisionLoading.value = true;
@@ -1072,6 +1113,7 @@ const app = createApp({
         }
         showToast(body.card_id ? 'Kandydat wybrany — karta utworzona w Pipeline' : 'Decyzja kandydata zapisana');
         selectedCandidate.value = body.candidate || selectedCandidate.value;
+        fetchAttention();
         await fetchCandidates();
         await fetchEditorialContext();
         if (body.card_id) await fetchKanban();
@@ -3124,6 +3166,7 @@ const app = createApp({
         stopGenerationPhase();
         isGeneratingHooks.value = false;
         await refreshAuthQuotas();
+        fetchAttention();
       }
     };
 
@@ -3192,6 +3235,7 @@ const app = createApp({
         stopGenerationPhase();
         isComposingCaption.value = false;
         await refreshAuthQuotas();
+        fetchAttention();
       }
     };
 
@@ -5691,6 +5735,14 @@ const app = createApp({
       kanbanColumns,
       boardColumns,
       mobileKanbanStage,
+      // Plan 071: attention bar
+      attention,
+      attentionExpanded,
+      attentionTotal,
+      attentionHasItems,
+      fetchAttention,
+      openAttentionCard,
+      openAttentionCandidates,
       showNewCardModal,
       newCardTitle,
       newCardGameId,
