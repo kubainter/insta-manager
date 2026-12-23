@@ -148,6 +148,7 @@ from core.models import (
     utc_now_iso,
     validate_publishable,
 )
+from core.media_metadata import strip_image_metadata
 from core.photo_engine import PhotoConfig, PhotoEngine, safe_cv2_read, safe_cv2_write
 from core.publishers import resolve_publisher_tag, seed_default_publishers, sync_publishers_from_games
 from core.renderer import Composer4K
@@ -4305,6 +4306,14 @@ async def api_photo_upload(
             "media_kind": "video",
             "duration_s": round(duration_s, 1),
         }
+
+    # Metadata (EXIF/GPS/XMP/IPTC) must never survive on disk under a
+    # predictable URL; strip losslessly, keeping only Orientation + ICC.
+    try:
+        if strip_image_metadata(target_path):
+            logger.info(f"Stripped image metadata: {filename}")
+    except Exception as e:
+        logger.warning(f"Metadata strip skipped for {target_path}: {e}")
 
     # Downscale before validation: PIL draft() reduces during decode, so the
     # full-res bitmap never hits RAM; cv2.imdecode then sees a bounded image.
