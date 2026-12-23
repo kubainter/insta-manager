@@ -525,6 +525,7 @@ AUDIT_TRACKED_FIELDS = (
     "first_comment",
     "persona_version",
     "copy_engine",
+    "caption_version",
     "draft_notes",
     "handoff_state",
     "operator_note",
