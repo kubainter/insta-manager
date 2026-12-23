@@ -46,6 +46,7 @@ _AGENT_FORBIDDEN_PATTERNS: tuple[tuple[Optional[str], re.Pattern[str]], ...] = (
     (None, re.compile(r"^/api/meta(/|$)")),
     (None, re.compile(r"^/api/health(/|$)")),
     ("DELETE", re.compile(r"^/api/kanban/[^/]+$")),
+    ("POST", re.compile(r"^/api/kanban/[^/]+/(restore|purge)$")),
     ("POST", re.compile(r"^/api/auth/agent-access$")),
     (None, re.compile(r"^/api/admin(/|$)")),
 )

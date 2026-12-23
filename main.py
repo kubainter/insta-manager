@@ -98,7 +98,9 @@ from core.db import (
     persona_version_count,
     postpone_card,
     promote_candidate_to_card,
+    reject_card,
     reject_persona_version,
+    restore_rejected_card,
     rollback_persona_to,
     search_board_games,
     set_post_publish_error,
@@ -139,6 +141,7 @@ from core.models import (
     PublishTarget,
     PublisherMapCreate,
     PublisherMapUpdate,
+    RejectCardPayload,
     SignatureCreate,
     SignatureUpdate,
     utc_now_iso,
@@ -983,6 +986,8 @@ def api_update_card(
         raise HTTPException(status_code=403, detail="Agent może edytować wyłącznie niezatwierdzone robocze karty w ideas/preparing/studio.")
     if existing.status == "published" or post.publish_status == "published":
         raise HTTPException(status_code=409, detail="Opublikowana karta jest tylko do odczytu.")
+    if existing.status == "archived" or target_status == "archived":
+        raise HTTPException(status_code=409, detail="Użyj akcji Odrzuć / Przywróć, aby zmienić etap tej karty.")
 
     before = _audit_snapshot(post, existing)
     card = update_card(card_id, card_update)
@@ -1087,6 +1092,10 @@ def _move_gate_issues(card: KanbanCard, post: Optional[Post], target: KanbanStat
     (approve/schedule/export endpoints, scheduler) call move_card() directly
     and bypass this — the gate guards the drag&drop API only.
     """
+    if card.status == "archived" and target != "archived":
+        return ["Kartę z Odrzuconych przywróć akcją Przywróć."]
+    if target == "archived":
+        return ["Aby odrzucić kartę, użyj akcji Odrzuć z powodem."]
     if card.status == "published" and target != "published":
         return ["Post jest już opublikowany — cofanie etapu zafałszuje pipeline. Dodatkową publikację planuj jako nowy cel, nie przez przesuwanie karty."]
     if target == "approved":
@@ -1188,10 +1197,150 @@ def api_delete_card(
     card_id: str,
     _admin_actor: ActorContext = Depends(require_admin),
 ):
+    """Legacy hard delete (admin-only, any status) kept for maintenance/tests.
+    The UI purges rejected cards via POST /api/kanban/{card_id}/purge."""
     success = delete_card(card_id)
     if not success:
         raise HTTPException(status_code=404, detail="Card not found")
     return {"deleted": True}
+
+
+def _rejection_snapshot_fields(card: KanbanCard) -> Dict[str, Any]:
+    """Plan 070: rejection metadata is merged into audit snapshots manually so
+    it never reaches AUDIT_TRACKED_FIELDS / revert's PostUpdate(**update_data)."""
+    return {
+        "rejection_reason": card.rejection_reason,
+        "rejection_note": card.rejection_note,
+        "rejected_at": card.rejected_at,
+        "rejected_by": card.rejected_by,
+    }
+
+
+@app.post("/api/kanban/{card_id}/reject")
+def api_reject_card(
+    card_id: str,
+    payload: RejectCardPayload,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    """Moves a card into the rejected lane (stored as 'archived') with a reason.
+    Rejecting an approved/scheduled card disarms approval + schedule so the
+    scheduler cannot publish it."""
+    card = get_card(card_id)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    if card.status == "published":
+        raise HTTPException(status_code=409, detail="Opublikowanej karty nie można odrzucić.")
+    if card.status == "archived":
+        raise HTTPException(status_code=409, detail="Karta jest już odrzucona.")
+    post = get_post_by_card_id(card_id)
+    if post and post.publish_status in ("published", "processing"):
+        raise HTTPException(status_code=409, detail="Post jest w trakcie publikacji lub już opublikowany — nie można odrzucić.")
+    if actor.role == "agent" and (
+        card.status not in AGENT_ALLOWED_STAGES
+        or card.scheduled_for is not None
+        or (post and (post.is_approved or post.scheduled_for is not None))
+    ):
+        raise HTTPException(status_code=403, detail="Agent może odrzucać wyłącznie niezatwierdzone szkice w ideas/preparing/studio.")
+
+    before: Dict[str, Any] = {}
+    if post:
+        before = _audit_snapshot(post, card)
+        before.update(_rejection_snapshot_fields(card))
+
+    if post and actor.role == "admin" and (
+        post.is_approved or post.scheduled_for is not None or card.scheduled_for is not None
+    ):
+        # A rejected card must never be publishable: disarm approval + schedule.
+        post = update_post(post.id, PostUpdate(is_approved=False, scheduled_for=None)) or post
+        if card.scheduled_for is not None:
+            card = update_card(card_id, KanbanCardUpdate(scheduled_for=None)) or card
+
+    clean_note, _ = sanitize_llm_artifacts(payload.note or "")
+    updated = reject_card(card_id, payload.reason, clean_note.strip() or None, actor.role)
+    if not updated:
+        raise HTTPException(status_code=409, detail="Nie udało się odrzucić karty.")
+    if post:
+        after = _audit_snapshot(post, updated)
+        after.update(_rejection_snapshot_fields(updated))
+        _append_audit(
+            post,
+            actor.role,
+            "card_rejected",
+            card=updated,
+            changed_fields=["card_status", "rejection_reason", "rejection_note", "rejected_at", "rejected_by"],
+            before_state=before,
+            after_state=after,
+            request=request,
+        )
+    return card_to_full_dict(updated)
+
+
+@app.post("/api/kanban/{card_id}/restore")
+def api_restore_rejected_card(
+    card_id: str,
+    request: Request,
+    actor: ActorContext = Depends(require_admin),
+):
+    """Returns a rejected card to 'ideas' and clears its rejection metadata."""
+    card = get_card(card_id)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    if card.status != "archived":
+        raise HTTPException(status_code=409, detail="Przywrócić można tylko kartę z Odrzuconych.")
+    post = get_post_by_card_id(card_id)
+    before: Dict[str, Any] = {}
+    if post:
+        before = _audit_snapshot(post, card)
+        before.update(_rejection_snapshot_fields(card))
+    restored = restore_rejected_card(card_id)
+    if not restored:
+        raise HTTPException(status_code=409, detail="Nie udało się przywrócić karty.")
+    if post:
+        after = _audit_snapshot(post, restored)
+        after.update(_rejection_snapshot_fields(restored))
+        _append_audit(
+            post,
+            actor.role,
+            "card_restored",
+            card=restored,
+            changed_fields=["card_status", "rejection_reason", "rejection_note", "rejected_at", "rejected_by"],
+            before_state=before,
+            after_state=after,
+            request=request,
+        )
+    return card_to_full_dict(restored)
+
+
+@app.post("/api/kanban/{card_id}/purge")
+def api_purge_rejected_card(
+    card_id: str,
+    request: Request,
+    actor: ActorContext = Depends(require_admin),
+):
+    """Hard-deletes a card only from the rejected lane (admin-only)."""
+    card = get_card(card_id)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    if card.status != "archived":
+        raise HTTPException(status_code=409, detail="Trwale usunąć można tylko kartę z Odrzuconych.")
+    post = get_post_by_card_id(card_id)
+    if post:
+        before = _audit_snapshot(post, card)
+        before.update(_rejection_snapshot_fields(card))
+        _append_audit(
+            post,
+            actor.role,
+            "card_purged",
+            card=card,
+            changed_fields=["card_status", "rejection_reason", "rejection_note", "rejected_at", "rejected_by"],
+            before_state=before,
+            after_state={},
+            request=request,
+        )
+    if not delete_card(card_id):
+        raise HTTPException(status_code=404, detail="Card not found")
+    return {"deleted": True, "card_id": card_id}
 
 
 # ============================================================
