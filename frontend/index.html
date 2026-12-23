@@ -1142,14 +1142,19 @@
               <p class="text-xs text-neutral-400">Presety ustawiają wszystkie suwaki naraz — możesz potem korygować ręcznie.</p>
             </div>
 
-            <!-- Ops mode toggle + advanced catalog panel (plan 053) -->
-            <div v-if="studioMode !== 'radar' && photoOpsCatalogLoaded" class="flex gap-1.5" role="group" aria-label="Tryb operacji foto">
+            <!-- Ops mode toggle + advanced catalog panel (plan 053, honest click-to-load per plan 061) -->
+            <div v-if="studioMode !== 'radar'" class="flex gap-1.5" role="group" aria-label="Tryb operacji foto">
               <button type="button" data-testid="ops-mode-basic" @click="setPhotoOpsMode('basic')" :aria-pressed="photoOpsMode === 'basic'" :class="['px-3 py-1.5 text-xs font-semibold rounded-full border transition', photoOpsMode === 'basic' ? 'bg-elevated text-white border-subtle' : 'bg-canvas text-neutral-400 border-subtle hover:text-neutral-200']">Podstawowe</button>
-              <button type="button" data-testid="ops-mode-advanced" @click="setPhotoOpsMode('advanced')" :aria-pressed="photoOpsMode === 'advanced'" :class="['px-3 py-1.5 text-xs font-semibold rounded-full border transition', photoOpsMode === 'advanced' ? 'bg-elevated text-white border-subtle' : 'bg-canvas text-neutral-400 border-subtle hover:text-neutral-200']">Zaawansowane</button>
+              <button type="button" data-testid="ops-mode-advanced" @click="setPhotoOpsMode('advanced')" :aria-pressed="photoOpsMode === 'advanced'" :aria-busy="photoOpsCatalogLoading" title="Katalog operacji wczytuje się po kliknięciu — zdjęcie potrzebne dopiero do przeliczenia podglądu" :class="['px-3 py-1.5 text-xs font-semibold rounded-full border transition', photoOpsMode === 'advanced' ? 'bg-elevated text-white border-subtle' : 'bg-canvas text-neutral-400 border-subtle hover:text-neutral-200']">Zaawansowane</button>
             </div>
 
             <div v-if="studioMode !== 'radar' && photoOpsMode === 'advanced'" data-testid="ops-advanced-panel" class="space-y-2 rounded-xl border border-subtle bg-surface/60 p-3">
               <p class="text-[11px] leading-relaxed text-neutral-400">Te same operacje, które może składać agent — lista pochodzi z /api/photo/ops. Operacje geometrii (np. perspektywa) ustawia się pickerem przy kadrze.</p>
+              <p v-if="!uploadedImagePath && photoOpsCatalogLoaded" data-testid="ops-no-photo-hint" class="text-[11px] leading-relaxed text-amber-400">Katalog możesz przejrzeć już teraz — operacje zadziałają po wgraniu zdjęcia.</p>
+              <div v-if="photoOpsCatalogError && !photoOpsCatalogLoaded" data-testid="ops-catalog-error" class="flex flex-wrap items-center gap-2 text-[11px] text-red-400">
+                <span>Nie udało się wczytać katalogu operacji (/api/photo/ops).</span>
+                <button type="button" data-testid="ops-catalog-retry" @click="setPhotoOpsMode('advanced')" class="px-2 py-1 text-xs font-semibold rounded-lg bg-elevated hover:bg-subtle text-neutral-200 border border-subtle transition">Spróbuj ponownie</button>
+              </div>
               <div v-for="op in photoOpsCatalog" :key="op.id" class="rounded-lg border border-subtle p-2.5 space-y-2" :class="findOpsDraft(op.id)?.enabled ? 'bg-elevated/60' : 'opacity-60'">
                 <div class="flex items-start gap-2">
                   <input v-if="!isFramingOp(op.id)" type="checkbox" :data-testid="'op-toggle-' + op.id" v-model="findOpsDraft(op.id).enabled" class="mt-1">
@@ -1189,7 +1194,7 @@
                   </div>
                 </template>
               </div>
-              <p v-if="!photoOpsCatalog.length" class="text-xs text-neutral-400">Katalog operacji jest pusty.</p>
+              <p v-if="photoOpsCatalogLoaded && !photoOpsCatalog.length" class="text-xs text-neutral-400">Katalog operacji jest pusty.</p>
             </div>
 
             <!-- Radar template controls -->

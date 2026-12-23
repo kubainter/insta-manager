@@ -1821,6 +1821,8 @@ const app = createApp({
     const photoOpsCatalog = ref([]);
     const photoOpsCatalogLoaded = ref(false);
     const photoOpsCatalogLoading = ref(false);
+    const photoOpsCatalogError = ref(false);
+    let photoOpsCatalogPromise = null;
     const photoOpsMode = ref('basic');        // 'basic' | 'advanced'
     const photoOpsDraft = ref(null);          // null = compiled basic ops
     const perspectiveQuad = ref(null);        // null | [[x,y]×4] TL,TR,BR,BL normalized
@@ -1832,21 +1834,35 @@ const app = createApp({
 
     const PERSPECTIVE_LABELS = ['Lewy górny', 'Prawy górny', 'Prawy dolny', 'Lewy dolny'];
 
-    const loadPhotoOpsCatalog = async () => {
-      if (photoOpsCatalogLoaded.value || photoOpsCatalogLoading.value) return;
+    // Plan 061: the catalog is a static capability registry — it does not
+    // need an uploaded photo. Returns a shared promise resolving to whether
+    // the catalog is loaded, so concurrent callers (upload watch, mode click,
+    // retry) await the same request and failures are observable.
+    const loadPhotoOpsCatalog = () => {
+      if (photoOpsCatalogLoaded.value) return Promise.resolve(true);
+      if (photoOpsCatalogPromise) return photoOpsCatalogPromise;
       photoOpsCatalogLoading.value = true;
-      try {
-        const res = await apiFetch('/api/photo/ops');
-        if (res.ok) {
-          const data = await res.json();
-          photoOpsCatalog.value = Array.isArray(data.ops) ? data.ops : [];
-          photoOpsCatalogLoaded.value = true;
+      photoOpsCatalogError.value = false;
+      photoOpsCatalogPromise = (async () => {
+        try {
+          const res = await apiFetch('/api/photo/ops');
+          if (res.ok) {
+            const data = await res.json();
+            photoOpsCatalog.value = Array.isArray(data.ops) ? data.ops : [];
+            photoOpsCatalogLoaded.value = true;
+            return true;
+          }
+          photoOpsCatalogError.value = true;
+        } catch (err) {
+          console.error('Ops catalog error:', err);
+          photoOpsCatalogError.value = true;
+        } finally {
+          photoOpsCatalogLoading.value = false;
+          photoOpsCatalogPromise = null;
         }
-      } catch (err) {
-        console.error('Ops catalog error:', err);
-      } finally {
-        photoOpsCatalogLoading.value = false;
-      }
+        return false;
+      })();
+      return photoOpsCatalogPromise;
     };
 
     const opsCatalogById = computed(() =>
@@ -1899,18 +1915,27 @@ const app = createApp({
       }));
     };
 
-    const setPhotoOpsMode = (mode) => {
+    const setPhotoOpsMode = async (mode) => {
       if (mode === 'advanced') {
-        if (!photoOpsCatalogLoaded.value) {
-          showToast('Katalog operacji niedostępny — wgraj zdjęcie i spróbuj ponownie');
-          return;
-        }
+        // Plan 061: never a silent no-op. Attempt the catalog load on click
+        // even without a photo; if it fails the mode still switches and the
+        // panel shows an inline error with a retry button.
+        if (!photoOpsCatalogLoaded.value) await loadPhotoOpsCatalog();
         photoOpsMode.value = 'advanced';
-        if (!Array.isArray(photoOpsDraft.value)) seedOpsDraft();
+        if (photoOpsCatalogLoaded.value && !Array.isArray(photoOpsDraft.value)) seedOpsDraft();
       } else {
         photoOpsMode.value = 'basic';
       }
     };
+
+    // Plan 061: if the catalog arrives while the advanced panel is already
+    // open (click-to-load without a photo, or retry after a failure), seed
+    // the draft so the panel's v-model bindings hit real draft entries.
+    watch(photoOpsCatalogLoaded, (loaded) => {
+      if (loaded && photoOpsMode.value === 'advanced' && !Array.isArray(photoOpsDraft.value)) {
+        seedOpsDraft();
+      }
+    });
 
     const findOpsDraft = (opId) =>
       (photoOpsDraft.value || []).find(o => o.op === opId) || { op: opId, enabled: false, params: {} };
@@ -5915,6 +5940,7 @@ const app = createApp({
       photoOpsCatalog,
       photoOpsCatalogLoaded,
       photoOpsCatalogLoading,
+      photoOpsCatalogError,
       photoOpsMode,
       photoOpsDraft,
       opsCatalogById,
@@ -5927,6 +5953,7 @@ const app = createApp({
       opsParamWarn,
       opsParamJsonText,
       onOpsParamJson,
+      opsJsonErrors,
       perspectiveQuad,
       perspectiveMode,
       togglePerspectiveMode,
