@@ -1627,6 +1627,20 @@
                 <div v-if="preflightData.checked_at" data-testid="preflight-checked-at" class="text-[11px] font-mono text-neutral-400">
                   Sprawdzono: {{ formatDateTimeWithSeconds(preflightData.checked_at) }} · IG: {{ preflightData.ig_char_count ?? 0 }}/{{ preflightData.limits?.instagram_caption_max ?? 2200 }} zn. · Tagi: {{ preflightData.hashtag_count ?? 0 }}/{{ preflightData.limits?.hashtag_max ?? 5 }}
                 </div>
+                <ul v-if="(preflightData.checks || []).length" data-testid="preflight-checks" class="space-y-1 pt-1">
+                  <li
+                    v-for="check in preflightData.checks"
+                    :key="check.id"
+                    :data-testid="'preflight-check-' + check.id"
+                    class="flex flex-wrap items-start gap-1.5"
+                  >
+                    <span aria-hidden="true" :class="check.status === 'ok' ? 'text-emerald-400' : check.status === 'warn' ? 'text-amber-300' : check.status === 'error' ? 'text-red-400' : 'text-neutral-500'">
+                      {{ check.status === 'ok' ? '✓' : check.status === 'warn' ? '⚠' : check.status === 'error' ? '✕' : '—' }}
+                    </span>
+                    <span class="text-neutral-300 font-semibold shrink-0">{{ check.label }}:</span>
+                    <span class="break-words min-w-0" :class="check.status === 'error' ? 'text-red-300' : check.status === 'warn' ? 'text-amber-300' : 'text-neutral-400'">{{ check.detail }}</span>
+                  </li>
+                </ul>
                 <ul v-if="(preflightData.blocking_issues || []).length" class="list-disc pl-5 text-red-300 space-y-0.5">
                   <li v-for="(issue, idx) in preflightData.blocking_issues" :key="'blk-' + idx">{{ issue }}</li>
                 </ul>
@@ -2788,6 +2802,20 @@
                 <div v-if="preflightData.checked_at" data-testid="preflight-checked-at" class="text-[11px] font-mono text-neutral-400">
                   Sprawdzono: {{ formatDateTimeWithSeconds(preflightData.checked_at) }} · IG: {{ preflightData.ig_char_count ?? 0 }}/{{ preflightData.limits?.instagram_caption_max ?? 2200 }} zn. · Tagi: {{ preflightData.hashtag_count ?? 0 }}/{{ preflightData.limits?.hashtag_max ?? 5 }}
                 </div>
+                <ul v-if="(preflightData.checks || []).length" data-testid="preflight-checks" class="space-y-1 pt-1">
+                  <li
+                    v-for="check in preflightData.checks"
+                    :key="check.id"
+                    :data-testid="'preflight-check-' + check.id"
+                    class="flex flex-wrap items-start gap-1.5"
+                  >
+                    <span aria-hidden="true" :class="check.status === 'ok' ? 'text-emerald-400' : check.status === 'warn' ? 'text-amber-300' : check.status === 'error' ? 'text-red-400' : 'text-neutral-500'">
+                      {{ check.status === 'ok' ? '✓' : check.status === 'warn' ? '⚠' : check.status === 'error' ? '✕' : '—' }}
+                    </span>
+                    <span class="text-neutral-300 font-semibold shrink-0">{{ check.label }}:</span>
+                    <span class="break-words min-w-0" :class="check.status === 'error' ? 'text-red-300' : check.status === 'warn' ? 'text-amber-300' : 'text-neutral-400'">{{ check.detail }}</span>
+                  </li>
+                </ul>
                 <ul v-if="(preflightData.blocking_issues || []).length" class="list-disc pl-5 text-red-300 space-y-0.5">
                   <li v-for="(issue, idx) in preflightData.blocking_issues" :key="'blk-' + idx">{{ issue }}</li>
                 </ul>

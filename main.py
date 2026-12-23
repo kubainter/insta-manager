@@ -698,6 +698,80 @@ def _build_post_preflight(post: Post) -> Dict[str, Any]:
         warnings.append(f"Wariant Threads zawiera hashtagi ({threads_hashtag_count}) — profil używa ich tylko na IG.")
 
     warnings = _dedupe_messages(warnings)
+
+    targets = set(post.publish_targets or ["instagram"])
+    threads_only = targets == {"threads"}
+    effective_caption = (threads_caption or caption).strip() if threads_only else caption
+    caption_hashtag_count = threads_hashtag_count if threads_only else hashtag_count
+    checks: List[Dict[str, str]] = []
+
+    # media
+    media_items = media_report.get("items") or []
+    media_blocking = list(media_report.get("blocking_issues") or [])
+    if media_blocking or any(not item.get("ok") for item in media_items):
+        media_status = "error"
+        media_detail = "; ".join(media_blocking) or f"{sum(1 for i in media_items if not i.get('ok'))} plik(ów) z błędem"
+    elif media_report.get("warnings"):
+        media_status = "warn"
+        media_detail = "; ".join(media_report["warnings"])
+    elif not media_inputs and threads_only:
+        media_status = "ok"
+        media_detail = "Threads-only — media nie są wymagane"
+    elif not media_inputs:
+        media_status = "error"
+        media_detail = "Brak mediów"
+    else:
+        media_status = "ok"
+        media_detail = f"{len(media_items)} plik(ów) OK"
+    checks.append({"id": "media", "label": "Media", "status": media_status, "detail": media_detail})
+
+    # caption (IG text; for threads-only validate_publishable uses threads_caption)
+    caption_issues: List[str] = []
+    if not effective_caption:
+        caption_issues.append("Brak treści podpisu")
+    if len(effective_caption) > IG_CAPTION_MAX_CHARS:
+        caption_issues.append(f"Przekracza {IG_CAPTION_MAX_CHARS} znaków")
+    if not threads_only and hashtag_count > IG_HASHTAG_MAX:
+        caption_issues.append(f"Za dużo hashtagów ({hashtag_count}/{IG_HASHTAG_MAX})")
+    checks.append({
+        "id": "caption",
+        "label": "Opis IG",
+        "status": "error" if caption_issues else "ok",
+        "detail": "; ".join(caption_issues) if caption_issues else f"{len(effective_caption)}/{IG_CAPTION_MAX_CHARS} zn. · {caption_hashtag_count}/{IG_HASHTAG_MAX} hashtagów",
+    })
+
+    # threads
+    if "threads" not in targets and not threads_only:
+        threads_check = {"id": "threads", "label": "Wariant Threads", "status": "skip", "detail": "Threads nie jest celem publikacji"}
+    else:
+        threads_issues = []
+        if not threads_caption:
+            threads_issues.append("Brak wariantu Threads")
+        if threads_caption and len(threads_caption) > THREADS_MAX_CHARS:
+            threads_issues.append(f"Przekracza {THREADS_MAX_CHARS} znaków")
+        if threads_hashtag_count:
+            threads_issues.append(f"Zawiera hashtagi ({threads_hashtag_count})")
+        if not threads_issues:
+            threads_status = "ok"
+            threads_detail = f"{len(threads_caption)}/{THREADS_MAX_CHARS} zn. · bez hashtagów"
+        elif threads_caption and len(threads_caption) > THREADS_MAX_CHARS:
+            threads_status = "error"
+            threads_detail = "; ".join(threads_issues)
+        else:
+            threads_status = "warn"
+            threads_detail = "; ".join(threads_issues)
+        threads_check = {"id": "threads", "label": "Wariant Threads", "status": threads_status, "detail": threads_detail}
+    checks.append(threads_check)
+
+    # publisher
+    if not publisher_info.get("checked"):
+        publisher_check = {"id": "publisher", "label": "Handle wydawcy", "status": "skip", "detail": "Brak wydawcy z listy / brak zweryfikowanego handle"}
+    elif publisher_info.get("mentioned"):
+        publisher_check = {"id": "publisher", "label": "Handle wydawcy", "status": "ok", "detail": f"{publisher_info['ig_handle']} w opisie"}
+    else:
+        publisher_check = {"id": "publisher", "label": "Handle wydawcy", "status": "warn", "detail": f"{publisher_info['ig_handle']} nie występuje w opisie"}
+    checks.append(publisher_check)
+
     return {
         "post_id": post.id,
         "ok": not blocking_issues,
@@ -725,6 +799,14 @@ def _build_post_preflight(post: Post) -> Dict[str, Any]:
         },
         "publisher": publisher_info,
         "publisher_handle_missing": bool(publisher_info.get("missing")),
+        "checks": checks,
+        "threads": {
+            "in_targets": "threads" in targets,
+            "threads_only": threads_only,
+            "has_caption": bool(threads_caption),
+            "char_count": len(threads_caption),
+            "hashtag_count": threads_hashtag_count,
+        },
         "is_approved": post.is_approved,
         "is_test": post.is_test,
         "checked_at": utc_now_iso(),
