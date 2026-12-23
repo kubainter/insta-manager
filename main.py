@@ -998,7 +998,24 @@ def api_update_card(
     else:
         post = get_post_by_card_id(card_id) or post
 
+    # Plan 072: publish targets follow the card's media_format — preflight and
+    # publishing read post.publish_targets, not card.media_format. Only sync
+    # when media_format is explicitly part of the update payload.
+    publish_targets_synced = False
+    if "media_format" in update_data and card and post:
+        targets = list(post.publish_targets or ["instagram"])
+        if card.media_format == "threads_only":
+            if targets != ["threads"]:
+                post = update_post(post.id, PostUpdate(publish_targets=["threads"])) or post
+                publish_targets_synced = True
+        elif set(targets) == {"threads"}:
+            # Explicit multi-target selections are left untouched.
+            post = update_post(post.id, PostUpdate(publish_targets=["instagram"])) or post
+            publish_targets_synced = True
+
     changed_fields = ["card_status" if key == "status" else key for key in update_data.keys()]
+    if publish_targets_synced and "publish_targets" not in changed_fields:
+        changed_fields.append("publish_targets")
     if card.status != existing.status and "card_status" not in changed_fields:
         changed_fields.append("card_status")
     action = "stage_moved" if "card_status" in changed_fields else "card_updated"
