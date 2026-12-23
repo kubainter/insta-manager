@@ -851,6 +851,7 @@ class LLMCopywriter(LLMCopywriterContract):
                 flagged_phrases=[],
                 diversity_warnings=diversity_warnings,
                 max_hook_similarity=max_hook_similarity,
+                degraded=True,
             )
 
     async def compose_caption(
@@ -878,6 +879,7 @@ class LLMCopywriter(LLMCopywriterContract):
         core_game = self._to_core_game(game)
         body_text = ""
         threads_text: Optional[str] = None
+        degraded = False
 
         publisher_prompt = "(brak — nie wymyślaj @handle)"
         if publisher_ig_handle:
@@ -917,6 +919,7 @@ class LLMCopywriter(LLMCopywriterContract):
         except Exception as e:
             logger.warning(f"LLM caption composition failed ({e}); using deterministic fallback")
             self._last_provider = "template-fallback"
+            degraded = True
             hashtags = self.fallback.generate_hashtags(game=core_game, publisher_tag=publisher_ig_handle)
             body_lines = [hook] if clean_notes in hook else [hook, "", clean_notes]
             if publisher_ig_handle:
@@ -946,6 +949,7 @@ class LLMCopywriter(LLMCopywriterContract):
             threads_text=threads_text,
             word_count=len(full_caption.split()),
             char_count=len(full_caption),
+            degraded=degraded,
         )
 
     THREADS_LIMIT = 500

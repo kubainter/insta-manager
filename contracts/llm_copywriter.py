@@ -50,6 +50,7 @@ class HookGenerationResult(BaseModel):
     flagged_phrases: List[str] = Field(default_factory=list)
     diversity_warnings: List[str] = Field(default_factory=list)
     max_hook_similarity: float = 0.0
+    degraded: bool = False
 
 
 class RefinedCaptionResult(BaseModel):
@@ -61,6 +62,7 @@ class RefinedCaptionResult(BaseModel):
     threads_text: Optional[str] = None  # ≤500-char Threads rewrite (hashtag-free)
     word_count: int
     char_count: int
+    degraded: bool = False
 
 
 class LLMCopywriterContract(ABC):
