@@ -166,6 +166,7 @@ from services.auth import (
     login_rate_limiter,
     maybe_alert_agent_login,
     mint_session_cookie,
+    release_agent_llm_quota,
     require_admin,
     resolve_request_actor,
     set_agent_access_enabled,
@@ -4403,6 +4404,38 @@ class GenerateHooksPayload(BaseModel):
     game_ref: Optional[Dict[str, Any]] = None
     content_angle: Optional[ContentAngle] = None
     versus_game_ref: Optional[Dict[str, Any]] = None
+    post_id: Optional[str] = None
+
+
+def _record_generation_status(
+    post_id: Optional[str],
+    actor: ActorContext,
+    *,
+    error: Optional[str],
+) -> None:
+    """Stores the last copy-generation error on the post (plan 071 attention bar)."""
+    if not post_id:
+        return
+    post = get_post(post_id)
+    if not post:
+        return
+    if actor.role == "agent":
+        card = get_card(post.kanban_card_id)
+        if (
+            not card
+            or card.status not in AGENT_ALLOWED_STAGES
+            or post.is_approved
+            or post.scheduled_for is not None
+        ):
+            return
+    insights = dict(post.insights or {})
+    if error:
+        insights["last_generation_error"] = str(error)[:300]
+        insights["last_generation_error_at"] = utc_now_iso()
+    else:
+        insights.pop("last_generation_error", None)
+        insights.pop("last_generation_error_at", None)
+    update_post(post_id, PostUpdate(insights=insights))
 
 
 @app.post("/api/copy/hooks")
@@ -4415,7 +4448,8 @@ async def api_copy_hooks(
     valid, message = copy_engine.validate_notes(payload.notes)
     if not valid:
         raise HTTPException(status_code=400, detail=message or "Notatki nie przeszły walidacji")
-    check_agent_llm_quota(actor)
+    quota = check_agent_llm_quota(actor)
+    reservation = quota.get("reservation")
     game = get_board_game(payload.game_id) if payload.game_id else None
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
     versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
@@ -4430,6 +4464,14 @@ async def api_copy_hooks(
                 game_memory=game_memory,
             )
         )
+        degraded = bool(getattr(result, "degraded", False))
+        generation_error: Optional[str] = None
+        if degraded:
+            # No provider answered — the template produced the hooks, so the
+            # consumed slot is refunded.
+            release_agent_llm_quota(actor, reservation)
+            generation_error = "LLM niedostępny — hooki z szablonu (quota zwrócona)"
+        _record_generation_status(payload.post_id, actor, error=generation_error)
         return {
             "hooks": result.hooks,
             "engine": llm_copywriter.provider_name,
@@ -4437,9 +4479,23 @@ async def api_copy_hooks(
             "flagged_phrases": result.flagged_phrases,
             "diversity_warnings": getattr(result, "diversity_warnings", []),
             "max_hook_similarity": getattr(result, "max_hook_similarity", 0.0),
+            "degraded": degraded,
+            "generation_error": generation_error,
         }
     except ValueError as e:
+        # Reached only after quota consumption (the pre-validation path raised
+        # above), so a ValueError here means no provider answered.
+        release_agent_llm_quota(actor, reservation)
+        _record_generation_status(payload.post_id, actor, error=str(e))
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Copy hooks generation failed")
+        release_agent_llm_quota(actor, reservation)
+        _record_generation_status(payload.post_id, actor, error=f"Błąd generowania hooków: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="Generowanie hooków jest chwilowo niedostępne — spróbuj ponownie.",
+        )
 
 
 class ComposePostPayload(BaseModel):
@@ -4452,6 +4508,7 @@ class ComposePostPayload(BaseModel):
     with_threads: bool = True
     content_angle: Optional[ContentAngle] = None
     versus_game_ref: Optional[Dict[str, Any]] = None
+    post_id: Optional[str] = None
 
 
 @app.post("/api/copy/compose")
@@ -4464,7 +4521,8 @@ async def api_copy_compose(
     valid, message = copy_engine.validate_notes(payload.notes)
     if not valid:
         raise HTTPException(status_code=400, detail=message or "Notatki nie przeszły walidacji")
-    check_agent_llm_quota(actor)
+    quota = check_agent_llm_quota(actor)
+    reservation = quota.get("reservation")
     game = get_board_game(payload.game_id) if payload.game_id else None
     game_ctx = await _enrich_copy_context(_game_to_context(game) or _ref_to_context(payload.game_ref))
     versus_ctx = await _enrich_copy_context(_ref_to_context(payload.versus_game_ref))
@@ -4508,6 +4566,15 @@ async def api_copy_compose(
         # trim of the composed caption) — no second provider round-trip.
         threads_caption = result.threads_text if payload.with_threads else None
 
+        degraded = bool(getattr(result, "degraded", False))
+        generation_error: Optional[str] = None
+        if degraded:
+            # No provider answered — the template produced the caption, so the
+            # consumed slot is refunded.
+            release_agent_llm_quota(actor, reservation)
+            generation_error = "LLM niedostępny — caption z szablonu (quota zwrócona)"
+        _record_generation_status(payload.post_id, actor, error=generation_error)
+
         return {
             "hook_type": payload.hook_variant,
             "hook": result.hook,
@@ -4519,9 +4586,23 @@ async def api_copy_compose(
             "persona_version": persona_version,
             "copy_engine": llm_copywriter.provider_name,
             "publisher_tag": result.publisher_tag,
+            "degraded": degraded,
+            "generation_error": generation_error,
         }
     except ValueError as e:
+        # Reached only after quota consumption (the pre-validation path raised
+        # above), so a ValueError here means no provider answered.
+        release_agent_llm_quota(actor, reservation)
+        _record_generation_status(payload.post_id, actor, error=str(e))
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Copy caption composition failed")
+        release_agent_llm_quota(actor, reservation)
+        _record_generation_status(payload.post_id, actor, error=f"Błąd składania captiona: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="Składanie captiona jest chwilowo niedostępne — spróbuj ponownie.",
+        )
 
 
 class SanitizePayload(BaseModel):

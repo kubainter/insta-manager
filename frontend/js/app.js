@@ -2962,6 +2962,7 @@ const app = createApp({
       // Save draft notes
       await saveNotesToActiveCard();
       try {
+        const postId = await getActivePostId();
         const res = await apiFetch('/api/copy/hooks', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2971,6 +2972,7 @@ const app = createApp({
             game_ref: copyGameRef.value,
             content_angle: contentAngle.value || null,
             versus_game_ref: versusGame.value,
+            post_id: postId,
           }),
         });
         if (!res.ok) {
@@ -2986,11 +2988,15 @@ const app = createApp({
         if (data.engine) {
           copyEngineStatus.value = { ...copyEngineStatus.value, engine: data.engine };
         }
+        if (data.degraded) {
+          showToast(data.generation_error || 'LLM niedostępny — użyto szablonu, quota zwrócona');
+        }
         // Hooks are proposals only — a stale staged caption from an earlier
         // run no longer matches the current hook set.
         clearPendingCaptionProposal();
       } catch (err) {
         console.error('Error generating hooks:', err);
+        showToast('Błąd generowania hooków: ' + (err?.message || 'brak połączenia'));
       } finally {
         stopGenerationPhase();
         isGeneratingHooks.value = false;
@@ -3029,6 +3035,7 @@ const app = createApp({
             with_threads: true,
             content_angle: contentAngle.value || null,
             versus_game_ref: versusGame.value,
+            post_id: await getActivePostId(),
           }),
         });
         if (res.ok) {
@@ -3048,12 +3055,16 @@ const app = createApp({
           if (data.engine) {
             copyEngineStatus.value = { ...copyEngineStatus.value, engine: data.engine };
           }
+          if (data.degraded) {
+            showToast(data.generation_error || 'LLM niedostępny — caption z szablonu, quota zwrócona');
+          }
         } else {
           const errData = await res.json().catch(() => ({}));
           showToast(`Składanie captiona: ${errData.detail || 'błąd'}`);
         }
       } catch (err) {
         console.error('Error composing caption:', err);
+        showToast('Błąd składania captiona: ' + (err?.message || 'brak połączenia'));
       } finally {
         stopGenerationPhase();
         isComposingCaption.value = false;
