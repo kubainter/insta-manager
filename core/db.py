@@ -307,6 +307,9 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         for col in ("content_angle", "angle_ref", "media_format", "recommended_format", "graphic_hook"):
             if col not in card_cols:
                 conn.execute(f"ALTER TABLE kanban_cards ADD COLUMN {col} TEXT")
+        for col in ("rejection_reason", "rejection_note", "rejected_at", "rejected_by"):
+            if col not in card_cols:
+                conn.execute(f"ALTER TABLE kanban_cards ADD COLUMN {col} TEXT")
 
         post_cols = {
             row["name"]
@@ -624,6 +627,46 @@ def delete_card(card_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
     with db_session(db_path) as conn:
         cur = conn.execute("DELETE FROM kanban_cards WHERE id = ?", (card_id,))
         return cur.rowcount > 0
+
+
+def reject_card(
+    card_id: str,
+    reason: str,
+    note: Optional[str],
+    actor_role: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> Optional[KanbanCard]:
+    """Plan 070: moves a card into the rejected lane (stored as 'archived')."""
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE kanban_cards SET status = 'archived', rejection_reason = ?, "
+            "rejection_note = ?, rejected_at = ?, rejected_by = ?, updated_at = ? "
+            "WHERE id = ? AND status != 'published'",
+            (reason, note, now, actor_role, now, card_id),
+        )
+        if cur.rowcount == 0:
+            return None
+    return get_card(card_id, db_path)
+
+
+def restore_rejected_card(card_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> Optional[KanbanCard]:
+    """Plan 070: returns a rejected card to 'ideas' and clears rejection metadata."""
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT coalesce(MAX(column_order), -1) + 1 AS next_order "
+            "FROM kanban_cards WHERE status = 'ideas'"
+        ).fetchone()
+        next_order = int(row["next_order"]) if row else 0
+        cur = conn.execute(
+            "UPDATE kanban_cards SET status = 'ideas', column_order = ?, "
+            "rejection_reason = NULL, rejection_note = NULL, rejected_at = NULL, "
+            "rejected_by = NULL, updated_at = ? WHERE id = ? AND status = 'archived'",
+            (next_order, utc_now_iso(), card_id),
+        )
+        if cur.rowcount == 0:
+            return None
+    return get_card(card_id, db_path)
 
 
 def move_card(card_id: str, new_status: KanbanStatus, new_order: int, db_path: Path | str = DEFAULT_DB_PATH) -> Optional[KanbanCard]:

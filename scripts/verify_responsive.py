@@ -310,7 +310,7 @@ TAB_EVAL_JS = """
 """
 
 MOBILE_TAB_IDS: tuple[str, ...] = ("kanban", "photo", "copy", "shelf", "candidates", "forum", "export")
-MOBILE_KANBAN_STAGES: tuple[str, ...] = ("ideas", "preparing", "studio", "approved", "scheduled", "published")
+MOBILE_KANBAN_STAGES: tuple[str, ...] = ("ideas", "preparing", "studio", "approved", "scheduled", "published", "archived")
 
 
 async def visible_kanban_columns(page) -> list[str]:
@@ -354,7 +354,7 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
             f"[{status}] mobile tab {tab:<10} | w={res['scrollW']}/{res['clientW']} | {summary}"
         )
 
-    # Pipeline on a phone: one stage column at a time, 6-button stage strip
+    # Pipeline on a phone: one stage column at a time, 7-button stage strip
     await page.click("#tab-kanban")
     await page.wait_for_timeout(300)
     stage_issues: list[str] = []
@@ -380,7 +380,7 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
     if stage_issues:
         failures.append("mobile kanban stages: " + "; ".join(stage_issues))
     print(
-        f"[{status}] mobile stages      | 1 column + 6 stage tabs | "
+        f"[{status}] mobile stages      | 1 column + 7 stage tabs | "
         f"{'ok' if not stage_issues else '; '.join(stage_issues)}"
     )
 

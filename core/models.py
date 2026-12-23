@@ -128,6 +128,12 @@ class KanbanCard(BaseModel):
     graphic_hook: Optional[str] = Field(default=None, max_length=220)
     scheduled_for: Optional[str] = None
     postpone_count: int = 0
+    # Plan 070: rejected cards are stored as status='archived' with a reason
+    # so the pipeline keeps a trace instead of a hard delete.
+    rejection_reason: Optional[str] = None
+    rejection_note: Optional[str] = None
+    rejected_at: Optional[str] = None
+    rejected_by: Optional[str] = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -189,6 +195,11 @@ class KanbanCardUpdate(BaseModel):
         if v is not None and not v.strip():
             raise ValueError("Card title cannot be empty or whitespace only")
         return v.strip() if v is not None else None
+
+
+class RejectCardPayload(BaseModel):
+    reason: RejectionReason
+    note: Optional[str] = Field(default=None, max_length=500)
 
 
 class Post(BaseModel):
