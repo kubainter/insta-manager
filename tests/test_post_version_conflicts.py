@@ -161,6 +161,53 @@ def test_same_value_text_write_does_not_increment_version(client):
         client.delete(f"/api/kanban/{card['id']}")
 
 
+def test_threads_caption_requires_base_version_and_reports_conflict(client):
+    """Plan 059: the manually edited Threads variant rides the same lock."""
+    card = _create_card(client, title="Threads variant version test card")
+    post_id = card["post"]["id"]
+    try:
+        base = _base_version(client, post_id)
+        missing = client.put(
+            f"/api/posts/{post_id}",
+            json={"threads_caption": "Ręczny wariant Threads"},
+        )
+        assert missing.status_code == 409
+        assert missing.json()["detail"]["code"] == "caption_base_version_required"
+        assert _current_post(client, post_id)["threads_caption"] is None
+
+        first = client.put(
+            f"/api/posts/{post_id}",
+            json={"threads_caption": "Ręczny wariant Threads", "base_caption_version": base},
+        )
+        assert first.status_code == 200
+        assert first.json()["threads_caption"] == "Ręczny wariant Threads"
+        assert first.json()["caption_version"] == base + 1
+
+        second = client.put(
+            f"/api/posts/{post_id}",
+            json={
+                "threads_caption": "Wariant z drugiej sesji",
+                "base_caption_version": first.json()["caption_version"],
+            },
+        )
+        assert second.status_code == 200
+        second_version = second.json()["caption_version"]
+        assert second_version == base + 2
+
+        stale = client.put(
+            f"/api/posts/{post_id}",
+            json={"threads_caption": "Nieaktualny wariant", "base_caption_version": base},
+        )
+        assert stale.status_code == 409
+        conflict = stale.json()["detail"]
+        assert conflict["code"] == "caption_version_conflict"
+        assert conflict["current_threads_caption"] == "Wariant z drugiej sesji"
+        assert conflict["current_caption_version"] == second_version
+        assert _current_post(client, post_id)["threads_caption"] == "Wariant z drugiej sesji"
+    finally:
+        client.delete(f"/api/kanban/{card['id']}")
+
+
 def test_conflict_audit_preserves_previous_caption(client):
     card = _create_card(client)
     post_id = card["post"]["id"]

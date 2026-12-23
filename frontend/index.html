@@ -2531,7 +2531,7 @@
                   <p class="text-neutral-300 leading-relaxed">
                     Treść zmieniła się w innej sesji. Porównaj wersje, skopiuj swoją treść albo świadomie nadpisz serwer.
                   </p>
-                  <div>
+                  <div v-if="!captionConflict.threadsOnly">
                     <div class="text-[11px] font-semibold text-neutral-400 mb-1">Wersja na serwerze</div>
                     <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.remoteCaption }}</pre>
                   </div>
@@ -2539,14 +2539,25 @@
                     <div class="text-[11px] font-semibold text-neutral-400 mb-1">Próba zapisu</div>
                     <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.attemptedCaption }}</pre>
                   </div>
-                  <div v-if="captionConflict.localCaption && captionConflict.localCaption !== captionConflict.attemptedCaption">
+                  <div v-if="!captionConflict.threadsOnly && captionConflict.localCaption && captionConflict.localCaption !== captionConflict.attemptedCaption">
                     <div class="text-[11px] font-semibold text-neutral-400 mb-1">Twoja nieszapisana wersja</div>
                     <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.localCaption }}</pre>
                   </div>
-                  <div v-if="!captionConflict.attemptedCaption && captionConflict.localCaption">
+                  <div v-if="!captionConflict.threadsOnly && !captionConflict.attemptedCaption && captionConflict.localCaption">
                     <div class="text-[11px] font-semibold text-neutral-400 mb-1">Twoja nieszapisana wersja</div>
                     <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.localCaption }}</pre>
                   </div>
+                  <!-- Plan 059: threads-only conflict — compare the Threads variant -->
+                  <template v-if="captionConflict.threadsOnly">
+                    <div data-testid="caption-conflict-threads-server">
+                      <div class="text-[11px] font-semibold text-neutral-400 mb-1">Wariant Threads na serwerze</div>
+                      <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.remoteThreadsCaption || '(brak wariantu Threads)' }}</pre>
+                    </div>
+                    <div v-if="captionConflict.attemptedThreadsCaption">
+                      <div class="text-[11px] font-semibold text-neutral-400 mb-1">Próba zapisu (Threads)</div>
+                      <pre class="whitespace-pre-wrap max-h-32 overflow-y-auto custom-scrollbar bg-canvas border border-subtle rounded-lg p-2 text-neutral-200 font-sans">{{ captionConflict.attemptedThreadsCaption }}</pre>
+                    </div>
+                  </template>
                   <div class="flex flex-wrap gap-1.5 pt-1">
                     <button
                       type="button"
@@ -2591,12 +2602,24 @@
                   ></textarea>
                 </div>
 
-                <!-- Threads variant (≤500 chars, hashtag-free) -->
-                <div v-if="threadsCaption" class="pt-2 border-t border-subtle">
-                  <label class="block text-xs text-neutral-400 mb-1">
-                    Wariant Threads ({{ threadsCaption.length }}/500):
+                <!-- Threads variant (≤500 chars, hashtag-free) — editable + autosaved (plan 059).
+                     Shown for any active card with a post, NOT gated on an existing
+                     threads_caption, so the operator can write it by hand even on an
+                     IG-only card. -->
+                <div v-if="activeKanbanCard && activeKanbanCard.post" class="pt-2 border-t border-subtle">
+                  <label class="block text-xs text-neutral-400 mb-1" for="threads-caption">
+                    Wariant Threads (<span data-testid="threads-caption-counter" :class="threadsCaption.length > 500 ? 'text-red-400 font-semibold' : ''">{{ threadsCaption.length }}</span>/500):
                   </label>
-                  <div class="text-xs text-neutral-300 whitespace-pre-line leading-relaxed bg-canvas rounded-lg p-2.5 font-sans">{{ threadsCaption }}</div>
+                  <textarea
+                    id="threads-caption"
+                    data-testid="threads-caption-input"
+                    v-model="threadsCaption"
+                    @input="onThreadsInput"
+                    @blur="saveThreadsToActiveCard"
+                    rows="3"
+                    placeholder="Krótki wariant na Threads (≤500 znaków, bez hashtagów)..."
+                    class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2 focus:border-ig-bright focus:outline-none font-sans leading-relaxed custom-scrollbar"
+                  ></textarea>
                 </div>
 
                 <!-- First comment (optional — clickable link lives here, not in caption) -->
