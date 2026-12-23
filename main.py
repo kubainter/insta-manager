@@ -128,6 +128,7 @@ from core.models import (
     CandidateDecision,
     ContentAngle,
     ContentCandidate,
+    DuplicateCardPayload,
     EvidenceItem,
     HookVariant,
     KanbanCard,
@@ -1037,30 +1038,52 @@ def api_duplicate_card(
     card_id: str,
     request: Request,
     actor: ActorContext = Depends(resolve_request_actor),
+    payload: Optional[DuplicateCardPayload] = None,
 ):
     """Clones a card's working draft into a fresh IDEA card (no media,
-    no approval, no schedule, no publish state)."""
+    no approval, no schedule, no publish state). Optional body
+    {"mode": "draft" | "radar"} — "radar" clones as a template_radar photo
+    draft (Plan 072)."""
     source = get_card(card_id)
     if not source:
         raise HTTPException(status_code=404, detail="Card not found")
+
+    mode = payload.mode if payload else "draft"
+    # The draft mode keeps the legacy empty hash; radar gets its own hash so
+    # an Idempotency-Key used for a draft cannot silently replay a radar copy.
+    payload_hash = "" if mode == "draft" else "radar"
 
     idem_key = _extract_idempotency_key(request)
     scope_key = None
     if idem_key:
         scope_key = (actor.role, f"POST:/api/kanban/{card_id}/duplicate", idem_key)
-        cached = idempotency_store.lookup(scope_key, "")
+        cached = idempotency_store.lookup(scope_key, payload_hash)
         if cached is not None:
             return JSONResponse(cached, headers={"X-Idempotent-Replay": "true"})
 
-    new_card = create_card(
-        KanbanCardCreate(
-            title=f"{source.title} (kopia)",
-            status="ideas",
-            board_game_id=source.board_game_id,
-            content_angle=source.content_angle,
-            angle_ref=source.angle_ref,
+    if mode == "radar":
+        new_card = create_card(
+            KanbanCardCreate(
+                title=f"{source.title} (Radar)",
+                status="ideas",
+                board_game_id=source.board_game_id,
+                content_angle=source.content_angle,
+                angle_ref=source.angle_ref,
+                media_format="template_radar",
+                recommended_format="photo",
+                graphic_hook=source.graphic_hook,
+            )
         )
-    )
+    else:
+        new_card = create_card(
+            KanbanCardCreate(
+                title=f"{source.title} (kopia)",
+                status="ideas",
+                board_game_id=source.board_game_id,
+                content_angle=source.content_angle,
+                angle_ref=source.angle_ref,
+            )
+        )
 
     source_post = get_post_by_card_id(card_id)
     new_post = create_post(PostCreate(kanban_card_id=new_card.id, platform="instagram"))
@@ -1089,7 +1112,7 @@ def api_duplicate_card(
     )
     result = card_to_full_dict(new_card)
     if scope_key is not None:
-        idempotency_store.store(scope_key, "", result)
+        idempotency_store.store(scope_key, payload_hash, result)
     return result
 
 
