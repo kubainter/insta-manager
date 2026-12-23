@@ -102,18 +102,22 @@ def strip_metadata_clauses(text: str) -> str:
         return out
 
     # Collapse leftover punctuation, empty parens, and whitespace only around removed clauses.
-    out = re.sub(r"\(\s*(?:z\s*)?\)", " ", out)
-    out = re.sub(r"[ \t]{2,}", " ", out)
-    out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out)
-    out = re.sub(r",\s*,+", ",", out)
-    out = re.sub(r",\s*\.", ".", out)
-    out = re.sub(r"\.\s*,", ".", out)
-    out = re.sub(r"\.\s+\.", ".", out)
+    # Normalize tabs/runs of spaces first and trim lines with str methods to stay strictly O(n)
+    # (avoids CodeQL py/polynomial-redos on repeated '\t').
+    out = re.sub(r"[ \t]+", " ", out)
+    out = re.sub(r"\( ?z? ?\)", " ", out)
+    out = re.sub(r" ([.,;:!?])", r"\1", out)
+    out = re.sub(r",(?: ?,)+", ",", out)
+    out = re.sub(r", ?\.", ".", out)
+    out = re.sub(r"\. ?,", ".", out)
+    out = re.sub(r"\. +\.", ".", out)
     out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
-    out = re.sub(r";\s*;+", ";", out)
-    out = re.sub(r"(?m)^[\s,.;:–—]+", "", out)
-    out = re.sub(r"(?m)[\s,;–—]+$", "", out)
-    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r";(?: ?;)+", ";", out)
+    out = "\n".join(
+        line.lstrip(" ,.;:–—").rstrip(" ,;–—")
+        for line in out.splitlines()
+    )
+    out = re.sub(r" {2,}", " ", out)
     out = re.sub(r"\n{3,}", "\n\n", out).strip()
     if out in {".", ",", ";", ":"}:
         return ""
