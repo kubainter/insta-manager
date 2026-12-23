@@ -2106,9 +2106,28 @@
           </div>
         </div>
 
+        <!-- Plan 062: operator-side "no approved brief" indicator — admin-only,
+             hidden as soon as an approved brief exists -->
+        <div
+          v-if="briefMissingBanner"
+          data-testid="brief-missing-banner"
+          role="status"
+          class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300"
+        >
+          <span>Brak zatwierdzonego briefu dla aktywnej persony — agent pisze bez persony.</span>
+          <button
+            type="button"
+            data-testid="brief-missing-banner-link"
+            @click="scrollToBriefConsole"
+            class="px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold transition"
+          >
+            Przejdź do konsoli briefu
+          </button>
+        </div>
+
         <!-- Agent brief console (Plan 044) — admin-only lifecycle of the
              minimized operator-approved projection the agent receives -->
-        <div v-if="!isAgent" class="bg-surface border border-subtle rounded-2xl p-5 space-y-3 border-l-2 border-l-violet-400/60">
+        <div v-if="!isAgent" id="agent-brief-console" class="bg-surface border border-subtle rounded-2xl p-5 space-y-3 border-l-2 border-l-violet-400/60">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <h3 class="text-sm font-semibold text-white">Agent brief — zatwierdzona projekcja persony</h3>
             <span

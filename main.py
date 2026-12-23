@@ -2963,6 +2963,13 @@ def api_persona_import_legacy(_admin_actor: ActorContext = Depends(require_admin
 
 # ---------- Plan 030: minimized operator-approved agent persona brief ----------
 
+# Plan 062: additive discoverability hint returned with `{"exists": false}` so
+# an agent reading the endpoint knows WHY it is empty and who owns the fix.
+AGENT_BRIEF_MISSING_HINT = (
+    "Brak zatwierdzonego briefu persony — operator musi go wygenerować "
+    "i zatwierdzić w konsoli Persony."
+)
+
 
 def _brief_response_payload(brief_row, stale: bool) -> dict:
     """Agent-facing payload: brief content minus internal `_`-prefixed keys.
@@ -3015,7 +3022,7 @@ def api_persona_agent_brief(
             client_ip=get_client_ip(request),
             metadata={"persona_version_no": None, "stale": False, "result": "not_found"},
         )
-        return {"exists": False}
+        return {"exists": False, "hint": AGENT_BRIEF_MISSING_HINT}
 
     append_security_audit_event(
         actor_role=actor.role,

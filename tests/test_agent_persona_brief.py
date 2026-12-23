@@ -225,10 +225,13 @@ def test_unauthenticated_and_kill_switch(public_mode):
 def test_no_approved_brief_fallback_states(public_mode):
     agent = _agent_client()
 
-    # no briefs at all -> exists:false
+    # no briefs at all -> exists:false (+ additive discoverability hint)
     res = agent.get("/api/persona/agent-brief")
     assert res.status_code == 200
-    assert res.json() == {"exists": False}
+    body = res.json()
+    assert body["exists"] is False
+    assert body["hint"] == main.AGENT_BRIEF_MISSING_HINT
+    assert set(body) == {"exists", "hint"}
 
     # approved brief only for an older version -> stale:true
     v1 = create_persona_version(dict(_FULL_PROFILE), source_type="import", status="active")
@@ -503,3 +506,39 @@ def test_envelope_reserved_keys_stripped_defensively(public_mode):
     assert body["persona_version_no"] == version.version_no
     assert body["brief_version"] == draft.id[:12]
     assert body["brief_version"] != "forged"
+
+
+# ---------- Plan 062: discoverability hint on the empty response ----------
+
+
+def test_no_brief_hint_payload_and_audit_unchanged(public_mode):
+    """The additive `hint` explains the empty payload without changing the
+    audit event or the approved-brief response shape."""
+    agent = _agent_client()
+
+    res = agent.get("/api/persona/agent-brief")
+    assert res.status_code == 200
+    body = res.json()
+    assert body == {
+        "exists": False,
+        "hint": main.AGENT_BRIEF_MISSING_HINT,
+    }
+    assert "operator" in body["hint"]
+
+    # audit event is unchanged: still a not_found persona_brief_read
+    events = list_security_audit_events(action="persona_brief_read")
+    assert len(events) == 1
+    event = events[0]
+    assert event.actor_role == "agent"
+    assert event.object_type == "persona_brief"
+    assert event.object_ref is None
+    assert event.metadata["result"] == "not_found"
+    assert event.metadata["stale"] is False
+
+    # once an approved brief exists the hint disappears
+    _seed_active_with_approved_brief()
+    res = agent.get("/api/persona/agent-brief")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["exists"] is True
+    assert "hint" not in body

@@ -4136,6 +4136,20 @@ const app = createApp({
       personaVersions.value.length === 0 ||
       briefActionError.value.includes('No active persona version')
     );
+    // Plan 062: operator-side discoverability — an active persona without any
+    // approved brief means the agent reads `{"exists": false}` and writes
+    // without a persona. Hidden as soon as an approved brief exists.
+    const briefMissingBanner = computed(() =>
+      !isAgent.value &&
+      !!activePersonaVersionNo.value &&
+      !activeBrief.value
+    );
+    const scrollToBriefConsole = () => {
+      const consoleEl = document.getElementById('agent-brief-console');
+      if (consoleEl) consoleEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const generateBtn = document.querySelector('[data-testid="brief-generate-btn"]');
+      if (generateBtn) generateBtn.focus({ preventScroll: true });
+    };
 
     const generateBriefDraft = async () => {
       briefActionError.value = '';
@@ -5713,6 +5727,8 @@ const app = createApp({
       briefIsStale,
       briefStatusKey,
       briefNeedsLegacyImport,
+      briefMissingBanner,
+      scrollToBriefConsole,
       fetchBriefs,
       fetchPersonaVersions,
       generateBriefDraft,
