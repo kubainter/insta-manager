@@ -100,7 +100,32 @@ const app = createApp({
       approved: [],
       scheduled: [],
       published: [],
+      archived: [],
     });
+
+    // Plan 070: rejected cards live in the 'archived' column with a reason
+    const rejectedCards = computed(() => boardColumns.value.archived || []);
+    const REJECTION_REASONS = [
+      { key: 'no_media', label: 'Brak mediów' },
+      { key: 'too_thin_evidence', label: 'Za mało dowodów' },
+      { key: 'off_brand', label: 'Nie pasuje do profilu' },
+      { key: 'stale', label: 'Nieaktualne' },
+      { key: 'duplicate', label: 'Duplikat' },
+      { key: 'cooldown', label: 'Cooldown gry' },
+      { key: 'no_personal_angle', label: 'Brak osobistego kąta' },
+    ];
+    const getRejectionReasonLabel = (reason) => {
+      const hit = REJECTION_REASONS.find((r) => r.key === reason);
+      return hit ? hit.label : (reason || '');
+    };
+    const rejectForm = ref({ cardId: '', reason: 'off_brand', note: '' });
+    const openRejectForm = (card) => {
+      if (!card) return;
+      rejectForm.value = { cardId: card.id, reason: 'off_brand', note: '' };
+    };
+    const cancelRejectForm = () => {
+      rejectForm.value = { cardId: '', reason: 'off_brand', note: '' };
+    };
 
     // Plan 064: below md the Pipeline shows one stage column at a time
     const mobileKanbanStage = ref('ideas');
@@ -121,6 +146,7 @@ const app = createApp({
       approved: 'Zatwierdzone',
       scheduled: 'Zaplanowane',
       published: 'Opublikowane',
+      archived: 'Odrzucone',
     };
     const studioStagePills = [
       { key: 'ideas', label: 'Pomysł' },
@@ -138,14 +164,14 @@ const app = createApp({
     };
     const getPrevStage = (status, card = null) => {
       if (card && !canEditCard(card)) return null;
-      if (status === 'published') return null;
+      if (status === 'published' || status === 'archived') return null;
       if (isAgent.value && !AGENT_STAGES.includes(status)) return null;
       const idx = kanbanColumns.findIndex((c) => c.key === status);
       return idx > 0 ? kanbanColumns[idx - 1].key : null;
     };
     const getNextStage = (status, card = null) => {
       if (card && !canEditCard(card)) return null;
-      if (status === 'published') return null;
+      if (status === 'published' || status === 'archived') return null;
       if (isAgent.value && !AGENT_STAGES.includes(status)) return null;
       if (isAgent.value && status === 'studio') return null;
       const idx = kanbanColumns.findIndex((c) => c.key === status);
@@ -321,6 +347,12 @@ const app = createApp({
     // this just cancels the drag early with a helpful toast).
     const moveGateMessage = (card, targetCol) => {
       const post = card && card.post;
+      if (card && card.status === 'archived') {
+        return 'Kartę z Odrzuconych przywróć akcją Przywróć.';
+      }
+      if (targetCol === 'archived') {
+        return 'Aby odrzucić kartę, użyj akcji Odrzuć z powodem.';
+      }
       if (card && card.status === 'published' && targetCol !== 'published') {
         return 'Post jest już opublikowany — cofanie etapu zafałszuje pipeline.';
       }
@@ -591,17 +623,68 @@ const app = createApp({
       }
     };
 
-    const deleteCard = async (cardId) => {
-      if (!confirm('Czy na pewno chcesz usunąć tę kartę?')) return;
+    const rejectCard = async (cardId, reason, note = '') => {
       try {
-        await apiFetch(`/api/kanban/${cardId}`, { method: 'DELETE' });
-        showToast('Usunięto kartę');
+        const res = await apiFetch(`/api/kanban/${cardId}/reject`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason, note: (note || '').trim() || null }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'nieznany błąd');
+          showToast(`Nie udało się odrzucić: ${msg}`);
+          return false;
+        }
+        cancelRejectForm();
+        showToast('Odrzucono kartę');
         if (activeKanbanCard.value && activeKanbanCard.value.id === cardId) {
-          clearActiveCard();
+          activeKanbanCard.value = null;
+        }
+        await fetchKanban();
+        return true;
+      } catch (err) {
+        console.error('Error rejecting card:', err);
+        showToast('Nie udało się odrzucić karty');
+        return false;
+      }
+    };
+
+    const restoreCard = async (cardId) => {
+      try {
+        const res = await apiFetch(`/api/kanban/${cardId}/restore`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'nieznany błąd');
+          showToast(`Nie udało się przywrócić: ${msg}`);
+          return;
+        }
+        showToast('Przywrócono kartę do Pomysłów');
+        await fetchKanban();
+      } catch (err) {
+        console.error('Error restoring card:', err);
+        showToast('Nie udało się przywrócić karty');
+      }
+    };
+
+    const purgeCard = async (cardId) => {
+      if (!confirm('Trwale usunąć kartę? Tej operacji nie można cofnąć.')) return;
+      try {
+        const res = await apiFetch(`/api/kanban/${cardId}/purge`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'nieznany błąd');
+          showToast(`Nie udało się usunąć: ${msg}`);
+          return;
+        }
+        showToast('Trwale usunięto kartę');
+        if (activeKanbanCard.value && activeKanbanCard.value.id === cardId) {
+          activeKanbanCard.value = null;
         }
         await fetchKanban();
       } catch (err) {
-        console.error('Error deleting card:', err);
+        console.error('Error purging card:', err);
+        showToast('Nie udało się usunąć karty');
       }
     };
 
@@ -5428,7 +5511,7 @@ const app = createApp({
         role: null,
         quotas: null,
       };
-      boardColumns.value = { ideas: [], preparing: [], studio: [], approved: [], scheduled: [], published: [] };
+      boardColumns.value = { ideas: [], preparing: [], studio: [], approved: [], scheduled: [], published: [], archived: [] };
       boardLoaded.value = false;
       boardLoading.value = false;
       boardFetchedAt.value = null;
@@ -5621,7 +5704,6 @@ const app = createApp({
       submitEditCard,
       moveCard,
       postponeCard,
-      deleteCard,
       formatDateTime,
       // Photo 4K
       uploadedImagePath,
@@ -5951,6 +6033,17 @@ const app = createApp({
 
       // Plan 019: Duplicate card
       duplicateCard,
+
+      // Plan 070: rejected lane
+      rejectedCards,
+      REJECTION_REASONS,
+      getRejectionReasonLabel,
+      rejectForm,
+      openRejectForm,
+      cancelRejectForm,
+      rejectCard,
+      restoreCard,
+      purgeCard,
 
       // Plan 010 Phase B: Auth & session controls
       authState,

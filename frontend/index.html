@@ -481,6 +481,19 @@
             <span>{{ col.title }}</span>
             <span class="px-1.5 rounded-full font-mono text-xs font-bold bg-canvas text-neutral-400">{{ boardColumns[col.key] ? boardColumns[col.key].length : 0 }}</span>
           </button>
+          <button
+            type="button"
+            data-testid="mobile-stage-archived"
+            :aria-pressed="mobileKanbanStage === 'archived' ? 'true' : 'false'"
+            @click="mobileKanbanStage = 'archived'"
+            :class="[
+              'min-h-[44px] px-3 py-1.5 rounded-full border border-subtle text-xs font-semibold transition flex items-center gap-1.5',
+              mobileKanbanStage === 'archived' ? 'bg-elevated text-white' : 'bg-surface text-neutral-400'
+            ]"
+          >
+            <span>Odrzucone</span>
+            <span class="px-1.5 rounded-full font-mono text-xs font-bold bg-canvas text-neutral-400">{{ rejectedCards.length }}</span>
+          </button>
         </div>
 
         <!-- Kanban Columns Grid -->
@@ -568,14 +581,6 @@
                         title="Duplikuj kartę (kopia robocza bez mediów i publikacji)" :aria-label="'Duplikuj kartę: ' + card.title" :data-testid="'card-duplicate-' + card.id"
                       >
                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
-                      </button>
-                      <button
-                        v-if="!isAgent"
-                        @click="deleteCard(card.id)"
-                        class="text-neutral-400 hover:text-rose-400 p-1.5 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg transition"
-                        title="Usuń kartę" :aria-label="'Usuń kartę: ' + card.title" :data-testid="'card-delete-' + card.id"
-                      >
-                        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
                       </button>
                     </div>
                   </div>
@@ -835,6 +840,56 @@
                       </span>
                       <span v-if="card.postpone_count > 0" class="text-ig-bright font-bold">+{{ card.postpone_count }}d</span>
                     </div>
+
+                    <!-- Plan 070: reject card with reason (moves to Odrzucone) -->
+                    <div v-if="card.status !== 'published' && card.status !== 'archived'" class="pt-2 border-t border-subtle/70 space-y-1.5">
+                      <button
+                        v-if="rejectForm.cardId !== card.id"
+                        type="button"
+                        :data-testid="'card-reject-' + card.id"
+                        @click="openRejectForm(card)"
+                        class="w-full min-h-[44px] py-1.5 px-2.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold transition flex items-center justify-center gap-1.5"
+                      >
+                        Odrzuć kartę
+                      </button>
+                      <div v-else class="space-y-1.5">
+                        <select
+                          v-model="rejectForm.reason"
+                          :aria-label="'Powód odrzucenia karty ' + card.title"
+                          data-testid="card-reject-reason"
+                          class="w-full min-h-[44px] bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle px-2 py-1.5 focus:outline-none focus:border-ig-bright"
+                        >
+                          <option v-for="r in REJECTION_REASONS" :key="r.key" :value="r.key">{{ r.label }}</option>
+                        </select>
+                        <input
+                          v-model="rejectForm.note"
+                          type="text"
+                          maxlength="500"
+                          placeholder="Notatka (opcjonalnie)"
+                          :aria-label="'Notatka do odrzucenia karty ' + card.title"
+                          data-testid="card-reject-note"
+                          class="w-full min-h-[44px] bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle px-2 py-1.5 focus:outline-none focus:border-ig-bright"
+                        />
+                        <div class="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            :data-testid="'card-reject-confirm-' + card.id"
+                            @click="rejectCard(card.id, rejectForm.reason, rejectForm.note)"
+                            class="min-h-[44px] py-1.5 px-2.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-semibold transition"
+                          >
+                            Potwierdź odrzucenie
+                          </button>
+                          <button
+                            type="button"
+                            :data-testid="'card-reject-cancel-' + card.id"
+                            @click="cancelRejectForm"
+                            class="min-h-[44px] py-1.5 px-2.5 rounded-lg bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs font-semibold transition"
+                          >
+                            Anuluj
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -908,6 +963,67 @@
                 >
                   Otwórz Studio 4K
                 </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Plan 070: rejected lane (stored as status='archived') -->
+        <div
+          data-testid="rejected-lane"
+          :class="[
+            'bg-surface rounded-2xl p-3 border border-subtle border-t-2 border-t-rose-400/60',
+            mobileKanbanStage === 'archived' ? 'flex flex-col' : 'hidden md:flex md:flex-col'
+          ]"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-subtle">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-rose-400"></span>
+              <span class="text-[13px] font-semibold text-neutral-200">Odrzucone ({{ rejectedCards.length }})</span>
+            </div>
+            <span class="text-xs text-neutral-500">Karty z powodem odrzucenia — wracają do pipeline tylko po przywróceniu</span>
+          </div>
+          <div v-if="rejectedCards.length === 0" class="min-h-20 py-3 flex items-center justify-center text-neutral-400 text-xs border-t border-dashed border-subtle">
+            Brak odrzuconych kart
+          </div>
+          <div v-else class="space-y-2.5">
+            <div
+              v-for="card in rejectedCards"
+              :key="card.id"
+              :data-rejected-card-id="card.id"
+              class="bg-elevated rounded-xl p-3.5 border border-subtle"
+            >
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <h3 class="text-xs font-semibold text-neutral-100 line-clamp-2 leading-snug">{{ card.title }}</h3>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      :data-testid="'card-reject-badge-' + card.id"
+                      class="px-2 py-0.5 rounded-full text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                    >{{ getRejectionReasonLabel(card.rejection_reason) || 'Bez powodu' }}</span>
+                    <span v-if="card.rejected_by" class="text-xs text-neutral-400">Odrzucił: {{ card.rejected_by }}</span>
+                    <span v-if="card.rejected_at" class="text-xs text-neutral-500">{{ formatDateTime(card.rejected_at) }}</span>
+                  </div>
+                  <p v-if="card.rejection_note" class="text-xs text-neutral-300 break-words">„{{ card.rejection_note }}”</p>
+                </div>
+                <div v-if="!isAgent" class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    :data-testid="'card-restore-' + card.id"
+                    @click="restoreCard(card.id)"
+                    class="min-h-[44px] px-3 py-1.5 rounded-lg bg-ig-faint hover:bg-ig/20 text-ig-bright text-xs font-semibold transition"
+                  >
+                    Przywróć do Pomysłów
+                  </button>
+                  <button
+                    type="button"
+                    :data-testid="'card-purge-' + card.id"
+                    @click="purgeCard(card.id)"
+                    class="min-h-[44px] px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold transition"
+                  >
+                    Usuń trwale
+                  </button>
+                </div>
               </div>
             </div>
           </div>
