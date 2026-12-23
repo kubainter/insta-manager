@@ -407,6 +407,17 @@
           >
             Eksportuj
           </button>
+          <button
+            v-if="!isAgent && activeKanbanCard.post && activeKanbanCard.post.is_approved && activeKanbanCard.status !== 'published'"
+            type="button"
+            data-testid="publish-now-btn"
+            @click="publishCard(activeKanbanCard)"
+            :disabled="publishingPostId === activeKanbanCard.post.id"
+            class="px-3.5 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 font-semibold text-xs transition disabled:opacity-50"
+            title='Publikacja natychmiastowa — nie wymaga ustawiania terminu. Harmonogram to osobna opcja ("Zaplanuj") w szczegółach karty.'
+          >
+            {{ publishingPostId === activeKanbanCard.post.id ? 'Publikowanie…' : 'Publikuj teraz' }}
+          </button>
           <button 
             @click="clearActiveCard"
             class="text-neutral-400 hover:text-white p-1.5 rounded-full transition text-sm ml-1"
