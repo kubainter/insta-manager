@@ -1,4 +1,4 @@
-"""Automated responsive, touch-target, and keyboard verification matrix (Plan 004, Plan 064).
+"""Automated responsive, touch-target, and keyboard verification matrix (Plan 004, Plan 064, Plan 065).
 
 Spawns an isolated uvicorn instance on a free localhost port with a throwaway
 SQLite DB and export directory, seeds a sample Kanban card, and verifies five
@@ -7,6 +7,11 @@ viewports plus keyboard tab navigation via Playwright.
 Plan 064 extends the mobile viewport (390x844) to every tab: overflow, clipped
 elements, the 11 px font floor and the 44 px touch-target floor, plus the
 mobile stage-tab Pipeline and the active-project bar with a card active.
+
+Plan 065 adds content-tab ergonomics at 390x844: Copywriter preview above the
+handoff stack, Studio preview above the control toolbelt with a short mobile
+canvas, the Candidates font floor + due-only checkbox/label sizes, and Shelf
+button hit areas.
 """
 
 from __future__ import annotations
@@ -407,6 +412,230 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
     return failures
 
 
+async def check_content_ergonomics(page) -> list[str]:
+    """Plan 065: content-tab ergonomics at 390x844 with an active card open."""
+    failures: list[str] = []
+
+    def report(label: str, detail: str, issues: list[str], failure_key: str) -> None:
+        status = "PASS" if not issues else "FAIL"
+        if issues:
+            failures.append(f"{failure_key}: {'; '.join(issues)}")
+        print(f"[{status}] {label:<22} | {detail} | {'ok' if not issues else '; '.join(issues)}")
+
+    # 1. Studio: preview canvas above the control toolbelt, short mobile canvas
+    await page.click("#tab-photo")
+    await page.wait_for_timeout(300)
+    studio = await page.evaluate(
+        """() => {
+          const root = document.querySelector('#tabpanel-photo');
+          if (!root) return { missing: 'tabpanel-photo' };
+          const preview = root.querySelector('.tabletop-grid-bg');
+          let toolbelt = null;
+          for (const el of root.querySelectorAll('div')) {
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.includes('lg:col-span-4') && cls.includes('space-y-5')) { toolbelt = el; break; }
+          }
+          if (!preview || !toolbelt) return { missing: 'preview or toolbelt' };
+          const pr = preview.getBoundingClientRect();
+          const tr = toolbelt.getBoundingClientRect();
+          return {
+            previewTop: pr.top + window.scrollY,
+            toolbeltTop: tr.top + window.scrollY,
+            previewHeight: pr.height,
+          };
+        }"""
+    )
+    studio_issues: list[str] = []
+    if studio.get("missing"):
+        studio_issues.append(f"missing {studio['missing']}")
+        studio_detail = "missing"
+    else:
+        if studio["previewTop"] >= studio["toolbeltTop"]:
+            studio_issues.append(
+                f"preview.top={studio['previewTop']:.0f} >= toolbelt.top={studio['toolbeltTop']:.0f}"
+            )
+        if studio["previewHeight"] > 320:
+            studio_issues.append(f"preview height {studio['previewHeight']:.0f}px > 320px")
+        studio_detail = (
+            f"preview.top={studio['previewTop']:.0f} < panel.top={studio['toolbeltTop']:.0f} | "
+            f"h={studio['previewHeight']:.0f}px<=320"
+        )
+    report("mobile studio preview", studio_detail, studio_issues, "mobile studio preview")
+
+    # 2. Copywriter: live preview panel above the handoff/preflight/audit stack
+    await page.click("#tab-copy")
+    await page.wait_for_timeout(300)
+    copy = await page.evaluate(
+        """() => {
+          const root = document.querySelector('#tabpanel-copy');
+          if (!root) return { missing: 'tabpanel-copy' };
+          const h3s = Array.from(root.querySelectorAll('h3'));
+          const previewH = h3s.find((h) => (h.textContent || '').trim() === 'Podgląd na żywo');
+          const handoffH = h3s.find((h) => (h.textContent || '').trim().startsWith('Handoff'));
+          const previewPanel = previewH ? previewH.closest('.rounded-2xl') : null;
+          const handoffPanel = handoffH ? handoffH.closest('.rounded-2xl') : null;
+          if (!previewPanel || !handoffPanel) return { missing: 'preview or handoff panel' };
+          const pr = previewPanel.getBoundingClientRect();
+          const hr = handoffPanel.getBoundingClientRect();
+          return {
+            previewTop: pr.top + window.scrollY,
+            handoffTop: hr.top + window.scrollY,
+          };
+        }"""
+    )
+    copy_issues: list[str] = []
+    if copy.get("missing"):
+        copy_issues.append(f"missing {copy['missing']}")
+        copy_detail = "missing"
+    else:
+        if copy["previewTop"] >= copy["handoffTop"]:
+            copy_issues.append(
+                f"preview.top={copy['previewTop']:.0f} >= handoff.top={copy['handoffTop']:.0f}"
+            )
+        copy_detail = (
+            f"preview.top={copy['previewTop']:.0f} < handoff.top={copy['handoffTop']:.0f}"
+        )
+    report("mobile copy preview", copy_detail, copy_issues, "mobile copy preview")
+
+    # 3. Candidates: 11 px font floor, due-only label >= 44 px, checkbox >= 20x20 px
+    await page.click("#tab-candidates")
+    await page.wait_for_timeout(300)
+    candidates = await page.evaluate(
+        """() => {
+          const root = document.querySelector('#tabpanel-candidates');
+          if (!root) return { missing: 'tabpanel-candidates' };
+          const isVisible = (el) => {
+            if (!el || !el.isConnected) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+            if (style.clip && style.clip !== 'auto') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+          let minFont = null;
+          const below = [];
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          const seen = new Set();
+          let node;
+          while ((node = walker.nextNode())) {
+            if (!node.nodeValue || !node.nodeValue.trim()) continue;
+            const el = node.parentElement;
+            if (!el || seen.has(el) || !isVisible(el)) continue;
+            seen.add(el);
+            if (el.getAttribute('aria-hidden') === 'true' || el.dataset.decorative === 'true') continue;
+            const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
+            if (fs <= 0) continue;
+            if (minFont === null || fs < minFont) minFont = fs;
+            if (fs < 11) below.push(`${el.tagName.toLowerCase()}(${(el.textContent || '').trim().slice(0, 30)}):${fs.toFixed(1)}px`);
+          }
+          const label = Array.from(root.querySelectorAll('label')).find(
+            (l) => (l.textContent || '').includes('tylko gotowe do decyzji')
+          );
+          const checkbox = label ? label.querySelector('input[type="checkbox"]') : null;
+          const lr = label ? label.getBoundingClientRect() : null;
+          const cr = checkbox ? checkbox.getBoundingClientRect() : null;
+          return {
+            minFont,
+            belowCount: below.length,
+            below: below.slice(0, 6),
+            labelHeight: lr ? lr.height : null,
+            checkboxW: cr ? cr.width : null,
+            checkboxH: cr ? cr.height : null,
+          };
+        }"""
+    )
+    cand_issues: list[str] = []
+    if candidates.get("missing"):
+        cand_issues.append(f"missing {candidates['missing']}")
+        cand_detail = "missing"
+    else:
+        if candidates["belowCount"] > 0:
+            cand_issues.append(
+                f"fonts<11px({candidates['belowCount']}): {', '.join(candidates['below'])}"
+            )
+        if candidates["labelHeight"] is None or candidates["checkboxW"] is None:
+            cand_issues.append("due_only label/checkbox not found")
+        else:
+            if candidates["labelHeight"] < 44:
+                cand_issues.append(f"due_only label height {candidates['labelHeight']:.1f}px < 44px")
+            if candidates["checkboxW"] < 20 or candidates["checkboxH"] < 20:
+                cand_issues.append(
+                    f"due_only checkbox {candidates['checkboxW']:.1f}x{candidates['checkboxH']:.1f}px < 20x20"
+                )
+        min_font = candidates["minFont"] if candidates["minFont"] is not None else 0.0
+        label_h = candidates["labelHeight"] or 0.0
+        cb_w = candidates["checkboxW"] or 0.0
+        cb_h = candidates["checkboxH"] or 0.0
+        cand_detail = (
+            f"minFont={min_font:.1f}px>=11 | label={label_h:.0f}px>=44 | "
+            f"checkbox={cb_w:.0f}x{cb_h:.0f}px>=20"
+        )
+    report("mobile candidates", cand_detail, cand_issues, "mobile candidates")
+
+    # 4. Shelf: every visible button >= 44 px tall (>= 44 px wide when icon-only)
+    await page.click("#tab-shelf")
+    await page.wait_for_timeout(300)
+    shelf = await page.evaluate(
+        """() => {
+          const root = document.querySelector('#tabpanel-shelf');
+          if (!root) return { missing: 'tabpanel-shelf' };
+          const isVisible = (el) => {
+            if (!el || !el.isConnected) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+            if (style.clip && style.clip !== 'auto') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+          let count = 0;
+          let exceptions = 0;
+          let minH = null;
+          let minIconW = null;
+          const small = [];
+          for (const btn of root.querySelectorAll('button')) {
+            if (!isVisible(btn)) continue;
+            if (btn.dataset.touchException === 'inline-icon') { exceptions += 1; continue; }
+            count += 1;
+            const rect = btn.getBoundingClientRect();
+            const text = (btn.innerText || btn.textContent || '').replace(/\\s+/g, '');
+            if (minH === null || rect.height < minH) minH = rect.height;
+            if (!text && (minIconW === null || rect.width < minIconW)) minIconW = rect.width;
+            if (rect.height < 44 || (!text && rect.width < 44)) {
+              const name = (btn.getAttribute('aria-label') || btn.innerText || btn.textContent || '').trim().slice(0, 30);
+              small.push(`button(${name}):${rect.width.toFixed(0)}x${rect.height.toFixed(0)}px`);
+            }
+          }
+          return {
+            count,
+            exceptions,
+            minH,
+            minIconW,
+            smallCount: small.length,
+            small: small.slice(0, 8),
+          };
+        }"""
+    )
+    shelf_issues: list[str] = []
+    if shelf.get("missing"):
+        shelf_issues.append(f"missing {shelf['missing']}")
+        shelf_detail = "missing"
+    else:
+        if shelf["smallCount"] > 0:
+            shelf_issues.append(
+                f"smallButtons({shelf['smallCount']}): {', '.join(shelf['small'])}"
+            )
+        min_h = shelf["minH"] or 0.0
+        min_w = shelf["minIconW"]
+        width_txt = f"{min_w:.0f}px" if min_w is not None else "n/a"
+        shelf_detail = (
+            f"buttons={shelf['count']} | minH={min_h:.0f}px>=44 | minIconW={width_txt} | "
+            f"exceptions={shelf['exceptions']}"
+        )
+    report("mobile shelf targets", shelf_detail, shelf_issues, "mobile shelf targets")
+
+    return failures
+
+
 async def check_keyboard_and_controls(page, card_id: str) -> list[str]:
     """Run Plan 004 Step 3 keyboard and Kanban move-select checks."""
     failures: list[str] = []
@@ -574,6 +803,9 @@ async def run_matrix() -> int:
                     if vp.name == "mobile":
                         tab_issues = await check_all_tabs(page, card_id)
                         if tab_issues:
+                            any_failed = True
+                        ergonomics_issues = await check_content_ergonomics(page)
+                        if ergonomics_issues:
                             any_failed = True
 
                     if vp.name == "laptop":
