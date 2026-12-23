@@ -165,6 +165,42 @@ def test_llm_output_metadata_leak_is_scrubbed(monkeypatch):
     assert "ostatnio publikowana" not in (cap_res.threads_text or "").lower()
 
 
+def test_scrubber_catches_exact_internal_context_block_labels():
+    from core.copy_engine import contains_metadata_leak
+
+    samples = [
+        "Ocena operatora (własna): 10/10",
+        "Status karty w pipeline: ideas",
+        "Nemesis (z oceną BGG 8.4/10) w partii.",
+        "Oni nigdy nie byli publikowani w żadnym kanale.",
+    ]
+    for s in samples:
+        assert contains_metadata_leak(s), f"Missed leak: {s}"
+    assert strip_metadata_clauses("Nemesis (z oceną BGG 8.4/10) w partii.") == "Nemesis w partii."
+    assert strip_metadata_clauses("Oni nigdy nie byli publikowani w żadnym kanale.") == "Oni."
+
+
+def test_llm_rejects_metadata_only_notes_before_calling_provider(monkeypatch):
+    import pytest
+
+    writer = LLMCopywriter()
+    called = False
+
+    async def should_not_be_called(sys_prompt, user_prompt):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(writer, "_llm_json_call", should_not_be_called)
+    meta_only = "Ocena BGG 10.0/10, ostatnio publikowana: nigdy, status karty: ideas."
+
+    with pytest.raises(ValueError, match="metadane"):
+        asyncio.run(writer.generate_hooks(HookGenerationRequest(raw_notes=meta_only)))
+    with pytest.raises(ValueError, match="metadane"):
+        asyncio.run(writer.compose_caption(notes=meta_only, chosen_hook="Hook testowy."))
+    assert called is False
+
+
 # 4. CopyEngine.generate_hooks does not leak metadata in any variant
 def test_copy_engine_generate_hooks_no_metadata_leak():
     engine = CopyEngine()

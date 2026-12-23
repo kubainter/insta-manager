@@ -54,24 +54,27 @@ class AntiSlopViolation(Exception):
 
 
 _METADATA_CLAUSE_PATTERNS = (
-    re.compile(r"ostatnio\s+o?publikowan[aeyo]\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"ostatnio\s+o?publikowan[aeyoi]\s*:\s*[^.,;\n]+", re.IGNORECASE),
     re.compile(r"ostatnia\s+publikacja\s*:\s*[^.,;\n]+", re.IGNORECASE),
     re.compile(r"brak\s+publikacji\s+od\s+[^.,;\n]+", re.IGNORECASE),
-    re.compile(r"status\s+karty\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"status\s+karty(?:\s+w\s+pipeline)?\s*:\s*[^.,;\n]+", re.IGNORECASE),
     re.compile(
         r"status\s*:\s*(?:ideas|preparing|studio|approved|scheduled|published|archived)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\(\s*(?:(?:moja\s+)?ocen[aąeęy]\s+)?(?:bgg|operatora)\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10\s*\)",
+        r"\(\s*(?:z\s+)?(?:(?:moj[aą]\s+)?ocen[aąeęy]\s+)?(?:bgg|operatora)(?:\s*\(własna\))?\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10\s*\)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:^|(?<=[\s,.;]))(?:z\s+)?(?:moj[aą]\s+)?ocen[aąeęy]\s+(?:bgg|operatora)\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10",
+        r"(?:^|(?<=[\s,.;]))(?:z\s+)?(?:moj[aą]\s+)?ocen[aąeęy]\s+(?:bgg|operatora)(?:\s*\(własna\))?\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10",
         re.IGNORECASE,
     ),
     re.compile(r"(?:^|(?<=[\s,.;]))bgg\s*[:=]\s*\d+(?:[.,]\d+)?\s*/\s*10", re.IGNORECASE),
-    re.compile(r"nigdy\s+nie\s+był[aoiyę]?\s+o?publikowan[aeyo]", re.IGNORECASE),
+    re.compile(
+        r"nigdy\s+nie\s+by[łl][aoiyę]?\s+o?publikowan[aeyoi](?:\s+w\s+żadnym\s+kanale)?",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -98,13 +101,15 @@ def strip_metadata_clauses(text: str) -> str:
     if not matched:
         return out
 
-    # Collapse leftover punctuation and whitespace only around removed clauses.
+    # Collapse leftover punctuation, empty parens, and whitespace only around removed clauses.
+    out = re.sub(r"\(\s*(?:z\s*)?\)", " ", out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out)
     out = re.sub(r",\s*,+", ",", out)
     out = re.sub(r",\s*\.", ".", out)
     out = re.sub(r"\.\s*,", ".", out)
     out = re.sub(r"\.\s+\.", ".", out)
+    out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
     out = re.sub(r";\s*;+", ";", out)
     out = re.sub(r"(?m)^[\s,.;:–—]+", "", out)
     out = re.sub(r"(?m)[\s,;–—]+$", "", out)

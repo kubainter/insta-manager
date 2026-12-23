@@ -995,7 +995,11 @@ class LLMCopywriter(LLMCopywriterContract):
         core_game = self._to_core_game(request.game)
         flagged: List[str] = []
 
-        prompt_notes = strip_metadata_clauses(notes) or notes
+        prompt_notes = strip_metadata_clauses(notes)
+        if not prompt_notes:
+            raise ValueError(
+                "Notatki zawierają wyłącznie metadane systemowe. Dodaj konkret o grze lub partii."
+            )
 
         try:
             user_prompt = (
@@ -1080,7 +1084,11 @@ class LLMCopywriter(LLMCopywriterContract):
                 if publisher_name else publisher_ig_handle
             )
 
-        prompt_notes = strip_metadata_clauses(clean_notes) or clean_notes
+        prompt_notes = strip_metadata_clauses(clean_notes)
+        if not prompt_notes:
+            raise ValueError(
+                "Notatki zawierają wyłącznie metadane systemowe. Dodaj konkret o grze lub partii."
+            )
 
         try:
             user_prompt = (
