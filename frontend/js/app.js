@@ -703,19 +703,55 @@ const app = createApp({
       }
     };
 
-    const duplicateCard = async (cardId) => {
+    const duplicateCard = async (cardId, mode = 'draft') => {
       try {
-        const res = await apiFetch(`/api/kanban/${cardId}/duplicate`, { method: 'POST' });
+        const res = await apiFetch(`/api/kanban/${cardId}/duplicate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        });
         if (!res.ok) throw new Error('duplicate failed');
         const created = await res.json();
         await fetchKanban();
-        showToast('Zduplikowano kartę — kopia w kolumnie Pomysły');
+        showToast(
+          mode === 'radar'
+            ? 'Zduplikowano kartę jako Radar — kopia w Pomysłach'
+            : 'Zduplikowano kartę — kopia w kolumnie Pomysły'
+        );
         if (created && created.id) {
           setActiveCard(created, null);
         }
       } catch (err) {
         console.error('Error duplicating card:', err);
         showToast('Nie udało się zduplikować karty');
+      }
+    };
+
+    // Plan 072: quick action — flip the card to Threads-only (no IG media
+    // needed). The backend syncs post.publish_targets to ["threads"].
+    const setThreadsOnly = async (card) => {
+      if (!card) return;
+      try {
+        const res = await apiFetch(`/api/kanban/${card.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ media_format: 'threads_only', recommended_format: 'threads' }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail.join(' ') : (data.detail || 'nieznany błąd');
+          showToast(`Nie udało się ustawić trybu Threads-only: ${msg}`);
+          return;
+        }
+        showToast('Ustawiono tylko Threads — cele publikacji: Threads');
+        await fetchKanban();
+        if (activeKanbanCard.value && activeKanbanCard.value.id === card.id) {
+          const updated = findCardById(card.id);
+          if (updated) activeKanbanCard.value = updated;
+        }
+      } catch (err) {
+        console.error('Threads-only failed:', err);
+        showToast('Błąd ustawiania trybu Threads-only');
       }
     };
 
@@ -6085,6 +6121,9 @@ const app = createApp({
 
       // Plan 019: Duplicate card
       duplicateCard,
+
+      // Plan 072: card quick actions
+      setThreadsOnly,
 
       // Plan 070: rejected lane
       rejectedCards,

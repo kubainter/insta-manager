@@ -202,6 +202,12 @@ class RejectCardPayload(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
 
 
+class DuplicateCardPayload(BaseModel):
+    # "draft" keeps the legacy plain-draft clone; "radar" clones the card as a
+    # template_radar/photo draft (Plan 072).
+    mode: Literal["draft", "radar"] = "draft"
+
+
 class Post(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     kanban_card_id: str
