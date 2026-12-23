@@ -13,6 +13,43 @@ const apiFetch = async (input, init = {}) => {
   return res;
 };
 
+const readApiErrorDetail = async (res, fallbackPrefix = 'Błąd żądania') => {
+  const status = res?.status || 0;
+  const raw = await res.text().catch(() => '');
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      const detail = parsed?.detail;
+      if (typeof detail === 'string' && detail.trim()) {
+        return detail.trim();
+      }
+      if (Array.isArray(detail) && detail.length > 0) {
+        const msgs = detail
+          .map((item) => (typeof item === 'string' ? item : item?.msg || JSON.stringify(item)))
+          .filter(Boolean);
+        if (msgs.length > 0) {
+          return msgs.join('; ');
+        }
+      }
+    } catch (_) {
+      // Non-JSON response (e.g. Cloudflare/proxy HTML error page)
+    }
+  }
+  if (status === 524 || status === 504) {
+    return `Timeout serwera/proxy (HTTP ${status}) — przekroczono czas oczekiwania na odpowiedź LLM.`;
+  }
+  if (status === 502 || status === 503) {
+    return `Usługa tymczasowo niedostępna (HTTP ${status}) — spróbuj ponownie za chwilę.`;
+  }
+  if (status === 401 || status === 403) {
+    return `Brak autoryzacji lub dostępu (HTTP ${status}).`;
+  }
+  if (status === 429) {
+    return `Przekroczono limit zapytań (HTTP 429) — odczekaj chwilę.`;
+  }
+  return status ? `${fallbackPrefix} (HTTP ${status}${res?.statusText ? ' ' + res.statusText : ''}).` : fallbackPrefix;
+};
+
 const app = createApp({
   setup() {
     // Navigation
@@ -3192,9 +3229,9 @@ const app = createApp({
           }),
         });
         if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          validationMessage.value = errData.detail || 'Błąd walidacji notatki';
-          showToast(errData.detail || 'Błąd walidacji notatki');
+          const detail = await readApiErrorDetail(res, 'Błąd generowania hooków');
+          validationMessage.value = detail;
+          showToast(detail);
           return;
         }
         const data = await res.json();
@@ -3276,8 +3313,8 @@ const app = createApp({
             showToast(data.generation_error || 'LLM niedostępny — caption z szablonu, quota zwrócona');
           }
         } else {
-          const errData = await res.json().catch(() => ({}));
-          showToast(`Składanie captiona: ${errData.detail || 'błąd'}`);
+          const detail = await readApiErrorDetail(res, 'błąd');
+          showToast(`Składanie captiona: ${detail}`);
         }
       } catch (err) {
         console.error('Error composing caption:', err);

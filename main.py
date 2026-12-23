@@ -4947,6 +4947,11 @@ async def api_copy_hooks(
             status_code=502,
             detail="Generowanie hooków jest chwilowo niedostępne — spróbuj ponownie.",
         )
+    except BaseException:
+        # Client/proxy disconnect raises asyncio.CancelledError (BaseException),
+        # bypassing `except Exception`. Always refund the reserved quota slot.
+        release_agent_llm_quota(actor, reservation)
+        raise
 
 
 class ComposePostPayload(BaseModel):
@@ -5054,6 +5059,11 @@ async def api_copy_compose(
             status_code=502,
             detail="Składanie captiona jest chwilowo niedostępne — spróbuj ponownie.",
         )
+    except BaseException:
+        # Client/proxy disconnect raises asyncio.CancelledError (BaseException),
+        # bypassing `except Exception`. Always refund the reserved quota slot.
+        release_agent_llm_quota(actor, reservation)
+        raise
 
 
 class SanitizePayload(BaseModel):
