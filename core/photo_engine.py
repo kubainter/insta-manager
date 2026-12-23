@@ -6,12 +6,18 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
+
+from core.color_profile import srgb_icc_bytes, to_srgb
 
 
 # Operator calibration 2026-12: clip >= 3.5 visibly degrades tabletop photos
 # (banding/halo); 3.0 is the hard ceiling for every emission path.
 AUTO_PLAN_CLAHE_CAP = 3.0
+
+# Decompression-bomb ceiling: masters are full-res by design, but anything
+# past 100 MP is hostile input, not a phone photo.
+MAX_MASTER_PIXELS = 100_000_000
 
 
 @dataclass
@@ -38,6 +44,56 @@ def safe_cv2_read(file_path: Union[str, Path]) -> np.ndarray:
     if img is None:
         raise ValueError(f"Could not decode image from {path}")
     return img
+
+
+def load_pil_rgb_bounded(file_path: Union[str, Path], max_dim: int = 3000) -> Image.Image:
+    """
+    Opens an image with bounded memory: JPEG draft-decode + bounded
+    thumbnail keep even 50 MP masters off the RAM ceiling, EXIF
+    orientation is baked into the pixels, and ICC is converted to sRGB.
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Image not found: {path}")
+    with Image.open(path) as img:
+        w, h = img.size
+        if w * h > MAX_MASTER_PIXELS:
+            raise ValueError(f"Image too large ({w}x{h}); ceiling is {MAX_MASTER_PIXELS} pixels")
+        if max(w, h) > max_dim:
+            try:
+                img.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
+            img.thumbnail((max_dim, max_dim), Image.LANCZOS)
+        img = ImageOps.exif_transpose(img)
+        img = to_srgb(img)
+        return img.convert("RGB")
+
+
+def safe_cv2_read_bounded(file_path: Union[str, Path], max_dim: int = 3000) -> np.ndarray:
+    """Bounded BGR decode for the full-res master — replaces in-place
+    downscaling so uploads stay byte-lossless."""
+    rgb = load_pil_rgb_bounded(file_path, max_dim=max_dim)
+    return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+
+
+def save_image_srgb(file_path: Union[str, Path], image_bgr: np.ndarray, quality: int = 95) -> Path:
+    """Writes BGR pixels as a tagged sRGB JPEG/PNG/WebP — the single lossy
+    step at export/publish time."""
+    path = Path(file_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    pil = Image.fromarray(rgb)
+    icc = srgb_icc_bytes()
+    kwargs = {"icc_profile": icc} if icc else {}
+    ext = (path.suffix or ".jpg").lower()
+    if ext in (".jpg", ".jpeg"):
+        pil.save(path, format="JPEG", quality=quality, **kwargs)
+    elif ext == ".png":
+        pil.save(path, format="PNG", optimize=True, **kwargs)
+    else:
+        pil.save(path, format="WEBP", quality=quality, **kwargs)
+    return path
 
 
 def safe_cv2_write(file_path: Union[str, Path], image: np.ndarray, quality: int = 95) -> Path:
