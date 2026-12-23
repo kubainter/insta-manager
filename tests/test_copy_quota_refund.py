@@ -322,3 +322,40 @@ def test_agent_cannot_record_generation_error_on_approved_card(
         assert after_insights == before_insights
     finally:
         admin_client.delete(f"/api/kanban/{card_id}")
+
+
+def test_hooks_refunds_quota_on_cancelled_error(agent_client, monkeypatch):
+    import asyncio
+
+    async def cancelled_hooks(request):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(main.llm_copywriter, "generate_hooks", cancelled_hooks)
+    before = _llm_used(agent_client)
+
+    with pytest.raises((asyncio.CancelledError, RuntimeError)):
+        agent_client.post("/api/copy/hooks", json={"notes": VALID_NOTES})
+
+    assert _llm_used(agent_client) == before
+
+
+def test_compose_refunds_quota_on_cancelled_error(agent_client, monkeypatch):
+    import asyncio
+
+    async def cancelled_compose(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(main.llm_copywriter, "compose_caption", cancelled_compose)
+    before = _llm_used(agent_client)
+
+    with pytest.raises((asyncio.CancelledError, RuntimeError)):
+        agent_client.post(
+            "/api/copy/compose",
+            json={
+                "notes": VALID_NOTES,
+                "hook_variant": "situational",
+                "hook_text": HOOK_TEXT,
+            },
+        )
+
+    assert _llm_used(agent_client) == before

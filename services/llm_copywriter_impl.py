@@ -526,7 +526,7 @@ class LLMCopywriter(LLMCopywriterContract):
             "X-Agent-Id": "insta-manager",
         }
         timeout = aiohttp.ClientTimeout(
-            total=float(os.getenv("BOTEX_CLOUD_TIMEOUT", "60")),
+            total=float(os.getenv("BOTEX_CLOUD_TIMEOUT", "35")),
             connect=10,
         )
         session = await self._get_session()
@@ -554,18 +554,36 @@ class LLMCopywriter(LLMCopywriterContract):
             raise LLMUnavailableError("BoteX Cloud: no allowed targets configured")
 
         now = time.monotonic()
+        per_target_timeout = float(os.getenv("BOTEX_CLOUD_TIMEOUT", "35"))
+        total_budget = float(os.getenv("BOTEX_CLOUD_TOTAL_TIMEOUT", "75"))
+        deadline = now + total_budget
         errors: List[str] = []
         attempted = 0
         for provider, model in targets:
             key = (provider, model)
+            now = time.monotonic()
             until = self._botex_target_cooldown_until.get(key, 0.0)
             if now < until:
                 errors.append(f"{provider}({model or 'default'})=cooldown({int(until - now)}s)")
                 continue
+            remaining = deadline - now
+            if attempted > 0 and remaining < 2.0:
+                errors.append(f"{provider}({model or 'default'})=budget_exhausted")
+                logger.warning(
+                    "BoteX Cloud total timeout budget (%.0fs) exhausted before trying %s:%s",
+                    total_budget,
+                    provider,
+                    model or "<default>",
+                )
+                break
+            attempt_timeout = min(per_target_timeout, max(0.05, remaining))
             attempted += 1
             try:
-                text = await self._botex_cloud_single_call(
-                    url, token, workspace, provider, model, system_prompt, user_prompt
+                text = await asyncio.wait_for(
+                    self._botex_cloud_single_call(
+                        url, token, workspace, provider, model, system_prompt, user_prompt
+                    ),
+                    timeout=attempt_timeout,
                 )
                 self._botex_target_cooldown_until.pop(key, None)
                 return text

@@ -410,6 +410,32 @@ async def test_botex_cloud_all_targets_fail_then_cooldown_fast_fail(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_botex_cloud_respects_total_timeout_budget(monkeypatch):
+    import asyncio
+
+    writer = LLMCopywriter()
+    monkeypatch.setenv("BOTEX_CLOUD_URL", "https://botex.example.com")
+    monkeypatch.setenv("BOTEX_CLOUD_TOKEN", "tok")
+    monkeypatch.setenv("BOTEX_CLOUD_TARGETS", "openrouter-free,groq,cloudflare")
+    monkeypatch.setenv("BOTEX_CLOUD_TIMEOUT", "0.2")
+    monkeypatch.setenv("BOTEX_CLOUD_TOTAL_TIMEOUT", "0.35")
+
+    calls = []
+
+    async def slow_single(self, url, token, workspace, provider, model, sys_p, usr_p):
+        calls.append(provider)
+        await asyncio.sleep(1.0)
+        return "too-late"
+
+    monkeypatch.setattr(LLMCopywriter, "_botex_cloud_single_call", slow_single)
+
+    with pytest.raises(LLMUnavailableError, match="all targets failed"):
+        await writer._botex_cloud_call("sys", "usr")
+
+    assert calls == ["openrouter-free"]
+
+
+@pytest.mark.asyncio
 async def test_persona_analyze_corpus_aborts_after_three_consecutive_failures():
     from services.persona import PersonaService
 
