@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -195,6 +196,7 @@ class LLMCopywriter(LLMCopywriterContract):
         self._botex_cloud_state: Optional[bool] = None
         self._botex_cloud_checked_at: float = 0.0
         self._botex_cloud_detail: str = ""
+        self._botex_target_cooldown_until: Dict[Tuple[str, str], float] = {}
 
     @property
     def provider_name(self) -> str:
@@ -417,17 +419,104 @@ class LLMCopywriter(LLMCopywriterContract):
                 raise LLMUnavailableError(f"Ollama HTTP {resp.status}: {body}")
             return body.get("response", "")
 
-    async def _botex_cloud_call(self, system_prompt: str, user_prompt: str) -> str:
-        url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
-        token = os.getenv("BOTEX_CLOUD_TOKEN", "")
+    _BOTEX_ALLOWED_PROVIDERS = frozenset({"openrouter-free", "groq", "cloudflare", "nvidia"})
+    _BOTEX_DEFAULT_FALLBACK_TARGETS: Tuple[Tuple[str, str], ...] = (
+        ("openrouter-free", ""),
+        ("groq", ""),
+        ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+    )
+
+    @staticmethod
+    def _fmt_exc(exc: BaseException) -> str:
+        msg = str(exc).strip()
+        return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+    @classmethod
+    def _botex_cloud_target_allowed(cls, provider: str, model: str) -> bool:
+        """Guardrail: never route botex_cloud calls to paid `openrouter` or non-:free slugs."""
+        prov = (provider or "").strip().lower()
+        mod = (model or "").strip()
+        if prov not in cls._BOTEX_ALLOWED_PROVIDERS:
+            return False
+        if prov == "openrouter-free" and mod:
+            return mod == "openrouter/free" or mod.endswith(":free")
+        return True
+
+    @classmethod
+    def _botex_cloud_targets(cls) -> List[Tuple[str, str]]:
+        """
+        Ordered (provider, model) targets for BoteX Cloud chat.
+        Configured via BOTEX_CLOUD_TARGETS (comma-separated `provider` or
+        `provider:model`, e.g. `openrouter-free:openrouter/free,groq,cloudflare:@cf/...`).
+        Falls back to (BOTEX_CLOUD_PROVIDER, BOTEX_CLOUD_MODEL) -> groq -> cloudflare.
+        Paid `openrouter` is rejected by allowlist.
+        """
+        raw = os.getenv("BOTEX_CLOUD_TARGETS", "").strip()
+        candidates: List[Tuple[str, str]] = []
+        if raw:
+            for item in raw.split(","):
+                entry = item.strip()
+                if not entry:
+                    continue
+                if ":" in entry:
+                    prov, mod = entry.split(":", 1)
+                else:
+                    prov, mod = entry, ""
+                candidates.append((prov.strip().lower(), mod.strip()))
+        else:
+            primary_prov = os.getenv("BOTEX_CLOUD_PROVIDER", "openrouter-free").strip().lower() or "openrouter-free"
+            primary_mod = os.getenv("BOTEX_CLOUD_MODEL", "").strip()
+            candidates.append((primary_prov, primary_mod))
+            for fb_prov, fb_mod in cls._BOTEX_DEFAULT_FALLBACK_TARGETS:
+                if fb_prov != primary_prov:
+                    candidates.append((fb_prov, fb_mod))
+
+        allowed: List[Tuple[str, str]] = []
+        seen: set[Tuple[str, str]] = set()
+        for prov, mod in candidates:
+            key = (prov, mod)
+            if key in seen:
+                continue
+            if not cls._botex_cloud_target_allowed(prov, mod):
+                logger.warning(
+                    "BoteX Cloud target rejected by free/non-ZDR guardrail: %s:%s",
+                    prov,
+                    mod or "<default>",
+                )
+                continue
+            seen.add(key)
+            allowed.append(key)
+        return allowed
+
+    @staticmethod
+    def _botex_failure_cooldown(exc: BaseException) -> float:
+        """Cooldown seconds before retrying a failing BoteX Cloud target."""
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return 60.0
+        low = str(exc).lower()
+        if any(tok in low for tok in ("auth_failure", "http 401", "http 403", "code: 401", "code: 403", "api key expired")):
+            return 300.0
+        if any(tok in low for tok in ("http 400", "http 422", "code: 400", "unsupported parameter")):
+            return 300.0
+        return 60.0
+
+    async def _botex_cloud_single_call(
+        self,
+        url: str,
+        token: str,
+        workspace: str,
+        provider: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
         session_id = f"insta_{uuid.uuid4().hex[:12]}"
-        workspace = os.getenv("BOTEX_CLOUD_WORKSPACE", "")
         payload = {
             "message": user_prompt,
             "session_id": session_id,
             "workspace_dir": workspace,
-            "model": os.getenv("BOTEX_CLOUD_MODEL", ""),
-            "provider": os.getenv("BOTEX_CLOUD_PROVIDER", "openrouter-free"),
+            "model": model,
+            "provider": provider,
             "profile": os.getenv("BOTEX_CLOUD_PROFILE", "default"),
             "system_prompt": system_prompt,
         }
@@ -436,9 +525,8 @@ class LLMCopywriter(LLMCopywriterContract):
             "Content-Type": "application/json",
             "X-Agent-Id": "insta-manager",
         }
-        # Free models are slow and the reply arrives as an SSE stream.
         timeout = aiohttp.ClientTimeout(
-            total=float(os.getenv("BOTEX_CLOUD_TIMEOUT", "180")),
+            total=float(os.getenv("BOTEX_CLOUD_TIMEOUT", "60")),
             connect=10,
         )
         session = await self._get_session()
@@ -456,6 +544,51 @@ class LLMCopywriter(LLMCopywriterContract):
             # Chat sessions persist transcripts server-side — delete ours
             # (best-effort; prompts carry persona style blocks).
             await self._botex_cloud_delete_session(url, token, session_id, workspace)
+
+    async def _botex_cloud_call(self, system_prompt: str, user_prompt: str) -> str:
+        url = os.getenv("BOTEX_CLOUD_URL", "").rstrip("/")
+        token = os.getenv("BOTEX_CLOUD_TOKEN", "")
+        workspace = os.getenv("BOTEX_CLOUD_WORKSPACE", "")
+        targets = self._botex_cloud_targets()
+        if not targets:
+            raise LLMUnavailableError("BoteX Cloud: no allowed targets configured")
+
+        now = time.monotonic()
+        errors: List[str] = []
+        attempted = 0
+        for provider, model in targets:
+            key = (provider, model)
+            until = self._botex_target_cooldown_until.get(key, 0.0)
+            if now < until:
+                errors.append(f"{provider}({model or 'default'})=cooldown({int(until - now)}s)")
+                continue
+            attempted += 1
+            try:
+                text = await self._botex_cloud_single_call(
+                    url, token, workspace, provider, model, system_prompt, user_prompt
+                )
+                self._botex_target_cooldown_until.pop(key, None)
+                return text
+            except Exception as exc:
+                cooldown = self._botex_failure_cooldown(exc)
+                self._botex_target_cooldown_until[key] = time.monotonic() + cooldown
+                reason = self._fmt_exc(exc)
+                errors.append(f"{provider}({model or 'default'})={reason}")
+                logger.warning(
+                    "BoteX Cloud target %s:%s failed (%s); cooldown %.0fs",
+                    provider,
+                    model or "<default>",
+                    reason,
+                    cooldown,
+                )
+
+        if attempted == 0:
+            raise LLMUnavailableError(
+                "BoteX Cloud: all targets in cooldown (" + "; ".join(errors) + ")"
+            )
+        raise LLMUnavailableError(
+            "BoteX Cloud: all targets failed (" + "; ".join(errors) + ")"
+        )
 
     async def _botex_cloud_delete_session(
         self, url: str, token: str, session_id: str, workspace: str
@@ -841,7 +974,7 @@ class LLMCopywriter(LLMCopywriterContract):
                 max_hook_similarity=max_hook_similarity,
             )
         except Exception as e:
-            logger.warning(f"LLM hook generation failed ({e}); using deterministic fallback")
+            logger.warning(f"LLM hook generation failed ({self._fmt_exc(e)}); using deterministic fallback")
             self._last_provider = "template-fallback"
             fallback_hooks = self.fallback.generate_hooks(notes, game=core_game)
             diversity_warnings, max_hook_similarity = self._hook_diversity_analysis(fallback_hooks)
@@ -917,7 +1050,7 @@ class LLMCopywriter(LLMCopywriterContract):
             if candidate and th_clean:
                 threads_text = self._truncate(candidate, self.THREADS_LIMIT)
         except Exception as e:
-            logger.warning(f"LLM caption composition failed ({e}); using deterministic fallback")
+            logger.warning(f"LLM caption composition failed ({self._fmt_exc(e)}); using deterministic fallback")
             self._last_provider = "template-fallback"
             degraded = True
             hashtags = self.fallback.generate_hashtags(game=core_game, publisher_tag=publisher_ig_handle)
