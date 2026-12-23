@@ -895,8 +895,23 @@ const app = createApp({
 
         if (card.post.media_paths && card.post.media_paths.length > 0) {
           const firstPath = card.post.media_paths[0];
-          uploadedImagePath.value = firstPath;
-          uploadedImageName.value = firstPath.split('/').pop() || firstPath;
+          // Studio edits the lossless master, never the already-exported
+          // processed JPEG — otherwise every re-edit re-compresses and
+          // re-crops the previous generation (plan 074).
+          let sourcePath = firstPath;
+          if ((firstPath.split('/').pop() || '').startsWith('processed_')) {
+            try {
+              const mRes = await apiFetch(`/api/photo/master?image_path=${encodeURIComponent(firstPath)}`);
+              if (mRes.ok) {
+                const mData = await mRes.json();
+                if (mData.master_path) sourcePath = mData.master_path;
+              }
+            } catch (err) {
+              console.error('Master resolve error:', err);
+            }
+          }
+          uploadedImagePath.value = sourcePath;
+          uploadedImageName.value = sourcePath.split('/').pop() || sourcePath;
           photoPreviewUrl.value = firstPath.startsWith('/') ? firstPath : '/' + firstPath;
           // Restore the cropper source for previously uploaded stills
           if (!/\.(mp4|mov|m4v)$/i.test(firstPath)) {

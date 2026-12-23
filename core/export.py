@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Union
 
 from PIL import Image
 
+from core.color_profile import srgb_icc_bytes
 from core.models import BoardGame, Post
 
 logger = logging.getLogger(__name__)
@@ -62,16 +63,21 @@ class ExportPipeline:
 
         exported_files: Dict[str, str] = {}
 
+        # Publishable outputs are tagged sRGB — untagged pixels get read as
+        # sRGB anyway, and the tag keeps profile-aware viewers honest.
+        icc = srgb_icc_bytes()
+        icc_kwargs = {"icc_profile": icc} if icc else {}
+
         # 1. Feed Image (4:5)
         feed_path = post_dir / "render_4k_feed_4x5.png"
         if feed_image:
-            feed_image.save(feed_path, format="PNG")
+            feed_image.save(feed_path, format="PNG", **icc_kwargs)
             exported_files["feed_image"] = str(feed_path)
 
         # 2. Story Image (9:16)
         story_path = post_dir / "render_story_9x16.png"
         if story_image:
-            story_image.save(story_path, format="PNG")
+            story_image.save(story_path, format="PNG", **icc_kwargs)
             exported_files["story_image"] = str(story_path)
 
         # 3. Caption TXT
@@ -91,7 +97,7 @@ class ExportPipeline:
                 game_title=game.name if game else None,
             )
             mockup_path = post_dir / "instagram_mockup_preview.png"
-            mockup_img.save(mockup_path, format="PNG")
+            mockup_img.save(mockup_path, format="PNG", **icc_kwargs)
             exported_files["instagram_mockup"] = str(mockup_path)
         except Exception as e:
             logger.warning(f"Failed to render instagram mockup: {e}")

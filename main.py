@@ -148,7 +148,15 @@ from core.models import (
     utc_now_iso,
     validate_publishable,
 )
-from core.photo_engine import PhotoConfig, PhotoEngine, safe_cv2_read, safe_cv2_write
+from core.media_metadata import strip_image_metadata
+from core.photo_engine import (
+    PhotoConfig,
+    PhotoEngine,
+    load_pil_rgb_bounded,
+    safe_cv2_read_bounded,
+    safe_cv2_write,
+    save_image_srgb,
+)
 from core.publishers import resolve_publisher_tag, seed_default_publishers, sync_publishers_from_games
 from core.renderer import Composer4K
 from services.alerter import send_alert
@@ -4220,6 +4228,24 @@ def validate_upload_path(target: Union[str, Path]) -> Path:
     return resolved
 
 
+def _relative_media_path(path: Path) -> str:
+    """Workspace-relative POSIX path when possible (matches upload file_path).
+
+    Pure string arithmetic — deliberately no resolve() so this helper never
+    touches the filesystem.
+    """
+    try:
+        norm = os.path.normpath(str(path))
+        if not os.path.isabs(norm):
+            norm = os.path.normpath(os.path.join(str(Path.cwd()), norm))
+        cwd = os.path.normpath(str(Path.cwd()))
+        if norm.startswith(cwd + os.sep):
+            return Path(norm).relative_to(cwd).as_posix()
+        return Path(norm).as_posix()
+    except (ValueError, OSError):
+        return path.as_posix()
+
+
 # ============================================================
 # Photo Engine Endpoints
 # ============================================================
@@ -4229,6 +4255,10 @@ def _downscale_on_ingest(path: Path, max_dim: int = 3000) -> None:
     Bounds stored uploads so later cv2/PIL decodes can't OOM a small host.
     PIL's draft() asks the JPEG decoder to reduce during decode — the full-res
     bitmap is never materialized. No-op for small images and non-decodables.
+
+    Legacy helper kept for callers that need it: the upload endpoint no
+    longer calls it because the master must stay byte-lossless (plan 074) —
+    bounded decode-time reads replaced in-place re-encoding.
     """
     try:
         with Image.open(path) as img:
@@ -4306,16 +4336,24 @@ async def api_photo_upload(
             "duration_s": round(duration_s, 1),
         }
 
-    # Downscale before validation: PIL draft() reduces during decode, so the
-    # full-res bitmap never hits RAM; cv2.imdecode then sees a bounded image.
-    _downscale_on_ingest(target_path)
-
-    # Validate decodable image
+    # Metadata (EXIF/GPS/XMP/IPTC) must never survive on disk under a
+    # predictable URL; strip losslessly, keeping only Orientation + ICC.
     try:
-        img = safe_cv2_read(target_path)
+        if strip_image_metadata(target_path):
+            logger.info(f"Stripped image metadata: {filename}")
+    except Exception as e:
+        logger.warning(f"Metadata strip skipped for {target_path}: {e}")
+
+    # Master invariant: the stored upload is the metadata-stripped ORIGINAL
+    # bytes — never re-encoded or downscaled in place. Lossy compression is
+    # applied exactly once, at publish/export time by process-final. Reads
+    # are bounded at decode time instead (JPEG draft + thumbnail), which is
+    # what _downscale_on_ingest was protecting.
+    try:
+        probe = safe_cv2_read_bounded(target_path, max_dim=1024)
     except Exception:
-        img = None
-    if img is None:
+        probe = None
+    if probe is None:
         target_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Invalid image format. Supported formats: JPEG, PNG, WebP")
 
@@ -4323,8 +4361,8 @@ async def api_photo_upload(
         "file_path": str(target_path).replace("\\", "/"),
         "filename": filename,
         "media_kind": "image",
-        "width": int(img.shape[1]),
-        "height": int(img.shape[0]),
+        "width": int(upload_meta["width"]),
+        "height": int(upload_meta["height"]),
     }
 
 
@@ -4428,6 +4466,46 @@ def api_photo_ops_catalog():
     return {"ops": photo_ops.catalog()}
 
 
+@app.get("/api/photo/master")
+def api_photo_master(image_path: str):
+    """Resolves the lossless master for a (possibly processed) upload path.
+
+    process-final writes processed_<ts>.json with the master it read; this
+    endpoint returns the master when the sidecar exists and points at a file
+    that still exists, otherwise the queried path itself.
+    """
+    img_path = validate_upload_path(image_path)
+    # Containment re-proven inline so the file accesses below sit in the
+    # dominating prefix guard, not behind a helper boundary.
+    uploads_root = os.path.normpath(str(Path.cwd() / "assets/uploads"))
+    norm = os.path.normpath(str(img_path))
+    if not norm.startswith(uploads_root + os.sep):
+        raise HTTPException(status_code=400, detail="image_path must stay inside assets/uploads")
+    if not os.path.isfile(norm):
+        raise HTTPException(status_code=404, detail="Input image not found")
+    is_processed = os.path.basename(norm).startswith("processed_")
+    master_path = _relative_media_path(Path(norm))
+    if is_processed:
+        sidecar = os.path.splitext(norm)[0] + ".json"
+        if os.path.isfile(sidecar):
+            try:
+                with open(sidecar, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                candidate = data.get("master_path")
+                if candidate:
+                    resolved = validate_upload_path(candidate)
+                    rnorm = os.path.normpath(str(resolved))
+                    if rnorm.startswith(uploads_root + os.sep) and os.path.isfile(rnorm):
+                        master_path = _relative_media_path(Path(rnorm))
+            except (ValueError, OSError, json.JSONDecodeError):
+                pass
+    return {
+        "image_path": _relative_media_path(Path(norm)),
+        "master_path": master_path,
+        "is_processed": is_processed,
+    }
+
+
 @app.post("/api/photo/process-preview")
 def api_photo_process_preview(payload: PhotoProcessPayload):
     """Fast preview processing (<40ms) with proxy generation and safe path checking."""
@@ -4436,7 +4514,7 @@ def api_photo_process_preview(payload: PhotoProcessPayload):
         raise HTTPException(status_code=404, detail="Input image not found")
 
     try:
-        raw_img = safe_cv2_read(img_path)
+        raw_img = safe_cv2_read_bounded(img_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
 
@@ -4462,7 +4540,7 @@ def _run_photo_process_final(payload: PhotoProcessPayload) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Input image not found")
 
     try:
-        raw_img = safe_cv2_read(img_path)
+        raw_img = safe_cv2_read_bounded(img_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
 
@@ -4475,11 +4553,25 @@ def _run_photo_process_final(payload: PhotoProcessPayload) -> Dict[str, Any]:
 
     out_name = f"processed_{int(datetime.now(timezone.utc).timestamp())}.jpg"
     out_path = Path("assets/uploads") / out_name
-    safe_cv2_write(out_path, sharpened, quality=95)
+    # The single lossy compression step of the whole pipeline, written as
+    # tagged sRGB. Every edit re-reads the lossless master instead.
+    save_image_srgb(out_path, sharpened, quality=95)
+
+    # Sidecar links the derived output back to its lossless master so a
+    # later edit session can resume from the original, never this JPEG.
+    master_rel = _relative_media_path(img_path)
+    try:
+        out_path.with_suffix(".json").write_text(
+            json.dumps({"master_path": master_rel, "saved_at": utc_now_iso()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning(f"Could not write master sidecar for {out_path.name}: {e}")
 
     return {
         "file_path": str(out_path).replace("\\", "/"),
         "file_url": f"/assets/uploads/{out_name}",
+        "master_path": master_rel,
         "width": int(sharpened.shape[1]),
         "height": int(sharpened.shape[0]),
     }
@@ -4510,7 +4602,7 @@ def _run_photo_detail_preview(payload: DetailPreviewPayload) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Input image not found")
 
     try:
-        raw_img = safe_cv2_read(img_path)
+        raw_img = safe_cv2_read_bounded(img_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
 
@@ -4589,7 +4681,7 @@ def api_photo_auto_plan(payload: AutoPlanPayload):
         raise HTTPException(status_code=404, detail="Input image not found")
 
     try:
-        img = safe_cv2_read(img_path)
+        img = safe_cv2_read_bounded(img_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
 
@@ -5037,12 +5129,12 @@ def api_render_copy_mockup(payload: MockupPreviewPayload):
         norm_img = os.path.normpath(str(safe_image_path))
         if norm_img.startswith(os.path.normpath(os.getcwd()) + os.sep) and os.path.isfile(norm_img):
             try:
-                feed_pil = Image.open(norm_img)
+                feed_pil = load_pil_rgb_bounded(norm_img)
             except Exception:
                 pass
     if feed_pil is None and game and game.image_local_path and Path(game.image_local_path).exists():
         try:
-            feed_pil = Image.open(game.image_local_path)
+            feed_pil = load_pil_rgb_bounded(game.image_local_path)
         except Exception:
             pass
 
@@ -5094,14 +5186,14 @@ def api_export_post(
         norm_feed = os.path.normpath(str(safe_feed_path))
         if norm_feed.startswith(os.path.normpath(os.getcwd()) + os.sep) and os.path.isfile(norm_feed):
             try:
-                feed_pil = Image.open(norm_feed)
+                feed_pil = load_pil_rgb_bounded(norm_feed)
             except Exception:
                 pass
     elif post.thumbnail_url:
         local_p = Path(post.thumbnail_url.lstrip("/"))
         if local_p.exists():
             try:
-                feed_pil = Image.open(local_p)
+                feed_pil = load_pil_rgb_bounded(local_p)
             except Exception:
                 pass
     if not feed_pil and post.media_paths:
@@ -5109,7 +5201,7 @@ def api_export_post(
             p = Path(mp.lstrip("/")) if mp.startswith("/") else Path(mp)
             if p.exists():
                 try:
-                    feed_pil = Image.open(p)
+                    feed_pil = load_pil_rgb_bounded(p)
                     break
                 except Exception:
                     pass
@@ -5120,7 +5212,7 @@ def api_export_post(
         norm_story = os.path.normpath(str(safe_story_path))
         if norm_story.startswith(os.path.normpath(os.getcwd()) + os.sep) and os.path.isfile(norm_story):
             try:
-                story_pil = Image.open(norm_story)
+                story_pil = load_pil_rgb_bounded(norm_story)
             except Exception:
                 pass
 

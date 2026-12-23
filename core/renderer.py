@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple, Union
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from core.models import BoardGame
+from core.photo_engine import load_pil_rgb_bounded
 
 
 def create_god_rays(
@@ -157,13 +158,13 @@ class Composer4K:
         hero_img: Optional[Image.Image] = None
         if hero_image_path and Path(hero_image_path).exists():
             try:
-                hero_img = Image.open(str(hero_image_path)).convert("RGB")
+                hero_img = load_pil_rgb_bounded(str(hero_image_path))
             except Exception:
                 hero_img = None
 
         if hero_img is None and game.image_local_path and Path(game.image_local_path).exists():
             try:
-                hero_img = Image.open(str(game.image_local_path)).convert("RGB")
+                hero_img = load_pil_rgb_bounded(str(game.image_local_path))
             except Exception:
                 hero_img = None
 
@@ -411,7 +412,7 @@ class Composer4K:
         cover_img: Optional[Image.Image] = None
         if game and game.image_local_path and Path(game.image_local_path).exists():
             try:
-                cover_img = Image.open(str(game.image_local_path)).convert("RGB")
+                cover_img = load_pil_rgb_bounded(str(game.image_local_path))
             except Exception:
                 cover_img = None
         if cover_img is None:
