@@ -465,6 +465,8 @@ def _game_to_context(game: Optional[BoardGame]) -> Optional[BoardGameContext]:
         year_published=game.year_published,
         weight=game.weight,
         rating_avg=game.rating_avg,
+        user_rating=game.user_rating,
+        last_posted_at=game.last_posted_at,
         publishers=game.publishers,
         mechanics=game.mechanics,
     )
@@ -4889,6 +4891,17 @@ def _record_generation_status(
     update_post(post_id, PostUpdate(insights=insights))
 
 
+def _card_status_for_post(post_id: Optional[str]) -> Optional[str]:
+    """Returns the kanban card status for a post, or None if unavailable."""
+    if not post_id:
+        return None
+    post = get_post(post_id)
+    if not post or not post.kanban_card_id:
+        return None
+    card = get_card(post.kanban_card_id)
+    return card.status if card else None
+
+
 @app.post("/api/copy/hooks")
 async def api_copy_hooks(
     payload: GenerateHooksPayload,
@@ -4913,6 +4926,7 @@ async def api_copy_hooks(
                 content_angle=payload.content_angle,
                 versus_game=versus_ctx,
                 game_memory=game_memory,
+                card_status=_card_status_for_post(payload.post_id),
             )
         )
         degraded = bool(getattr(result, "degraded", False))
@@ -4997,11 +5011,17 @@ async def api_copy_compose(
             pub_name = p
             break
 
+    card_status = _card_status_for_post(payload.post_id)
     try:
         hook_text = (payload.hook_text or "").strip()
         if not hook_text:
             hooks_res = await llm_copywriter.generate_hooks(
-                HookGenerationRequest(raw_notes=payload.notes, game=game_ctx, game_memory=game_memory)
+                HookGenerationRequest(
+                    raw_notes=payload.notes,
+                    game=game_ctx,
+                    game_memory=game_memory,
+                    card_status=card_status,
+                )
             )
             hook_text = hooks_res.hooks.get(payload.hook_variant) or next(
                 iter(hooks_res.hooks.values()), ""
@@ -5017,6 +5037,7 @@ async def api_copy_compose(
             content_angle=payload.content_angle,
             versus_game=versus_ctx,
             game_memory=game_memory,
+            card_status=card_status,
         )
         # Threads variant rides along in the same LLM call (or deterministic
         # trim of the composed caption) — no second provider round-trip.

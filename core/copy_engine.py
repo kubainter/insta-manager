@@ -53,6 +53,77 @@ class AntiSlopViolation(Exception):
     pass
 
 
+_METADATA_CLAUSE_PATTERNS = (
+    re.compile(r"ostatnio\s+o?publikowan[aeyoi]\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"ostatnia\s+publikacja\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"brak\s+publikacji\s+od\s+[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"status\s+karty(?:\s+w\s+pipeline)?\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(
+        r"status\s*:\s*(?:ideas|preparing|studio|approved|scheduled|published|archived)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\(\s*(?:z\s+)?(?:(?:moj[aą]\s+)?ocen[aąeęy]\s+)?(?:bgg|operatora)(?:\s*\(własna\))?\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10\s*\)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|(?<=[\s,.;]))(?:z\s+)?(?:moj[aą]\s+)?ocen[aąeęy]\s+(?:bgg|operatora)(?:\s*\(własna\))?\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|(?<=[\s,.;]))bgg\s*[:=]\s*\d+(?:[.,]\d+)?\s*/\s*10", re.IGNORECASE),
+    re.compile(
+        r"nigdy\s+nie\s+by[łl][aoiyę]?\s+o?publikowan[aeyoi](?:\s+w\s+żadnym\s+kanale)?",
+        re.IGNORECASE,
+    ),
+)
+
+
+def contains_metadata_leak(text: str) -> bool:
+    """Returns True if text contains internal card/system metadata clauses."""
+    src = text or ""
+    return any(pat.search(src) for pat in _METADATA_CLAUSE_PATTERNS)
+
+
+def strip_metadata_clauses(text: str) -> str:
+    """
+    Removes internal card/system metadata clauses (publication recency, card
+    status, bare BGG/operator rating dumps) while preserving real gameplay prose.
+    Returns the input unchanged when no metadata pattern matched.
+    """
+    out = text or ""
+    matched = False
+    for pat in _METADATA_CLAUSE_PATTERNS:
+        new_out, count = pat.subn(" ", out)
+        if count:
+            matched = True
+            out = new_out
+
+    if not matched:
+        return out
+
+    # Collapse leftover punctuation, empty parens, and whitespace only around removed clauses.
+    # Normalize tabs/runs of spaces first and trim lines with str methods to stay strictly O(n)
+    # (avoids CodeQL py/polynomial-redos on repeated '\t').
+    out = re.sub(r"[ \t]+", " ", out)
+    out = re.sub(r"\( ?z? ?\)", " ", out)
+    out = re.sub(r" ([.,;:!?])", r"\1", out)
+    out = re.sub(r",(?: ?,)+", ",", out)
+    out = re.sub(r", ?\.", ".", out)
+    out = re.sub(r"\. ?,", ".", out)
+    out = re.sub(r"\. +\.", ".", out)
+    out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
+    out = re.sub(r";(?: ?;)+", ";", out)
+    out = "\n".join(
+        line.lstrip(" ,.;:–—").rstrip(" ,;–—")
+        for line in out.splitlines()
+    )
+    out = re.sub(r" {2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    if out in {".", ",", ";", ":"}:
+        return ""
+    return out
+
+
 def sanitize_llm_artifacts(text: str) -> Tuple[str, List[str]]:
     """
     Strips the classic LLM-output artifacts that make copy read as generated:
@@ -175,20 +246,25 @@ class CopyEngine:
             raise ValueError(err)
 
         gname = game.name if game else "tej planszówce"
+        clean_notes = strip_metadata_clauses(notes.strip())
+        if not clean_notes:
+            raise ValueError(
+                "Notatki zawierają wyłącznie metadane systemowe. Dodaj konkret o grze lub partii."
+            )
 
         # Neutral openers — never fabricate gameplay facts the notes don't mention
         # (notes may be a session report, an anticipation/unboxing teaser, or a review).
-        situational = f"Emocje wokół {gname} — {notes.strip()}"
+        situational = f"Emocje wokół {gname} — {clean_notes}"
 
         # 2. Dilemma hook (choice or open question arising from the notes)
-        dilemma = f"Wielkie pytanie wokół {gname}: {notes.strip()}"
+        dilemma = f"Wielkie pytanie wokół {gname}: {clean_notes}"
 
         # 3. Mechanic hook (concrete detail / gameplay angle)
         mechanic_name = game.mechanics[0] if game and game.mechanics else "decyzyjność"
-        mechanic = f"{gname} i jej mechanika ({mechanic_name}) — {notes.strip()}"
+        mechanic = f"{gname} i jej mechanika ({mechanic_name}) — {clean_notes}"
 
         # 4. Community question hook (direct challenge to fellow players)
-        community = f"A Wy jak widzicie {gname}? {notes.strip()}"
+        community = f"A Wy jak widzicie {gname}? {clean_notes}"
 
         hooks = {
             "situational": self.sanitize_text(situational),
@@ -216,7 +292,11 @@ class CopyEngine:
         chosen_hook = hooks[hook_variant]
 
         # The hooks already carry the notes — don't paste them a second time.
-        body_lines = [chosen_hook] if notes.strip() in chosen_hook else [chosen_hook, "", notes.strip()]
+        clean_notes = strip_metadata_clauses(notes.strip())
+        if not clean_notes or clean_notes in chosen_hook:
+            body_lines = [chosen_hook]
+        else:
+            body_lines = [chosen_hook, "", clean_notes]
 
         if game and (game.min_players or game.playing_time or game.weight):
             meta_details = []
@@ -224,8 +304,6 @@ class CopyEngine:
                 meta_details.append(f"⏱ Czas: {game.playing_time} min")
             if game.weight:
                 meta_details.append(f"⚖ Złożoność: {game.weight:.2f}/5")
-            if game.rating_avg:
-                meta_details.append(f"★ Ocena BGG: {game.rating_avg:.1f}")
             if meta_details:
                 body_lines.append("")
                 body_lines.append(" • ".join(meta_details))

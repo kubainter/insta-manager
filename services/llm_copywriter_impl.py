@@ -21,7 +21,13 @@ from contracts.llm_copywriter import (
     RefinedCaptionResult,
     ToneStyle,
 )
-from core.copy_engine import AI_SLOP_BLACKLIST, CopyEngine, sanitize_llm_artifacts
+from core.copy_engine import (
+    AI_SLOP_BLACKLIST,
+    CopyEngine,
+    contains_metadata_leak,
+    sanitize_llm_artifacts,
+    strip_metadata_clauses,
+)
 from core.models import BoardGame
 
 logger = logging.getLogger(__name__)
@@ -69,7 +75,8 @@ ZASADY ANTY-AI (STANDARD REDAKCYJNY):
 7. CUDZYSŁOWY: Tylko proste " i ', nigdy drukarskie „ ” « ».
 8. ZAKAZ ENCYCLOPEDYCZNEGO OTWARCIA: NIGDY nie zaczynaj definicją gry ani schematem "X to gra", "X to tytuł osadzony w", "w grze X gracze wcielają się". To jest bełkot opisowy. Hook ma wychodzić z doświadczenia, napięcia, opinii albo konkretnego zgrzytu.
 9. STRUKTURA TREŚCI: otwarcie = doświadczenie/opinia/napięcie; rozwinięcie = konkretne szczegóły i osobisty stosunek do gry; fakty z bloku BGG są tylko przyprawą i kotwicą poprawności, nigdy trzonem posta. Uczciwe podgryzanie mankamentów jest mile widziane, gdy wynika z notatek albo historycznych opinii autora.
-10. FORMAT: Odpowiadasz WYŁĄCZNIE poprawnym obiektem JSON — bez markdowna, bez komentarzy, bez bloków kodu."""
+10. FORMAT: Odpowiadasz WYŁĄCZNIE poprawnym obiektem JSON — bez markdowna, bez komentarzy, bez bloków kodu.
+11. KONTEKST WEWNĘTRZNY (ZERO WYCIEKU METADANYCH): Pola systemowe karty (ocena operatora, data ostatniej publikacji, status w pipeline) służą WYŁĄCZNIE do doboru tonu i kąta. NIGDY nie cytuj ich dosłownie w treści posta, hookach ani Threads (zakaz fraz typu "ocena BGG 10/10", "ostatnio publikowana: nigdy", "nigdy nie była publikowana", "status: ideas"). Ocenę operatora oddaj tonem i zaangażowaniem, nie liczbą — chyba że operator sam wyraźnie wpisał ją jako świadomą opinię w tekście posta."""
 
 HOOKS_USER_PROMPT = """Na podstawie notatek twórcy wygeneruj DOKŁADNIE 4 różne warianty otwarcia (hook) na post o grze planszowej.
 
@@ -85,6 +92,8 @@ WARIANTY (każdy 1-2 zdania, max ~200 znaków) — adaptuj je do tego, o czym s�
 - "dilemma": punkt decyzyjny lub wątpliwość wynikająca z notatek — bolesny wybór w partii LUB pytanie "co kryje pudełko" gdy gra jeszcze nie była grana
 - "mechanic": konkret z gry lub z notatek — mechanika, komponent, rozmiar, detal; jeśli partia się nie odbyła: to co twórca wie/obserwuje o grze
 - "community": bezpośrednie pytanie do obserwujących o ich doświadczenia, opinie lub strategie
+
+Nie cytuj dosłownie metadanych z bloku KONTEKST WEWNĘTRZNY ani fraz systemowych ("ostatnio publikowana", "status", gołe "Ocena BGG X/10") — używaj ich wyłącznie do doboru tonu.
 
 Odpowiedz JSON-em:
 {{"situational": "...", "dilemma": "...", "mechanic": "...", "community": "..."}}"""
@@ -110,6 +119,7 @@ ZASADY:
 3. Napisz TYLKO treść posta (body) — BEZ hashtagów w środku tekstu.
 4. Osobno zaproponuj hashtag'i w polu "hashtags": maksymalnie 5, w tym zawsze #botangrasam, jeden kategorii (np. #gryplanszowe lub #soloboardgaming) i tag gry/wydawcy.
 5. W polu "threads_text" napisz wariant pod Threads: MAKSYMALNIE 500 znaków, konwersacyjny, jedna myśl, ZERO hashtagów (na Threads wyglądają na spam), bez linków.
+6. Nie cytuj dosłownie metadanych z bloku KONTEKST WEWNĘTRZNY ani fraz systemowych ("ostatnio publikowana", "status", gołe "Ocena BGG X/10") — używaj ich wyłącznie do doboru tonu.
 
 Odpowiedz JSON-em:
 {{"caption": "treść posta bez hashtagów", "hashtags": ["#botangrasam", "..."], "threads_text": "wariant ≤500 znaków"}}"""
@@ -839,12 +849,32 @@ class LLMCopywriter(LLMCopywriterContract):
         if game.weight:
             facts.append(f"Ciężar (BGG): {game.weight}/5")
         if game.rating_avg:
-            facts.append(f"Ocena (BGG): {game.rating_avg}/10")
+            facts.append(f"Ocena społeczności (BGG): {game.rating_avg}/10")
 
         facts_str = "\n".join(facts)
         return (
             f"{label}:\nFAKTY O GRZE (BGG):\n{facts_str}\n"
             "ZASADA: Fakty niewymienione w powyższym bloku FAKTY O GRZE nie mogą być podawane jako fakty w tekście."
+        )
+
+    @staticmethod
+    def _internal_context_block(
+        game: Optional[BoardGameContext],
+        card_status: Optional[str] = None,
+    ) -> str:
+        """Fenced internal card metadata — tone/angle signal only, never quoted."""
+        lines: List[str] = []
+        if game is not None:
+            if game.user_rating is not None:
+                lines.append(f"- Ocena operatora (własna): {game.user_rating}/10")
+            lines.append(f"- Ostatnio publikowana: {game.last_posted_at or 'nigdy'}")
+        if card_status:
+            lines.append(f"- Status karty w pipeline: {card_status}")
+        if not lines:
+            return ""
+        return (
+            "\n\nKONTEKST WEWNĘTRZNY (TYLKO DO DOBORU TONU — NIE CYTOWAĆ DOSŁOWNIE):\n"
+            + "\n".join(lines)
         )
 
     def _angle_block(
@@ -965,17 +995,31 @@ class LLMCopywriter(LLMCopywriterContract):
         core_game = self._to_core_game(request.game)
         flagged: List[str] = []
 
+        prompt_notes = strip_metadata_clauses(notes)
+        if not prompt_notes:
+            raise ValueError(
+                "Notatki zawierają wyłącznie metadane systemowe. Dodaj konkret o grze lub partii."
+            )
+
         try:
-            user_prompt = HOOKS_USER_PROMPT.format(
-                notes=notes,
-                game_context=self._describe_game(request.game),
-            ) + self._angle_block(request.content_angle, request.versus_game) + self._memory_block(request.game_memory)
+            user_prompt = (
+                HOOKS_USER_PROMPT.format(
+                    notes=prompt_notes,
+                    game_context=self._describe_game(request.game),
+                )
+                + self._angle_block(request.content_angle, request.versus_game)
+                + self._memory_block(request.game_memory)
+                + self._internal_context_block(request.game, request.card_status)
+            )
             data = await self._llm_json_call(ANTI_SLOP_SYSTEM_PROMPT + self._persona_block(), user_prompt)
 
             hooks: Dict[str, str] = {}
             fallback_hooks = self.fallback.generate_hooks(notes, game=core_game)
             for variant in HOOK_VARIANTS:
                 text, _ = sanitize_llm_artifacts(str(data.get(variant, "")).strip())
+                if text and contains_metadata_leak(text):
+                    logger.warning("Stripped internal metadata leak from LLM hook variant '%s'", variant)
+                    text = strip_metadata_clauses(text)
                 is_clean, violations = self.audit_anti_slop(text) if text else (True, [])
                 if not text or not is_clean:
                     flagged.extend(violations)
@@ -1017,6 +1061,7 @@ class LLMCopywriter(LLMCopywriterContract):
         versus_game: Optional[BoardGameContext] = None,
         *,
         game_memory: Optional[Dict[str, Any]] = None,
+        card_status: Optional[str] = None,
     ) -> RefinedCaptionResult:
         clean_notes = (notes or "").strip()
         valid, err = self.fallback.validate_notes(clean_notes)
@@ -1039,18 +1084,32 @@ class LLMCopywriter(LLMCopywriterContract):
                 if publisher_name else publisher_ig_handle
             )
 
+        prompt_notes = strip_metadata_clauses(clean_notes)
+        if not prompt_notes:
+            raise ValueError(
+                "Notatki zawierają wyłącznie metadane systemowe. Dodaj konkret o grze lub partii."
+            )
+
         try:
-            user_prompt = CAPTION_USER_PROMPT.format(
-                hook=hook,
-                notes=clean_notes,
-                game_context=self._describe_game(game),
-                tone=tone,
-                tone_hint=TONE_HINTS.get(tone, TONE_HINTS["authentic_player"]),
-                publisher=publisher_prompt,
-            ) + self._angle_block(content_angle, versus_game) + self._memory_block(game_memory)
+            user_prompt = (
+                CAPTION_USER_PROMPT.format(
+                    hook=hook,
+                    notes=prompt_notes,
+                    game_context=self._describe_game(game),
+                    tone=tone,
+                    tone_hint=TONE_HINTS.get(tone, TONE_HINTS["authentic_player"]),
+                    publisher=publisher_prompt,
+                )
+                + self._angle_block(content_angle, versus_game)
+                + self._memory_block(game_memory)
+                + self._internal_context_block(game, card_status)
+            )
             data = await self._llm_json_call(ANTI_SLOP_SYSTEM_PROMPT + self._persona_block(), user_prompt)
 
             body_text, _ = sanitize_llm_artifacts(str(data.get("caption", "")).strip())
+            if body_text and contains_metadata_leak(body_text):
+                logger.warning("Stripped internal metadata leak from LLM caption body")
+                body_text = strip_metadata_clauses(body_text)
             is_clean, violations = self.audit_anti_slop(body_text)
             if not body_text or not is_clean:
                 raise ValueError(f"LLM caption rejected (violations: {violations})")
@@ -1064,6 +1123,9 @@ class LLMCopywriter(LLMCopywriterContract):
             # audited + clamped to the platform limit, else trimmed fallback.
             candidate, _ = sanitize_llm_artifacts(str(data.get("threads_text", "")).strip())
             candidate = self._strip_threads_hashtags(candidate)
+            if candidate and contains_metadata_leak(candidate):
+                logger.warning("Stripped internal metadata leak from LLM threads_text")
+                candidate = strip_metadata_clauses(candidate)
             th_clean, _ = self.audit_anti_slop(candidate)
             if candidate and th_clean:
                 threads_text = self._truncate(candidate, self.THREADS_LIMIT)
@@ -1072,7 +1134,8 @@ class LLMCopywriter(LLMCopywriterContract):
             self._last_provider = "template-fallback"
             degraded = True
             hashtags = self.fallback.generate_hashtags(game=core_game, publisher_tag=publisher_ig_handle)
-            body_lines = [hook] if clean_notes in hook else [hook, "", clean_notes]
+            stripped_notes = strip_metadata_clauses(clean_notes)
+            body_lines = [hook] if (not stripped_notes or stripped_notes in hook) else [hook, "", stripped_notes]
             if publisher_ig_handle:
                 body_lines.append("")
                 body_lines.append(f"Wydawca: {publisher_ig_handle}")

@@ -31,7 +31,7 @@ def test_describe_game_with_all_fields():
     assert "Liczba graczy: 1-4" in result
     assert "Czas gry: 60-120 min" in result
     assert "Ciężar (BGG): 4.9/5" in result
-    assert "Ocena (BGG): 8.7/10" in result
+    assert "Ocena społeczności (BGG): 8.7/10" in result
     assert "ZASADA: Fakty niewymienione" in result
 
 def test_describe_game_minimal_fields():
