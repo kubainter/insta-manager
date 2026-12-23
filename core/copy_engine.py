@@ -53,6 +53,43 @@ class AntiSlopViolation(Exception):
     pass
 
 
+_METADATA_CLAUSE_PATTERNS = (
+    re.compile(r"ostatnio\s+publikowan[aey]\s*:\s*[^.\n]+", re.IGNORECASE),
+    re.compile(r"ostatnia\s+publikacja\s*:\s*[^.\n]+", re.IGNORECASE),
+    re.compile(r"brak\s+publikacji\s+od\s+[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"status(?:\s+karty)?\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"(?:^|[\s,.;])(?:moja\s+)?ocena\s+bgg\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10", re.IGNORECASE),
+    re.compile(r"nigdy\s+nie\s+był[ao]\s+publikowan[aey]", re.IGNORECASE),
+)
+
+
+def strip_metadata_clauses(text: str) -> str:
+    """
+    Removes internal card/system metadata clauses (publication recency, card
+    status, bare BGG rating dumps) while preserving real gameplay/opinion prose.
+    """
+    out = text or ""
+    for pat in _METADATA_CLAUSE_PATTERNS:
+        out = pat.sub(" ", out)
+
+    # Collapse leftover punctuation and whitespace around removed clauses.
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out)
+    out = re.sub(r",\s*,+", ",", out)
+    out = re.sub(r",\s*\.", ".", out)
+    out = re.sub(r"\.\s*,", ".", out)
+    out = re.sub(r"\.\s+\.", ".", out)
+    out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
+    out = re.sub(r";\s*;+", ";", out)
+    out = re.sub(r"(?m)^[\s,.;:–—-]+", "", out)
+    out = re.sub(r"(?m)[\s,;–—-]+$", "", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    if out in {".", ",", ";", ":"}:
+        return ""
+    return out
+
+
 def sanitize_llm_artifacts(text: str) -> Tuple[str, List[str]]:
     """
     Strips the classic LLM-output artifacts that make copy read as generated:
@@ -175,20 +212,23 @@ class CopyEngine:
             raise ValueError(err)
 
         gname = game.name if game else "tej planszówce"
+        clean_notes = strip_metadata_clauses(notes.strip())
+        if not clean_notes:
+            clean_notes = f"Kilka konkretnych wrażeń z rozgrywki w {gname}."
 
         # Neutral openers — never fabricate gameplay facts the notes don't mention
         # (notes may be a session report, an anticipation/unboxing teaser, or a review).
-        situational = f"Emocje wokół {gname} — {notes.strip()}"
+        situational = f"Emocje wokół {gname} — {clean_notes}"
 
         # 2. Dilemma hook (choice or open question arising from the notes)
-        dilemma = f"Wielkie pytanie wokół {gname}: {notes.strip()}"
+        dilemma = f"Wielkie pytanie wokół {gname}: {clean_notes}"
 
         # 3. Mechanic hook (concrete detail / gameplay angle)
         mechanic_name = game.mechanics[0] if game and game.mechanics else "decyzyjność"
-        mechanic = f"{gname} i jej mechanika ({mechanic_name}) — {notes.strip()}"
+        mechanic = f"{gname} i jej mechanika ({mechanic_name}) — {clean_notes}"
 
         # 4. Community question hook (direct challenge to fellow players)
-        community = f"A Wy jak widzicie {gname}? {notes.strip()}"
+        community = f"A Wy jak widzicie {gname}? {clean_notes}"
 
         hooks = {
             "situational": self.sanitize_text(situational),
@@ -216,7 +256,11 @@ class CopyEngine:
         chosen_hook = hooks[hook_variant]
 
         # The hooks already carry the notes — don't paste them a second time.
-        body_lines = [chosen_hook] if notes.strip() in chosen_hook else [chosen_hook, "", notes.strip()]
+        clean_notes = strip_metadata_clauses(notes.strip())
+        if not clean_notes or clean_notes in chosen_hook:
+            body_lines = [chosen_hook]
+        else:
+            body_lines = [chosen_hook, "", clean_notes]
 
         if game and (game.min_players or game.playing_time or game.weight):
             meta_details = []
@@ -224,8 +268,6 @@ class CopyEngine:
                 meta_details.append(f"⏱ Czas: {game.playing_time} min")
             if game.weight:
                 meta_details.append(f"⚖ Złożoność: {game.weight:.2f}/5")
-            if game.rating_avg:
-                meta_details.append(f"★ Ocena BGG: {game.rating_avg:.1f}")
             if meta_details:
                 body_lines.append("")
                 body_lines.append(" • ".join(meta_details))
