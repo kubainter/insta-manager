@@ -51,11 +51,24 @@ def load_pil_rgb_bounded(file_path: Union[str, Path], max_dim: int = 3000) -> Im
     Opens an image with bounded memory: JPEG draft-decode + bounded
     thumbnail keep even 50 MP masters off the RAM ceiling, EXIF
     orientation is baked into the pixels, and ICC is converted to sRGB.
+
+    Containment is re-proven inline (normalize + prefix guard at the sink)
+    because callers include DB-driven renderer paths, not only
+    endpoint-validated ones.
     """
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Image not found: {path}")
-    with Image.open(path) as img:
+    import os as _os
+
+    from core.media_validator import allowed_media_roots
+
+    norm = _os.path.normpath(str(file_path))
+    if not _os.path.isabs(norm):
+        norm = _os.path.normpath(_os.path.join(str(Path.cwd()), norm))
+    roots = tuple(_os.path.normpath(str(r)) + _os.sep for r in allowed_media_roots())
+    if not norm.startswith(roots):
+        raise ValueError(f"Image path escapes media roots: {file_path}")
+    if not _os.path.isfile(norm):
+        raise FileNotFoundError(f"Image not found: {file_path}")
+    with Image.open(norm) as img:
         w, h = img.size
         if w * h > MAX_MASTER_PIXELS:
             raise ValueError(f"Image too large ({w}x{h}); ceiling is {MAX_MASTER_PIXELS} pixels")

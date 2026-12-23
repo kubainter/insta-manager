@@ -4229,9 +4229,19 @@ def validate_upload_path(target: Union[str, Path]) -> Path:
 
 
 def _relative_media_path(path: Path) -> str:
-    """Workspace-relative POSIX path when possible (matches upload file_path)."""
+    """Workspace-relative POSIX path when possible (matches upload file_path).
+
+    Pure string arithmetic — deliberately no resolve() so this helper never
+    touches the filesystem.
+    """
     try:
-        return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        norm = os.path.normpath(str(path))
+        if not os.path.isabs(norm):
+            norm = os.path.normpath(os.path.join(str(Path.cwd()), norm))
+        cwd = os.path.normpath(str(Path.cwd()))
+        if norm.startswith(cwd + os.sep):
+            return Path(norm).relative_to(cwd).as_posix()
+        return Path(norm).as_posix()
     except (ValueError, OSError):
         return path.as_posix()
 
@@ -4465,24 +4475,32 @@ def api_photo_master(image_path: str):
     that still exists, otherwise the queried path itself.
     """
     img_path = validate_upload_path(image_path)
-    if not img_path.exists():
+    # Containment re-proven inline so the file accesses below sit in the
+    # dominating prefix guard, not behind a helper boundary.
+    uploads_root = os.path.normpath(str(Path.cwd() / "assets/uploads"))
+    norm = os.path.normpath(str(img_path))
+    if not norm.startswith(uploads_root + os.sep):
+        raise HTTPException(status_code=400, detail="image_path must stay inside assets/uploads")
+    if not os.path.isfile(norm):
         raise HTTPException(status_code=404, detail="Input image not found")
-    is_processed = img_path.name.startswith("processed_")
-    master_path = _relative_media_path(img_path)
+    is_processed = os.path.basename(norm).startswith("processed_")
+    master_path = _relative_media_path(Path(norm))
     if is_processed:
-        sidecar = img_path.with_suffix(".json")
-        if sidecar.exists():
+        sidecar = os.path.splitext(norm)[0] + ".json"
+        if os.path.isfile(sidecar):
             try:
-                data = json.loads(sidecar.read_text(encoding="utf-8"))
+                with open(sidecar, encoding="utf-8") as fh:
+                    data = json.load(fh)
                 candidate = data.get("master_path")
                 if candidate:
                     resolved = validate_upload_path(candidate)
-                    if resolved.exists():
-                        master_path = _relative_media_path(resolved)
+                    rnorm = os.path.normpath(str(resolved))
+                    if rnorm.startswith(uploads_root + os.sep) and os.path.isfile(rnorm):
+                        master_path = _relative_media_path(Path(rnorm))
             except (ValueError, OSError, json.JSONDecodeError):
                 pass
     return {
-        "image_path": _relative_media_path(img_path),
+        "image_path": _relative_media_path(Path(norm)),
         "master_path": master_path,
         "is_processed": is_processed,
     }
