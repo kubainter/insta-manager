@@ -83,6 +83,88 @@ def test_strip_metadata_clauses_preserves_normal_prose():
     assert strip_metadata_clauses(prose) == prose
 
 
+def test_strip_metadata_clauses_handles_inflected_radar_and_parenthetical():
+    raw = (
+        "Nemesis z oceną BGG 8.4/10 (ocena BGG: 10/10), brak publikacji od 90 dni. "
+        "Ocena operatora: 9/10. W 2 rundzie zginąłem przez hałas."
+    )
+    cleaned = strip_metadata_clauses(raw)
+    assert "8.4/10" not in cleaned
+    assert "10/10" not in cleaned
+    assert "9/10" not in cleaned
+    assert "brak publikacji" not in cleaned.lower()
+    assert "Nemesis" in cleaned
+    assert "W 2 rundzie zginąłem przez hałas." in cleaned
+
+
+def test_strip_metadata_clauses_preserves_gameplay_status_and_bullets():
+    raw = "- W 3 rundzie wszedł status: zatrucie i straciłem punkt.. nadal walczę"
+    assert strip_metadata_clauses(raw) == raw
+
+
+def test_strip_metadata_clauses_stops_at_comma_after_last_published():
+    raw = "Ostatnio publikowana: nigdy, w 2 rundzie zginąłem."
+    cleaned = strip_metadata_clauses(raw)
+    assert "ostatnio publikowana" not in cleaned.lower()
+    assert "nigdy" not in cleaned.lower()
+    assert "w 2 rundzie zginąłem." in cleaned.lower()
+
+
+def test_copy_engine_rejects_metadata_only_notes():
+    import pytest
+
+    engine = CopyEngine()
+    meta_only = "Ocena BGG 10.0/10, ostatnio publikowana: nigdy, status karty: ideas."
+    with pytest.raises(ValueError, match="metadane"):
+        engine.generate_hooks(meta_only, game=_sample_game())
+
+
+def test_llm_output_metadata_leak_is_scrubbed(monkeypatch):
+    writer = LLMCopywriter()
+
+    async def leaky_json_call(sys_prompt, user_prompt):
+        if "DOKŁADNIE 4" in user_prompt:
+            return {
+                "situational": "Bronię lochu. Ocena BGG 10.0/10, ostatnio publikowana: nigdy.",
+                "dilemma": "Który bohater wejdzie pierwszy? Status karty: ideas.",
+                "mechanic": "Blokowanie korytarzy działa świetnie.",
+                "community": "Kto bronił lochu solo?",
+            }
+        return {
+            "caption": "Bronię lochu w 4 rundzie. Ocena BGG 10.0/10, nigdy nie była publikowana.",
+            "hashtags": ["#botangrasam", "#gryplanszowe", "#keep"],
+            "threads_text": "Solo loch daje radę. Ostatnio publikowana: nigdy.",
+        }
+
+    monkeypatch.setattr(writer, "_llm_json_call", leaky_json_call)
+
+    hooks_res = asyncio.run(
+        writer.generate_hooks(
+            HookGenerationRequest(
+                raw_notes="Solo bronię lochu przed bohaterami i liczę punkty ruchu.",
+                game=_sample_context(),
+                card_status="ideas",
+            )
+        )
+    )
+    for text in hooks_res.hooks.values():
+        assert "10.0/10" not in text
+        assert "ostatnio publikowana" not in text.lower()
+        assert "status karty" not in text.lower()
+
+    cap_res = asyncio.run(
+        writer.compose_caption(
+            notes="Solo bronię lochu przed bohaterami i liczę punkty ruchu.",
+            chosen_hook="Bronię lochu.",
+            game=_sample_context(),
+            card_status="ideas",
+        )
+    )
+    assert "10.0/10" not in cap_res.full_caption
+    assert "nigdy nie była publikowana" not in cap_res.full_caption.lower()
+    assert "ostatnio publikowana" not in (cap_res.threads_text or "").lower()
+
+
 # 4. CopyEngine.generate_hooks does not leak metadata in any variant
 def test_copy_engine_generate_hooks_no_metadata_leak():
     engine = CopyEngine()

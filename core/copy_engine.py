@@ -54,35 +54,60 @@ class AntiSlopViolation(Exception):
 
 
 _METADATA_CLAUSE_PATTERNS = (
-    re.compile(r"ostatnio\s+publikowan[aey]\s*:\s*[^.\n]+", re.IGNORECASE),
-    re.compile(r"ostatnia\s+publikacja\s*:\s*[^.\n]+", re.IGNORECASE),
+    re.compile(r"ostatnio\s+o?publikowan[aeyo]\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(r"ostatnia\s+publikacja\s*:\s*[^.,;\n]+", re.IGNORECASE),
     re.compile(r"brak\s+publikacji\s+od\s+[^.,;\n]+", re.IGNORECASE),
-    re.compile(r"status(?:\s+karty)?\s*:\s*[^.,;\n]+", re.IGNORECASE),
-    re.compile(r"(?:^|[\s,.;])(?:moja\s+)?ocena\s+bgg\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10", re.IGNORECASE),
-    re.compile(r"nigdy\s+nie\s+był[ao]\s+publikowan[aey]", re.IGNORECASE),
+    re.compile(r"status\s+karty\s*:\s*[^.,;\n]+", re.IGNORECASE),
+    re.compile(
+        r"status\s*:\s*(?:ideas|preparing|studio|approved|scheduled|published|archived)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\(\s*(?:(?:moja\s+)?ocen[aąeęy]\s+)?(?:bgg|operatora)\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10\s*\)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|(?<=[\s,.;]))(?:z\s+)?(?:moj[aą]\s+)?ocen[aąeęy]\s+(?:bgg|operatora)\s*[:=]?\s*\d+(?:[.,]\d+)?\s*/\s*10",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|(?<=[\s,.;]))bgg\s*[:=]\s*\d+(?:[.,]\d+)?\s*/\s*10", re.IGNORECASE),
+    re.compile(r"nigdy\s+nie\s+był[aoiyę]?\s+o?publikowan[aeyo]", re.IGNORECASE),
 )
+
+
+def contains_metadata_leak(text: str) -> bool:
+    """Returns True if text contains internal card/system metadata clauses."""
+    src = text or ""
+    return any(pat.search(src) for pat in _METADATA_CLAUSE_PATTERNS)
 
 
 def strip_metadata_clauses(text: str) -> str:
     """
     Removes internal card/system metadata clauses (publication recency, card
-    status, bare BGG rating dumps) while preserving real gameplay/opinion prose.
+    status, bare BGG/operator rating dumps) while preserving real gameplay prose.
+    Returns the input unchanged when no metadata pattern matched.
     """
     out = text or ""
+    matched = False
     for pat in _METADATA_CLAUSE_PATTERNS:
-        out = pat.sub(" ", out)
+        new_out, count = pat.subn(" ", out)
+        if count:
+            matched = True
+            out = new_out
 
-    # Collapse leftover punctuation and whitespace around removed clauses.
+    if not matched:
+        return out
+
+    # Collapse leftover punctuation and whitespace only around removed clauses.
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out)
     out = re.sub(r",\s*,+", ",", out)
     out = re.sub(r",\s*\.", ".", out)
     out = re.sub(r"\.\s*,", ".", out)
     out = re.sub(r"\.\s+\.", ".", out)
-    out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
     out = re.sub(r";\s*;+", ";", out)
-    out = re.sub(r"(?m)^[\s,.;:–—-]+", "", out)
-    out = re.sub(r"(?m)[\s,;–—-]+$", "", out)
+    out = re.sub(r"(?m)^[\s,.;:–—]+", "", out)
+    out = re.sub(r"(?m)[\s,;–—]+$", "", out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"\n{3,}", "\n\n", out).strip()
     if out in {".", ",", ";", ":"}:
@@ -214,7 +239,9 @@ class CopyEngine:
         gname = game.name if game else "tej planszówce"
         clean_notes = strip_metadata_clauses(notes.strip())
         if not clean_notes:
-            clean_notes = f"Kilka konkretnych wrażeń z rozgrywki w {gname}."
+            raise ValueError(
+                "Notatki zawierają wyłącznie metadane systemowe. Dodaj konkret o grze lub partii."
+            )
 
         # Neutral openers — never fabricate gameplay facts the notes don't mention
         # (notes may be a session report, an anticipation/unboxing teaser, or a review).

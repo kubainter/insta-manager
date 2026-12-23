@@ -21,7 +21,13 @@ from contracts.llm_copywriter import (
     RefinedCaptionResult,
     ToneStyle,
 )
-from core.copy_engine import AI_SLOP_BLACKLIST, CopyEngine, sanitize_llm_artifacts, strip_metadata_clauses
+from core.copy_engine import (
+    AI_SLOP_BLACKLIST,
+    CopyEngine,
+    contains_metadata_leak,
+    sanitize_llm_artifacts,
+    strip_metadata_clauses,
+)
 from core.models import BoardGame
 
 logger = logging.getLogger(__name__)
@@ -989,10 +995,12 @@ class LLMCopywriter(LLMCopywriterContract):
         core_game = self._to_core_game(request.game)
         flagged: List[str] = []
 
+        prompt_notes = strip_metadata_clauses(notes) or notes
+
         try:
             user_prompt = (
                 HOOKS_USER_PROMPT.format(
-                    notes=notes,
+                    notes=prompt_notes,
                     game_context=self._describe_game(request.game),
                 )
                 + self._angle_block(request.content_angle, request.versus_game)
@@ -1005,6 +1013,9 @@ class LLMCopywriter(LLMCopywriterContract):
             fallback_hooks = self.fallback.generate_hooks(notes, game=core_game)
             for variant in HOOK_VARIANTS:
                 text, _ = sanitize_llm_artifacts(str(data.get(variant, "")).strip())
+                if text and contains_metadata_leak(text):
+                    logger.warning("Stripped internal metadata leak from LLM hook variant '%s'", variant)
+                    text = strip_metadata_clauses(text)
                 is_clean, violations = self.audit_anti_slop(text) if text else (True, [])
                 if not text or not is_clean:
                     flagged.extend(violations)
@@ -1069,11 +1080,13 @@ class LLMCopywriter(LLMCopywriterContract):
                 if publisher_name else publisher_ig_handle
             )
 
+        prompt_notes = strip_metadata_clauses(clean_notes) or clean_notes
+
         try:
             user_prompt = (
                 CAPTION_USER_PROMPT.format(
                     hook=hook,
-                    notes=clean_notes,
+                    notes=prompt_notes,
                     game_context=self._describe_game(game),
                     tone=tone,
                     tone_hint=TONE_HINTS.get(tone, TONE_HINTS["authentic_player"]),
@@ -1086,6 +1099,9 @@ class LLMCopywriter(LLMCopywriterContract):
             data = await self._llm_json_call(ANTI_SLOP_SYSTEM_PROMPT + self._persona_block(), user_prompt)
 
             body_text, _ = sanitize_llm_artifacts(str(data.get("caption", "")).strip())
+            if body_text and contains_metadata_leak(body_text):
+                logger.warning("Stripped internal metadata leak from LLM caption body")
+                body_text = strip_metadata_clauses(body_text)
             is_clean, violations = self.audit_anti_slop(body_text)
             if not body_text or not is_clean:
                 raise ValueError(f"LLM caption rejected (violations: {violations})")
@@ -1099,6 +1115,9 @@ class LLMCopywriter(LLMCopywriterContract):
             # audited + clamped to the platform limit, else trimmed fallback.
             candidate, _ = sanitize_llm_artifacts(str(data.get("threads_text", "")).strip())
             candidate = self._strip_threads_hashtags(candidate)
+            if candidate and contains_metadata_leak(candidate):
+                logger.warning("Stripped internal metadata leak from LLM threads_text")
+                candidate = strip_metadata_clauses(candidate)
             th_clean, _ = self.audit_anti_slop(candidate)
             if candidate and th_clean:
                 threads_text = self._truncate(candidate, self.THREADS_LIMIT)

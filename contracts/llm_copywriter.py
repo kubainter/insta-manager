@@ -4,6 +4,8 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field
 
+from core.models import KanbanStatus
+
 
 LLMProvider = Literal["botex_cloud", "openrouter", "openai", "anthropic", "ollama"]
 ToneStyle = Literal["authentic_player", "tactical_deep_dive", "dramatic_story", "honest_critique"]
@@ -38,7 +40,7 @@ class HookGenerationRequest(BaseModel):
     # Optional per-game memory injection (controller-owned integration will provide it).
     # Expected shape: {"card": str, "excerpts": List[str], "game_title": str}
     game_memory: Optional[Dict[str, Any]] = None
-    card_status: Optional[str] = None
+    card_status: Optional[KanbanStatus] = None
 
 
 class HookOption(BaseModel):
@@ -98,7 +100,7 @@ class LLMCopywriterContract(ABC):
         versus_game: Optional[BoardGameContext] = None,
         *,
         game_memory: Optional[Dict[str, Any]] = None,
-        card_status: Optional[str] = None,
+        card_status: Optional[KanbanStatus] = None,
     ) -> RefinedCaptionResult:
         """
         Synthesizes the creator's notes and selected hook into a full, high-converting post.
