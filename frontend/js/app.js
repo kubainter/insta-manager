@@ -1173,7 +1173,16 @@ const app = createApp({
     const auditLoading = ref(false);
     const auditStatusText = ref('');
 
+    // Plan 067: one source of truth for BOTH previews — the staged proposal
+    // the operator is evaluating, then the live editor text, then the saved
+    // post state (fallback only, e.g. before the editor ref is populated).
     const activePreviewCaption = computed(() => {
+      const proposal = pendingCaptionProposal.value;
+      if (proposal && (proposal.caption || '').trim()) {
+        return (proposal.caption || '').trim();
+      }
+      const live = (activeCaption.value || '').trim();
+      if (live) return live;
       const p = activeKanbanCard.value?.post;
       return (p?.caption || p?.generated_caption || '').trim();
     });
@@ -1189,9 +1198,10 @@ const app = createApp({
 
     // Display-only counter: while a caption proposal is staged it reflects the
     // PROPOSAL's hashtag count (what the operator is evaluating); otherwise it
-    // counts hashtags in the post's current preview text. Approval-gate logic
-    // must keep using hashtagCountValid/activeHashtagCount (post state), never
-    // this display counter.
+    // counts hashtags in the current preview caption (plan 067: staged
+    // proposal -> live editor text -> post state). Approval-gate logic must
+    // keep using hashtagCountValid/activeHashtagCount (post state), never this
+    // display counter.
     const activePreviewHashtagCount = computed(() => {
       if (pendingCaptionProposal.value) {
         return pendingCaptionProposal.value.hashtag_count;
@@ -1368,6 +1378,9 @@ const app = createApp({
       handoffStatusText.value = '';
       dryRunResult.value = activeKanbanCard.value?.post?.insights?.last_dry_run || null;
       auditEvents.value = [];
+      // Plan 067: the caption previews clamp per card — never carry an
+      // expanded state over to another card's caption.
+      previewCaptionExpanded.value = false;
       if (newId) loadPreflight(newId);
     });
 
@@ -2828,6 +2841,9 @@ const app = createApp({
 
     let captionSaveTimer = null;
     const onCaptionInput = () => {
+      // A manual edit supersedes a staged proposal — the preview must never
+      // show text that is no longer what the operator is editing.
+      if (pendingCaptionProposal.value) pendingCaptionProposal.value = null;
       const tags = (activeCaption.value.match(/#[a-zA-Z0-9_ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g) || []);
       activeHashtagCount.value = tags.length;
       // Manual editing invalidates the one-step undo — the text state no

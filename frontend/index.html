@@ -1729,12 +1729,12 @@
                 <span v-else class="text-xs text-neutral-500">Brak zdjęcia</span>
               </div>
               <div class="p-3 text-xs text-neutral-200 space-y-1.5">
-                <p class="whitespace-pre-line">
+                <p class="whitespace-pre-line" data-testid="preview-caption-text">
                   <strong class="text-white mr-1">botan_gra_sam</strong>
                   <template v-if="previewCaptionExpanded || activePreviewCaption.length <= 125">{{ activePreviewCaption || '(brak opisu)' }}</template>
                   <template v-else>{{ activePreviewCaption.slice(0, 125) }}…</template>
                 </p>
-                <button v-if="activePreviewCaption.length > 125" type="button" @click="previewCaptionExpanded = !previewCaptionExpanded" class="text-[11px] text-neutral-400 hover:text-white">
+                <button v-if="activePreviewCaption.length > 125" type="button" data-testid="preview-caption-toggle" @click="previewCaptionExpanded = !previewCaptionExpanded" class="text-[11px] text-neutral-400 hover:text-white">
                   {{ previewCaptionExpanded ? 'zwiń' : '... więcej' }}
                 </button>
                 <div v-if="activeKanbanCard.post.first_comment" class="mt-2 p-2 rounded-lg bg-elevated/70 text-[11px] text-neutral-300">
@@ -2551,11 +2551,20 @@
                   <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
                 </div>
 
-                <!-- Instagram Caption Preview in Phone -->
-                <div class="text-xs text-neutral-200 whitespace-pre-line leading-relaxed max-h-48 overflow-y-auto custom-scrollbar pt-1 font-sans">
+                <!-- Instagram Caption Preview in Phone (plan 067: same live
+                     source and 125-char clamp as the "Podgląd na żywo" card) -->
+                <div data-testid="preview-caption-text" class="text-xs text-neutral-200 whitespace-pre-line leading-relaxed pt-1 font-sans">
                   <span class="font-bold text-white mr-1.5">botan_gra_sam</span>
-                  {{ activeCaption || 'Twój post pojawi się tutaj po zastosowaniu propozycji lub ręcznej edycji...' }}
+                  <template v-if="previewCaptionExpanded || activePreviewCaption.length <= 125">{{ activePreviewCaption || 'Twój post pojawi się tutaj po zastosowaniu propozycji lub ręcznej edycji...' }}</template>
+                  <template v-else>{{ activePreviewCaption.slice(0, 125) }}…</template>
                 </div>
+                <button
+                  v-if="activePreviewCaption.length > 125"
+                  type="button"
+                  data-testid="phone-preview-caption-toggle"
+                  @click="previewCaptionExpanded = !previewCaptionExpanded"
+                  class="text-[11px] text-neutral-400 hover:text-white"
+                >{{ previewCaptionExpanded ? 'zwiń' : '... więcej' }}</button>
 
                 <!-- Caption concurrency conflict recovery -->
                 <div
@@ -2881,12 +2890,12 @@
                 <span v-else class="text-xs text-neutral-500">Brak zdjęcia</span>
               </div>
               <div class="p-3 text-xs text-neutral-200 space-y-1.5">
-                <p class="whitespace-pre-line">
+                <p class="whitespace-pre-line" data-testid="preview-caption-text">
                   <strong class="text-white mr-1">botan_gra_sam</strong>
                   <template v-if="previewCaptionExpanded || activePreviewCaption.length <= 125">{{ activePreviewCaption || '(brak opisu)' }}</template>
                   <template v-else>{{ activePreviewCaption.slice(0, 125) }}…</template>
                 </p>
-                <button v-if="activePreviewCaption.length > 125" type="button" @click="previewCaptionExpanded = !previewCaptionExpanded" class="text-[11px] text-neutral-400 hover:text-white">
+                <button v-if="activePreviewCaption.length > 125" type="button" data-testid="preview-caption-toggle" @click="previewCaptionExpanded = !previewCaptionExpanded" class="text-[11px] text-neutral-400 hover:text-white">
                   {{ previewCaptionExpanded ? 'zwiń' : '... więcej' }}
                 </button>
                 <div v-if="activeKanbanCard.post.first_comment" class="mt-2 p-2 rounded-lg bg-elevated/70 text-[11px] text-neutral-300">
