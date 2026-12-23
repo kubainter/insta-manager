@@ -65,16 +65,16 @@
     input[type=range]::-webkit-slider-thumb {
       -webkit-appearance: none;
       appearance: none;
-      height: 18px;
-      width: 18px;
+      height: 24px;
+      width: 24px;
       border-radius: 50%;
       background: #F5F5F5;
       cursor: pointer;
-      margin-top: -8px;
+      margin-top: -11px;
     }
     input[type=range]::-moz-range-track { height: 2px; background: #3A3A3A; }
     input[type=range]::-moz-range-thumb {
-      height: 18px; width: 18px; border: none;
+      height: 24px; width: 24px; border: none;
       border-radius: 50%; background: #F5F5F5; cursor: pointer;
     }
 
@@ -1292,7 +1292,7 @@
               <div class="flex items-center justify-between">
                 <label for="wb-shift" class="text-[13px] font-semibold text-neutral-300">{{ studioSteps.wb }}. Balans bieli</label>
                 <div class="flex items-center gap-2">
-                  <button @click="autoWhiteBalance" :disabled="!uploadedImagePath" class="text-xs font-semibold text-ig-bright hover:text-ig-hover disabled:opacity-40 disabled:cursor-not-allowed">auto</button>
+                  <button @click="autoWhiteBalance" :disabled="!uploadedImagePath" class="text-xs font-semibold text-ig-bright hover:text-ig-hover disabled:opacity-40 disabled:cursor-not-allowed min-w-[44px] min-h-[44px] inline-flex items-center justify-center">auto</button>
                   <span v-if="Math.abs(photoSettings.wbShift) >= 20" data-testid="wb-strong-warning" class="text-[11px] font-semibold text-amber-400">(silna korekta)</span>
                   <input type="number" min="-30" max="30" step="5" aria-label="Wartość liczbowa Balans bieli" data-testid="input-wb-number" v-model.number="photoSettings.wbShift" @change="clampPhotoSettings" class="w-16 font-mono text-xs font-bold text-ig-bright bg-elevated border border-subtle rounded-lg px-2 py-0.5 text-right">
                 </div>
@@ -3306,8 +3306,8 @@
                     <input v-model="editPubHandle" placeholder="@handle" aria-label="Handle Instagram" class="w-full bg-canvas font-mono text-xs text-ig-bright rounded-lg border border-subtle px-1.5 py-1 focus:outline-none focus:border-ig-bright" />
                     <input v-model="editPubThreadsHandle" placeholder="@handle Threads (opcjonalnie)" aria-label="Handle Threads (opcjonalnie)" class="w-full bg-canvas font-mono text-xs text-neutral-300 rounded-lg border border-subtle px-1.5 py-1 focus:outline-none focus:border-ig-bright" />
                     <div class="flex items-center gap-1.5 justify-end">
-                      <label class="flex items-center gap-1 text-xs text-neutral-400 mr-auto">
-                        <input type="checkbox" v-model="editPubVerified" class="accent-ig" /> zweryfikowany
+                      <label class="flex items-center gap-1 text-xs text-neutral-400 mr-auto min-h-[44px] py-1">
+                        <input type="checkbox" v-model="editPubVerified" class="accent-ig h-5 w-5" /> zweryfikowany
                       </label>
                       <button @click="savePubEdit(pub.id)" class="px-2.5 py-1 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition">Zapisz</button>
                       <button @click="editingPubId = null" class="px-2.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 font-semibold text-xs rounded-lg transition">Anuluj</button>
@@ -3400,15 +3400,15 @@
                       <div class="min-w-0">
                         <div class="font-semibold text-neutral-200 truncate">{{ sig.name }}</div>
                         <div class="flex items-center gap-1.5 mt-0.5">
-                          <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ sig.kind }}</span>
-                          <span v-if="sig.is_default" class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-ig-faint text-ig-bright border border-ig-border">domyślna</span>
+                          <span class="text-[11px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ sig.kind }}</span>
+                          <span v-if="sig.is_default" class="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-ig-faint text-ig-bright border border-ig-border">domyślna</span>
                         </div>
                       </div>
                       <div class="flex items-center gap-1 shrink-0">
-                        <button @click="insertSignature(sig)" title="Wstaw do aktywnej treści" aria-label="Wstaw sygnaturę" class="px-2 py-1 bg-ig hover:bg-ig-hover text-white text-xs font-semibold rounded-lg transition">Wstaw</button>
-                        <button @click="setSigDefault(sig)" title="Ustaw domyślną" aria-label="Ustaw domyślną sygnaturę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></button>
-                        <button @click="startEditSig(sig)" title="Edytuj sygnaturę" aria-label="Edytuj sygnaturę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
-                        <button @click="deleteSig(sig)" title="Usuń sygnaturę" aria-label="Usuń sygnaturę" class="px-1.5 py-1 bg-subtle hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 text-xs rounded-lg transition"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                        <button @click="insertSignature(sig)" title="Wstaw do aktywnej treści" aria-label="Wstaw sygnaturę" class="px-2 py-1 bg-ig hover:bg-ig-hover text-white text-xs font-semibold rounded-lg transition min-w-[44px] min-h-[44px] inline-flex items-center justify-center">Wstaw</button>
+                        <button @click="setSigDefault(sig)" title="Ustaw domyślną" aria-label="Ustaw domyślną sygnaturę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition min-w-[44px] min-h-[44px] inline-flex items-center justify-center"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></button>
+                        <button @click="startEditSig(sig)" title="Edytuj sygnaturę" aria-label="Edytuj sygnaturę" class="px-1.5 py-1 bg-subtle hover:bg-neutral-700 text-neutral-300 text-xs rounded-lg transition min-w-[44px] min-h-[44px] inline-flex items-center justify-center"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
+                        <button @click="deleteSig(sig)" title="Usuń sygnaturę" aria-label="Usuń sygnaturę" class="px-1.5 py-1 bg-subtle hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 text-xs rounded-lg transition min-w-[44px] min-h-[44px] inline-flex items-center justify-center"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
                       </div>
                     </div>
                     <p class="text-neutral-400 whitespace-pre-wrap line-clamp-2">{{ sig.content }}</p>
@@ -3549,8 +3549,8 @@
               <option value="evergreen">Evergreen</option>
             </select>
           </div>
-          <label class="flex items-center gap-2 text-xs text-neutral-300 pb-2">
-            <input type="checkbox" v-model="candidateFilters.due_only" @change="fetchCandidates" class="rounded border-subtle bg-elevated text-ig focus:ring-ig">
+          <label class="flex items-center gap-2 text-xs text-neutral-300 min-h-[44px] py-1">
+            <input type="checkbox" v-model="candidateFilters.due_only" @change="fetchCandidates" class="rounded border-subtle bg-elevated text-ig focus:ring-ig h-5 w-5">
             tylko gotowe do decyzji
           </label>
           <button @click="candidateFilters = { status: '', relation_to_shelf: '', source_type: '', time_sensitivity: '', due_only: true }; fetchCandidates()" class="px-3 py-2 bg-elevated hover:bg-subtle text-neutral-300 font-semibold text-xs rounded-lg border border-subtle transition">Wyczyść</button>
@@ -3575,10 +3575,10 @@
                 :data-testid="'candidate-row-' + candidate.id"
               >
                 <div class="flex flex-wrap items-center gap-1.5 mb-1.5">
-                  <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border" :class="candidateStatusClass(candidate.status)">{{ candidateStatusLabels[candidate.status] || candidate.status }}</span>
-                  <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-elevated text-neutral-300 border border-subtle">{{ candidateRelationLabels[candidate.relation_to_shelf] || candidate.relation_to_shelf }}</span>
-                  <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ candidateSourceLabels[candidate.source_type] || candidate.source_type }}</span>
-                  <span class="text-[10px] text-neutral-500 ml-auto">{{ formatDateTime(candidate.source_published_at || candidate.created_at) }}</span>
+                  <span class="text-[11px] font-bold px-1.5 py-0.5 rounded border" :class="candidateStatusClass(candidate.status)">{{ candidateStatusLabels[candidate.status] || candidate.status }}</span>
+                  <span class="text-[11px] font-bold px-1.5 py-0.5 rounded bg-elevated text-neutral-300 border border-subtle">{{ candidateRelationLabels[candidate.relation_to_shelf] || candidate.relation_to_shelf }}</span>
+                  <span class="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ candidateSourceLabels[candidate.source_type] || candidate.source_type }}</span>
+                  <span class="text-[11px] text-neutral-500 ml-auto">{{ formatDateTime(candidate.source_published_at || candidate.created_at) }}</span>
                 </div>
                 <div class="text-sm font-semibold text-white leading-snug">{{ candidate.title }}</div>
                 <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-neutral-400">
@@ -3601,9 +3601,9 @@
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div class="flex flex-wrap items-center gap-1.5 mb-2">
-                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border" :class="candidateStatusClass(selectedCandidate.status)">{{ candidateStatusLabels[selectedCandidate.status] || selectedCandidate.status }}</span>
-                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-elevated text-neutral-300 border border-subtle">{{ candidateRelationLabels[selectedCandidate.relation_to_shelf] || selectedCandidate.relation_to_shelf }}</span>
-                      <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ candidateSourceLabels[selectedCandidate.source_type] || selectedCandidate.source_type }}</span>
+                      <span class="text-[11px] font-bold px-1.5 py-0.5 rounded border" :class="candidateStatusClass(selectedCandidate.status)">{{ candidateStatusLabels[selectedCandidate.status] || selectedCandidate.status }}</span>
+                      <span class="text-[11px] font-bold px-1.5 py-0.5 rounded bg-elevated text-neutral-300 border border-subtle">{{ candidateRelationLabels[selectedCandidate.relation_to_shelf] || selectedCandidate.relation_to_shelf }}</span>
+                      <span class="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-canvas text-neutral-400 border border-subtle">{{ candidateSourceLabels[selectedCandidate.source_type] || selectedCandidate.source_type }}</span>
                     </div>
                     <h3 class="text-lg font-semibold text-white leading-tight">{{ selectedCandidate.title }}</h3>
                     <a v-if="selectedCandidate.source_url" :href="selectedCandidate.source_url" target="_blank" rel="noopener noreferrer" class="text-xs text-ig-bright hover:text-ig-hover transition">otwórz źródło ↗</a>
@@ -3742,7 +3742,7 @@
                   <label for="candidate-decision-note" class="block text-xs font-semibold text-neutral-400 mb-1">Notatka decyzji (opcjonalna)</label>
                   <textarea id="candidate-decision-note" v-model="candidateDecision.decision_note" rows="2" class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"></textarea>
                 </div>
-                <div class="flex justify-end">
+                <div class="flex justify-end sticky bottom-0 z-10 bg-surface/95 backdrop-blur-sm pt-2 -mx-1 px-1 lg:static lg:bg-transparent lg:p-0">
                   <button @click="submitCandidateDecision" :disabled="candidateDecisionLoading || selectedCandidate.status === 'promoted' || ((selectedCandidate.status === 'rejected' || selectedCandidate.status === 'expired') && candidateDecision.action !== 'merge')" class="px-5 py-2.5 bg-ig hover:bg-ig-hover text-white font-semibold text-xs rounded-lg transition disabled:opacity-40" data-testid="candidate-decide-btn">
                     {{ candidateDecisionLoading ? 'Zapisywanie…' : 'Zapisz decyzję' }}
                   </button>
