@@ -190,6 +190,7 @@ from services.auth import (
 from services import photo_ops
 from services import presence as presence_service
 from core.media_validator import (
+    VIDEO_EXTENSIONS,
     resolve_safe_media_path,
     validate_media_for_instagram,
     validate_uploaded_bytes,
@@ -4508,6 +4509,22 @@ def api_photo_master(image_path: str):
     }
 
 
+def _read_studio_photo_or_400(img_path: Path):
+    if img_path.suffix.lower() in VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Pliki wideo nie wymagają obróbki zdjęciowej — dołącz klip bezpośrednio do mediów posta.",
+        )
+    try:
+        return safe_cv2_read_bounded(img_path)
+    except Exception as e:
+        logger.warning(f"Failed to read studio image {img_path.name}: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail="Nie udało się odczytać pliku obrazu (nieobsługiwany lub uszkodzony format).",
+        )
+
+
 @app.post("/api/photo/process-preview")
 def api_photo_process_preview(payload: PhotoProcessPayload):
     """Fast preview processing (<40ms) with proxy generation and safe path checking."""
@@ -4515,10 +4532,7 @@ def api_photo_process_preview(payload: PhotoProcessPayload):
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Input image not found")
 
-    try:
-        raw_img = safe_cv2_read_bounded(img_path)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+    raw_img = _read_studio_photo_or_400(img_path)
 
     # Generate proxy — denoise on the proxy approximates the final look and
     # stays interactive; the real fastNlMeans runs in process-final.
@@ -4541,10 +4555,7 @@ def _run_photo_process_final(payload: PhotoProcessPayload) -> Dict[str, Any]:
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Input image not found")
 
-    try:
-        raw_img = safe_cv2_read_bounded(img_path)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+    raw_img = _read_studio_photo_or_400(img_path)
 
     ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
     sharpened = _apply_photo_pipeline(raw_img, payload, ratio)
@@ -4603,10 +4614,7 @@ def _run_photo_detail_preview(payload: DetailPreviewPayload) -> Dict[str, Any]:
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Input image not found")
 
-    try:
-        raw_img = safe_cv2_read_bounded(img_path)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+    raw_img = _read_studio_photo_or_400(img_path)
 
     ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
     after = _apply_photo_pipeline(raw_img, payload, ratio)
@@ -4682,10 +4690,7 @@ def api_photo_auto_plan(payload: AutoPlanPayload):
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Input image not found")
 
-    try:
-        img = safe_cv2_read_bounded(img_path)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read image: {e}")
+    img = _read_studio_photo_or_400(img_path)
 
     ratio = _parse_crop_aspect(payload.crop_aspect) or _parse_aspect(payload.aspect_ratio)
     plan = photo_engine.auto_plan(img, ratio)
