@@ -231,11 +231,11 @@ class MetaPublisher(MetaPublisherContract):
             media_links.revoke(token)
 
     @staticmethod
-    def _preflight_local_video(media_url_or_path: str) -> None:
+    def _preflight_local_video(path_or_url: str, max_duration_s: float = 15 * 60) -> None:
         """cv2 sanity check for LOCAL video files before Meta sees them."""
-        if media_url_or_path.startswith(("http://", "https://")):
+        if path_or_url.startswith(("http://", "https://")):
             return
-        local = Path(media_url_or_path)
+        local = Path(path_or_url)
         if not local.is_absolute():
             local = Path(os.getcwd()) / local
         try:
@@ -255,8 +255,9 @@ class MetaPublisher(MetaPublisherContract):
                 f"Reel preflight: {duration:.1f}s, "
                 f"{cap.get(cv2.CAP_PROP_FRAME_WIDTH):.0f}x{cap.get(cv2.CAP_PROP_FRAME_HEIGHT):.0f}, {fps:.1f}fps"
             )
-            if duration > 15 * 60:
-                raise MetaPublisherError("Wideo przekracza 15 min — limit Reels.")
+            if duration > max_duration_s:
+                limit_label = f"{int(max_duration_s)}s — limit wideo w karuzeli." if max_duration_s <= 60 else "15 min — limit Reels."
+                raise MetaPublisherError(f"Wideo przekracza {limit_label}")
         finally:
             cap.release()
 
@@ -351,13 +352,18 @@ class MetaPublisher(MetaPublisherContract):
                 children_ids: List[str] = []
                 child_is_video: List[bool] = []
                 for part in parts[:10]:
-                    child_url = self._resolve_media_url(part, minted)
                     is_vid = self.media_kind(part) == "video"
+                    if is_vid:
+                        self._preflight_local_video(part, max_duration_s=60.0)
+                    child_url = self._resolve_media_url(part, minted)
                     key = "video_url" if is_vid else "image_url"
+                    child_data = {key: child_url, "is_carousel_item": "true"}
+                    if is_vid:
+                        child_data["media_type"] = "VIDEO"
                     child = await self._graph_request(
                         "POST",
                         f"{self.ig_user_id}/media",
-                        data={key: child_url, "is_carousel_item": "true"},
+                        data=child_data,
                     )
                     children_ids.append(str(child["id"]))
                     child_is_video.append(is_vid)

@@ -34,6 +34,8 @@ MAX_CAROUSEL_ITEMS = 10
 KNOWN_PUBLISH_TARGETS = frozenset({"instagram", "facebook", "threads"})
 MIN_VIDEO_DURATION_S = 3.0
 MAX_VIDEO_DURATION_S = 900.0
+MAX_CAROUSEL_VIDEO_DURATION_S = 60.0
+CAROUSEL_ASPECT_TOLERANCE = 0.05
 
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
@@ -374,7 +376,14 @@ def _validate_image_file(path: Path, item: Dict[str, Any], blocking_issues: List
         )
 
 
-def _validate_video_file(path: Path, item: Dict[str, Any], blocking_issues: List[str], warnings: List[str]) -> None:
+def _validate_video_file(
+    path: Path,
+    item: Dict[str, Any],
+    blocking_issues: List[str],
+    warnings: List[str],
+    *,
+    is_carousel: bool = False,
+) -> None:
     size_bytes = item["size_bytes"]
     if size_bytes > MAX_VIDEO_FILE_BYTES:
         _add_issue(item, blocking_issues, "video file exceeds the 250 MB Instagram limit")
@@ -391,26 +400,42 @@ def _validate_video_file(path: Path, item: Dict[str, Any], blocking_issues: List
         _add_issue(item, blocking_issues, "video is not a valid MP4/MOV file (missing supported ftyp box)")
 
     duration = probe["duration_s"]
+    max_duration = MAX_CAROUSEL_VIDEO_DURATION_S if is_carousel else MAX_VIDEO_DURATION_S
     if duration is not None:
         item["duration_s"] = round(duration, 3)
-        if duration < MIN_VIDEO_DURATION_S or duration > MAX_VIDEO_DURATION_S:
+        if duration < MIN_VIDEO_DURATION_S or duration > max_duration:
+            range_label = "3-60s (carousel)" if is_carousel else "3-900s"
             _add_issue(
                 item,
                 blocking_issues,
-                f"video duration {duration:.1f}s is outside the allowed 3-900s range",
+                f"video duration {duration:.1f}s is outside the allowed {range_label} range",
             )
 
     width = probe["width"]
     height = probe["height"]
     if width and height:
-        vertical_aspect = width / float(height)
-        item["aspect_ratio"] = round(vertical_aspect, 4)
-        if abs(vertical_aspect - (9.0 / 16.0)) > 0.02:
+        aspect = width / float(height)
+        item["aspect_ratio"] = round(aspect, 4)
+        if width % 2 != 0 or height % 2 != 0:
             _add_warning(
                 item,
                 warnings,
-                f"video dimensions {width}x{height} are not 9:16 vertical",
+                f"video dimensions {width}x{height} have odd pixel count; prefer even dimensions (e.g. 1080x1350)",
             )
+        if is_carousel:
+            if aspect < MIN_IMAGE_ASPECT or aspect > MAX_IMAGE_ASPECT:
+                _add_warning(
+                    item,
+                    warnings,
+                    f"carousel video aspect ratio {aspect:.2f} ({width}x{height}) is outside the standard 4:5-1.91:1 feed range",
+                )
+        else:
+            if abs(aspect - (9.0 / 16.0)) > 0.02:
+                _add_warning(
+                    item,
+                    warnings,
+                    f"video dimensions {width}x{height} are not 9:16 vertical",
+                )
 
 
 def validate_media_for_instagram(
@@ -434,6 +459,7 @@ def validate_media_for_instagram(
     warnings: List[str] = []
     items: List[Dict[str, Any]] = []
     paths = list(media_paths or [])
+    is_carousel = len(paths) > 1
 
     unknown_targets = sorted(targets - KNOWN_PUBLISH_TARGETS)
     if unknown_targets:
@@ -482,10 +508,22 @@ def validate_media_for_instagram(
             _validate_image_file(resolved, item, blocking_issues, warnings)
         elif suffix in VIDEO_EXTENSIONS:
             item["media_kind"] = "video"
-            _validate_video_file(resolved, item, blocking_issues, warnings)
+            _validate_video_file(resolved, item, blocking_issues, warnings, is_carousel=is_carousel)
         else:
             item["media_kind"] = "unknown"
             _add_issue(item, blocking_issues, f"unsupported media extension '{suffix or 'none'}'")
+
+    if is_carousel and len(items) > 1:
+        first_aspect = items[0].get("aspect_ratio")
+        if isinstance(first_aspect, (int, float)):
+            for slide in items[1:]:
+                slide_aspect = slide.get("aspect_ratio")
+                if isinstance(slide_aspect, (int, float)) and abs(slide_aspect - first_aspect) > CAROUSEL_ASPECT_TOLERANCE:
+                    _add_warning(
+                        slide,
+                        warnings,
+                        f"slide {slide['index'] + 1} aspect ratio ({slide_aspect:.2f}) differs from slide 1 ({first_aspect:.2f}); Instagram crops all carousel slides to slide 1",
+                    )
 
     return {
         "ok": not blocking_issues,

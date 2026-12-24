@@ -1226,6 +1226,12 @@ const app = createApp({
     // ----------------------------------------------------
     const uploadedImagePath = ref('');
     const uploadedImageName = ref('');
+    const isVideoPath = (p) => /\.(mp4|mov|m4v)$/i.test(String(p || ''));
+    const isUploadedVideo = computed(() => isVideoPath(uploadedImagePath.value));
+    const uploadedVideoUrl = computed(() => {
+      if (!isUploadedVideo.value || !uploadedImagePath.value) return '';
+      return uploadedImagePath.value.startsWith('/') ? uploadedImagePath.value : '/' + uploadedImagePath.value;
+    });
     const selectedGameId = ref('');
     const isProcessingPhoto = ref(false);
     const isRenderingSpotlight = ref(false);
@@ -1838,7 +1844,12 @@ const app = createApp({
         uploadStatusText.value = `Wgrano: ${data.filename}${data.width ? ` (${data.width}×${data.height}px)` : ''}`;
         if (data.media_kind === 'video') {
           uploadedImageUrl.value = '';
-          showToast(`Wgrano klip wideo${data.duration_s ? ` (${data.duration_s}s)` : ''} — publikacja jako Reel`);
+          const videoDuration = data.duration_s ? ` (${data.duration_s}s)` : '';
+          if (carouselMediaCount.value > 0) {
+            showToast(`Wgrano klip wideo${videoDuration} — kliknij „Dodaj slajd do karuzeli”, aby dołączyć`);
+          } else {
+            showToast(`Wgrano klip wideo${videoDuration} — publikacja jako Reel lub 1. slajd karuzeli`);
+          }
         } else {
           uploadedImageUrl.value = '/' + data.file_path;
           const nat = new Image();
@@ -1928,7 +1939,7 @@ const app = createApp({
     });
 
     const processPhotoPreview = async () => {
-      if (!uploadedImagePath.value) return;
+      if (!uploadedImagePath.value || isUploadedVideo.value) return;
       isProcessingPhoto.value = true;
       try {
         const res = await apiFetch('/api/photo/process-preview', {
@@ -1950,7 +1961,7 @@ const app = createApp({
     };
 
     const refreshDetailPreview = async () => {
-      if (!uploadedImagePath.value) return;
+      if (!uploadedImagePath.value || isUploadedVideo.value) return;
       detailLoading.value = true;
       try {
         const res = await apiFetch('/api/photo/detail-preview', {
@@ -1982,7 +1993,7 @@ const app = createApp({
     };
 
     const openDetailPreview = async () => {
-      if (!uploadedImagePath.value) return;
+      if (!uploadedImagePath.value || isUploadedVideo.value) return;
       detailOpen.value = true;
       await refreshDetailPreview();
     };
@@ -2003,7 +2014,7 @@ const app = createApp({
     // The plan is the same shape the Vision Director will emit, so the UI
     // applies both identically.
     const applyAutoPlan = async () => {
-      if (!uploadedImagePath.value) return;
+      if (!uploadedImagePath.value || isUploadedVideo.value) return;
       try {
         const res = await apiFetch('/api/photo/auto-plan', {
           method: 'POST',
@@ -2048,7 +2059,7 @@ const app = createApp({
     // One-shot gray-world white balance — reuses auto-plan but applies only
     // the temperature shift.
     const autoWhiteBalance = async () => {
-      if (!uploadedImagePath.value) return;
+      if (!uploadedImagePath.value || isUploadedVideo.value) return;
       try {
         const res = await apiFetch('/api/photo/auto-plan', {
           method: 'POST',
@@ -2455,6 +2466,45 @@ const app = createApp({
       if (!uploadedImagePath.value) return;
       isSavingPhoto.value = true;
       try {
+        if (isUploadedVideo.value) {
+          const postId = await getActivePostId();
+          if (!postId) return;
+          let paths = [uploadedImagePath.value];
+          if (appendToCarousel) {
+            const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
+            if (existing.includes(uploadedImagePath.value)) {
+              showToast('Ten klip wideo jest już dodany do karuzeli');
+              return;
+            }
+            paths = [...existing, uploadedImagePath.value].slice(0, 10);
+          }
+          const saveRes = await apiFetch(`/api/posts/${postId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              media_paths: paths,
+            }),
+          });
+          if (!saveRes.ok) {
+            showToast('Błąd zapisywania klipu wideo w mediach posta');
+            return;
+          }
+          if (activeKanbanCard.value) {
+            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+            activeKanbanCard.value.post.media_paths = paths;
+            if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+              await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+            } else {
+              await fetchKanban();
+            }
+          }
+          if (appendToCarousel) {
+            showToast(`Dodano klip wideo do karuzeli (${paths.length}/10)`);
+          } else {
+            showToast('Klip wideo ustawiony jako media posta');
+          }
+          return;
+        }
         const res = await apiFetch('/api/photo/process-final', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5848,6 +5898,8 @@ const app = createApp({
       // Photo 4K
       uploadedImagePath,
       uploadedImageName,
+      isUploadedVideo,
+      uploadedVideoUrl,
       selectedGameId,
       onStudioGameChange,
       isProcessingPhoto,
