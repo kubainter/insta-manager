@@ -307,14 +307,20 @@ class ThreadsPublisher:
                     )
                 elif len(urls) > 1:
                     children = []
+                    video_children = []
                     for m, u in zip(media, urls):
-                        kind = MetaPublisher.media_kind(m)
-                        children.append(await self._create_container(
+                        child_kind = MetaPublisher.media_kind(m)
+                        child_id = await self._create_container(
                             cl,
-                            media_type="VIDEO" if kind == "video" else "IMAGE",
-                            **({"video_url": u} if kind == "video" else {"image_url": u}),
+                            media_type="VIDEO" if child_kind == "video" else "IMAGE",
+                            **({"video_url": u} if child_kind == "video" else {"image_url": u}),
                             is_carousel_item="true",
-                        ))
+                        )
+                        children.append(child_id)
+                        if child_kind == "video":
+                            video_children.append(child_id)
+                    for child_id in video_children:
+                        await self._wait_container(cl, child_id)
                     cid = await self._create_container(
                         cl, media_type="CAROUSEL", children=",".join(children),
                         text=text,
