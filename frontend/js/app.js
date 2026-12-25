@@ -169,6 +169,12 @@ const app = createApp({
     // Plan 064: below md the Pipeline shows one stage column at a time
     const mobileKanbanStage = ref('ideas');
 
+    // Mobile progressive disclosure: admin/setup panels stay available without
+    // pushing the primary task several screens down on phones.
+    const shelfImportMobileOpen = ref(false);
+    const personaReviewMobileOpen = ref(false);
+    const briefConsoleMobileOpen = ref(false);
+
     // Plan 071: read-only summary of items needing operator attention
     const attention = ref(null);
     const attentionExpanded = ref(false);
@@ -4563,7 +4569,9 @@ const app = createApp({
       !!activePersonaVersionNo.value &&
       !activeBrief.value
     );
-    const scrollToBriefConsole = () => {
+    const scrollToBriefConsole = async () => {
+      briefConsoleMobileOpen.value = true;
+      await nextTick();
       const consoleEl = document.getElementById('agent-brief-console');
       if (consoleEl) consoleEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       const generateBtn = document.querySelector('[data-testid="brief-generate-btn"]');
@@ -5910,6 +5918,9 @@ const app = createApp({
       kanbanColumns,
       boardColumns,
       mobileKanbanStage,
+      shelfImportMobileOpen,
+      personaReviewMobileOpen,
+      briefConsoleMobileOpen,
       // Plan 071: attention bar
       attention,
       attentionExpanded,

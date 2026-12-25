@@ -633,6 +633,103 @@ async def check_content_ergonomics(page) -> list[str]:
         )
     report("mobile shelf targets", shelf_detail, shelf_issues, "mobile shelf targets")
 
+    # 5. Mobile progressive disclosure and geometry introduced in the adapt pass:
+    # setup/admin panels collapse below md, while the primary task enters the first viewport.
+    disclosure_issues: list[str] = []
+    shelf_disclosure = await page.evaluate(
+        """() => {
+          const panel = document.getElementById('shelf-import-methods');
+          const toggle = document.querySelector('[data-testid="shelf-import-toggle"]');
+          const visible = (el) => !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+          return { panelHidden: !!panel && !visible(panel), toggleVisible: visible(toggle) };
+        }"""
+    )
+    if not shelf_disclosure["toggleVisible"]:
+        disclosure_issues.append("shelf import toggle not visible on mobile")
+    if not shelf_disclosure["panelHidden"]:
+        disclosure_issues.append("shelf import methods are expanded by default on mobile")
+    await page.click("[data-testid='shelf-import-toggle']")
+    await page.wait_for_timeout(200)
+    if not await page.locator("#shelf-import-methods").is_visible():
+        disclosure_issues.append("shelf import toggle did not expand methods")
+
+    await page.click("#tab-copy")
+    await page.wait_for_timeout(300)
+    await page.evaluate("window.scrollTo(0, 0)")
+    copy_disclosure = await page.evaluate(
+        """() => {
+          const visible = (el) => !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+          const persona = document.getElementById('persona-review-console');
+          const brief = document.getElementById('agent-brief-console');
+          const copyGame = document.getElementById('copy-game');
+          const briefToggle = document.querySelector('[data-testid="brief-console-mobile-toggle"]');
+          const briefRect = briefToggle ? briefToggle.getBoundingClientRect() : null;
+          const gameRect = copyGame ? copyGame.getBoundingClientRect() : null;
+          return {
+            personaHidden: !!persona && !visible(persona),
+            briefHidden: !!brief && !visible(brief),
+            personaToggle: visible(document.querySelector('[data-testid="persona-review-mobile-toggle"]')),
+            briefToggle: visible(briefToggle),
+            copyGameAfterBriefGap: (briefRect && gameRect) ? (gameRect.top + window.scrollY) - (briefRect.bottom + window.scrollY) : null,
+          };
+        }"""
+    )
+    if not copy_disclosure["personaToggle"] or not copy_disclosure["briefToggle"]:
+        disclosure_issues.append("copy admin disclosure toggles not visible on mobile")
+    if not copy_disclosure["personaHidden"] or not copy_disclosure["briefHidden"]:
+        disclosure_issues.append("copy admin consoles are expanded by default on mobile")
+    if copy_disclosure["copyGameAfterBriefGap"] is None:
+        disclosure_issues.append("copy game control or brief toggle not found")
+    elif copy_disclosure["copyGameAfterBriefGap"] > 240:
+        disclosure_issues.append(
+            f"copy workspace is {copy_disclosure['copyGameAfterBriefGap']:.0f}px below brief toggle > 240px"
+        )
+    await page.click("[data-testid='persona-review-mobile-toggle']")
+    await page.wait_for_timeout(200)
+    if not await page.locator("#persona-review-console").is_visible():
+        disclosure_issues.append("persona toggle did not expand review console")
+    await page.click("[data-testid='brief-console-mobile-toggle']")
+    await page.wait_for_timeout(200)
+    if not await page.locator("#agent-brief-console").is_visible():
+        disclosure_issues.append("brief toggle did not expand brief console")
+
+    await page.click("#tab-kanban")
+    await page.wait_for_timeout(300)
+    geometry = await page.evaluate(
+        """() => {
+          const rail = document.querySelector('[aria-label="Etapy Pipeline"]');
+          const header = document.querySelector('header');
+          const nav = header ? header.querySelector('nav[role="tablist"]') : null;
+          const api = header ? Array.from(header.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === 'API') : null;
+          const railRect = rail ? rail.getBoundingClientRect() : null;
+          const navRect = nav ? nav.getBoundingClientRect() : null;
+          const apiRect = api ? api.getBoundingClientRect() : null;
+          return {
+            railHeight: railRect ? railRect.height : null,
+            railScrollable: rail ? rail.scrollWidth > rail.clientWidth + 8 : false,
+            navAfterApiDom: !!(api && nav && (api.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING)),
+            navBelowApiVisual: !!(apiRect && navRect && apiRect.bottom <= navRect.top + 2),
+          };
+        }"""
+    )
+    if geometry["railHeight"] is None:
+        disclosure_issues.append("mobile Pipeline stage rail not found")
+    else:
+        if geometry["railHeight"] > 64:
+            disclosure_issues.append(f"Pipeline stage rail height {geometry['railHeight']:.0f}px > 64px")
+        if not geometry["railScrollable"]:
+            disclosure_issues.append("Pipeline stage rail is not horizontally scrollable")
+    if not geometry["navAfterApiDom"] or not geometry["navBelowApiVisual"]:
+        disclosure_issues.append(
+            f"header order mismatch domAfter={geometry['navAfterApiDom']} visualBelow={geometry['navBelowApiVisual']}"
+        )
+    report(
+        "mobile disclosure",
+        "shelf/persona/brief collapsed; stage rail + header order",
+        disclosure_issues,
+        "mobile disclosure",
+    )
+
     return failures
 
 
