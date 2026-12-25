@@ -5,12 +5,12 @@ SQLite DB and export directory, seeds a sample Kanban card, and verifies five
 viewports plus keyboard tab navigation via Playwright.
 
 Plan 064 extends the mobile viewport (390x844) to every tab: overflow, clipped
-elements, the 11 px font floor and the 44 px touch-target floor, plus the
+elements, the 13 px mobile font floor and the 44 px touch-target floor, plus the
 mobile stage-tab Pipeline and the active-project bar with a card active.
 
 Plan 065 adds content-tab ergonomics at 390x844: Copywriter preview above the
 handoff stack, Studio preview above the control toolbelt with a short mobile
-canvas, the Candidates font floor + due-only checkbox/label sizes, and Shelf
+canvas, the Candidates mobile font floor + due-only checkbox/label sizes, and Shelf
 button hit areas.
 """
 
@@ -91,7 +91,7 @@ def seed_sample_card(base_url: str) -> str:
 
 
 VIEWPORT_EVAL_JS = """
-({ isTouch }) => {
+({ isTouch, fontFloor = 11 }) => {
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -143,7 +143,7 @@ VIEWPORT_EVAL_JS = """
     }
   }
 
-  // 5. Minimum font-size floor (11px) for visible text-bearing elements
+  // 5. Minimum font-size floor for visible text-bearing elements
   const smallFonts = [];
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const checkedEls = new Set();
@@ -155,8 +155,8 @@ VIEWPORT_EVAL_JS = """
     checkedEls.add(el);
     if (el.getAttribute('aria-hidden') === 'true' || el.dataset.decorative === 'true') continue;
     const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
-    if (fs > 0 && fs < 11) {
-      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px`);
+    if (fs > 0 && fs < fontFloor) {
+      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px<${fontFloor}px`);
     }
   }
 
@@ -197,7 +197,7 @@ VIEWPORT_EVAL_JS = """
 
 
 TAB_EVAL_JS = """
-({ isTouch, activeBarOnly }) => {
+({ isTouch, activeBarOnly, fontFloor = 11 }) => {
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -275,7 +275,7 @@ TAB_EVAL_JS = """
     }
   }
 
-  // 11px font floor for visible text-bearing elements
+  // Minimum font-size floor for visible text-bearing elements
   const smallFonts = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const checkedEls = new Set();
@@ -287,8 +287,8 @@ TAB_EVAL_JS = """
     checkedEls.add(el);
     if (el.getAttribute('aria-hidden') === 'true' || el.dataset.decorative === 'true') continue;
     const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
-    if (fs > 0 && fs < 11) {
-      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px`);
+    if (fs > 0 && fs < fontFloor) {
+      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px<${fontFloor}px`);
     }
   }
 
@@ -336,7 +336,7 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
     for tab in MOBILE_TAB_IDS:
         await page.click(f"#tab-{tab}")
         await page.wait_for_timeout(300)
-        res = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": False})
+        res = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": False, "fontFloor": 12.5})
         issues: list[str] = []
         if res["overflow"]:
             issues.append(f"overflow({res['scrollW']}>{res['clientW']})")
@@ -387,7 +387,7 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
     # Active card: the active-project bar must wrap instead of clipping
     await page.click(f"[data-card-id='{card_id}'] [data-testid='card-open-studio']")
     await page.wait_for_timeout(400)
-    bar = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": True})
+    bar = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": True, "fontFloor": 12.5})
     bar_issues: list[str] = []
     if bar.get("missingBar"):
         bar_issues.append("active-project bar not rendered")
@@ -497,7 +497,7 @@ async def check_content_ergonomics(page) -> list[str]:
         )
     report("mobile copy preview", copy_detail, copy_issues, "mobile copy preview")
 
-    # 3. Candidates: 11 px font floor, due-only label >= 44 px, checkbox >= 20x20 px
+    # 3. Candidates: mobile 13 px font floor, due-only label >= 44 px, checkbox >= 20x20 px
     await page.click("#tab-candidates")
     await page.wait_for_timeout(300)
     candidates = await page.evaluate(
@@ -526,7 +526,7 @@ async def check_content_ergonomics(page) -> list[str]:
             const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
             if (fs <= 0) continue;
             if (minFont === null || fs < minFont) minFont = fs;
-            if (fs < 11) below.push(`${el.tagName.toLowerCase()}(${(el.textContent || '').trim().slice(0, 30)}):${fs.toFixed(1)}px`);
+            if (fs < 12.5) below.push(`${el.tagName.toLowerCase()}(${(el.textContent || '').trim().slice(0, 30)}):${fs.toFixed(1)}px`);
           }
           const label = Array.from(root.querySelectorAll('label')).find(
             (l) => (l.textContent || '').includes('tylko gotowe do decyzji')
@@ -551,7 +551,7 @@ async def check_content_ergonomics(page) -> list[str]:
     else:
         if candidates["belowCount"] > 0:
             cand_issues.append(
-                f"fonts<11px({candidates['belowCount']}): {', '.join(candidates['below'])}"
+                f"fonts<13px({candidates['belowCount']}): {', '.join(candidates['below'])}"
             )
         if candidates["labelHeight"] is None or candidates["checkboxW"] is None:
             cand_issues.append("due_only label/checkbox not found")
@@ -567,7 +567,7 @@ async def check_content_ergonomics(page) -> list[str]:
         cb_w = candidates["checkboxW"] or 0.0
         cb_h = candidates["checkboxH"] or 0.0
         cand_detail = (
-            f"minFont={min_font:.1f}px>=11 | label={label_h:.0f}px>=44 | "
+            f"minFont={min_font:.1f}px>=13 | label={label_h:.0f}px>=44 | "
             f"checkbox={cb_w:.0f}x{cb_h:.0f}px>=20"
         )
     report("mobile candidates", cand_detail, cand_issues, "mobile candidates")
@@ -867,7 +867,7 @@ async def run_matrix() -> int:
                     await page.goto(f"{base_url}/", wait_until="networkidle")
                     await page.wait_for_selector(f"[data-card-id='{card_id}']", timeout=8000)
 
-                    res = await page.evaluate(VIEWPORT_EVAL_JS, {"isTouch": vp.touch})
+                    res = await page.evaluate(VIEWPORT_EVAL_JS, {"isTouch": vp.touch, "fontFloor": 12.5 if vp.width < 640 else 11})
                     issues: list[str] = []
 
                     if res["overflow"]:

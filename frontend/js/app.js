@@ -1087,7 +1087,7 @@ const app = createApp({
       deferred: 'bg-neutral-700/40 text-neutral-300 border-subtle',
       promoted: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25',
       rejected: 'bg-red-500/10 text-red-300 border-red-500/25',
-      expired: 'bg-neutral-800 text-neutral-500 border-subtle',
+      expired: 'bg-neutral-800 text-neutral-400 border-subtle',
       triaged: 'bg-blue-500/10 text-blue-300 border-blue-500/25',
     }[status] || 'bg-elevated text-neutral-300 border-subtle');
 
