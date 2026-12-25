@@ -1,4 +1,4 @@
-import { createApp, ref, computed, onMounted, onBeforeUnmount, nextTick, watch, watchEffect } from 'vue';
+import { createApp, ref, computed, onMounted, onBeforeUnmount, nextTick, watch, watchEffect } from 'vue/dist/vue.esm-bundler.js';
 import Sortable from 'sortablejs';
 
 let _onUnauthorized = null;
@@ -91,6 +91,8 @@ const app = createApp({
     const boardLoading = ref(false);
     const boardLoaded = ref(false);
     const appReady = ref(false);
+    const tabDataLoading = ref(false);
+    const initialDataPromises = new Map();
     const boardFetchedAt = ref(null);
     const boardDragActive = ref(false);
     const boardFetchedAtLabel = computed(() => {
@@ -166,6 +168,12 @@ const app = createApp({
 
     // Plan 064: below md the Pipeline shows one stage column at a time
     const mobileKanbanStage = ref('ideas');
+
+    // Mobile progressive disclosure: admin/setup panels stay available without
+    // pushing the primary task several screens down on phones.
+    const shelfImportMobileOpen = ref(false);
+    const personaReviewMobileOpen = ref(false);
+    const briefConsoleMobileOpen = ref(false);
 
     // Plan 071: read-only summary of items needing operator attention
     const attention = ref(null);
@@ -543,6 +551,7 @@ const app = createApp({
     };
 
     const openNewCardModal = () => {
+      void loadDataOnce('games', fetchGames);
       newCardTitle.value = '';
       newCardGameId.value = '';
       newCardDraftNotes.value = '';
@@ -579,6 +588,7 @@ const app = createApp({
     const editCardData = ref({ id: '', post_id: '', title: '', board_game_id: '', draft_notes: '', media_format: '', recommended_format: '', graphic_hook: '' });
 
     const openEditCardModal = (card) => {
+      void loadDataOnce('games', fetchGames);
       editCardData.value = {
         id: card.id,
         post_id: card.post ? card.post.id : '',
@@ -1077,7 +1087,7 @@ const app = createApp({
       deferred: 'bg-neutral-700/40 text-neutral-300 border-subtle',
       promoted: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25',
       rejected: 'bg-red-500/10 text-red-300 border-red-500/25',
-      expired: 'bg-neutral-800 text-neutral-500 border-subtle',
+      expired: 'bg-neutral-800 text-neutral-400 border-subtle',
       triaged: 'bg-blue-500/10 text-blue-300 border-blue-500/25',
     }[status] || 'bg-elevated text-neutral-300 border-subtle');
 
@@ -4559,7 +4569,9 @@ const app = createApp({
       !!activePersonaVersionNo.value &&
       !activeBrief.value
     );
-    const scrollToBriefConsole = () => {
+    const scrollToBriefConsole = async () => {
+      briefConsoleMobileOpen.value = true;
+      await nextTick();
       const consoleEl = document.getElementById('agent-brief-console');
       if (consoleEl) consoleEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       const generateBtn = document.querySelector('[data-testid="brief-generate-btn"]');
@@ -5596,6 +5608,7 @@ const app = createApp({
     };
 
     watch(activeTab, (newTab, oldTab) => {
+      void ensureTabData(newTab);
       if (newTab === 'kanban' && oldTab !== 'kanban') {
         void refreshBoardIfRelevant();
       }
@@ -5616,30 +5629,60 @@ const app = createApp({
       if (!el) return;
       el.dataset.appReady = appReady.value ? 'true' : 'false';
       el.dataset.authRole = (authState.value && authState.value.role) || 'unauthenticated';
+      el.dataset.tabDataLoading = tabDataLoading.value ? 'true' : 'false';
     });
 
+    // Lazy per-tab startup data. The cloud-tunnel path makes every serial
+    // round trip visible, so only the operational board and the Meta badge block
+    // first paint; heavier tab datasets are fetched once when their tab opens.
+    const loadDataOnce = (key, loader) => {
+      if (!initialDataPromises.has(key)) {
+        initialDataPromises.set(key, Promise.resolve().then(loader));
+      }
+      return initialDataPromises.get(key);
+    };
+    const tabDataLoaders = (tab) => {
+      const groups = {
+        photo: [['games', fetchGames]],
+        copy: [
+          ['games', fetchGames],
+          ['copyEngineStatus', fetchCopyEngineStatus],
+          ['personaReviewData', fetchPersonaReviewData],
+        ],
+        shelf: [
+          ['games', fetchGames],
+          ['hotness', fetchHotness],
+          ['publishers', fetchPublishers],
+          ...(isAgent.value ? [] : [['signatures', fetchSignatures]]),
+        ],
+        candidates: [
+          ['candidates', fetchCandidates],
+          ['editorialContext', fetchEditorialContext],
+        ],
+        forum: [['forumThreads', () => fetchForumThreads(false)]],
+        export: [['exports', fetchExports]],
+      };
+      return groups[tab] || [];
+    };
+    const ensureTabData = async (tab) => {
+      const loaders = tabDataLoaders(tab);
+      if (!loaders.length) return;
+      tabDataLoading.value = true;
+      try {
+        await Promise.allSettled(loaders.map(([key, loader]) => loadDataOnce(key, loader)));
+      } finally {
+        tabDataLoading.value = false;
+      }
+    };
+
     const loadInitialData = async () => {
-      await fetchKanban();
-      await fetchGames();
-      await fetchHotness();
-      await fetchForumThreads();
-      await fetchCandidates();
-      await fetchEditorialContext();
-      await fetchPublishers();
-      if (!isAgent.value) {
-        await fetchSignatures();
-      }
-      await fetchExports();
+      const startupTasks = [fetchKanban()];
       if (authState.value.role !== 'agent') {
-        await fetchMetaStatus();
-        try {
-          const llmRes = await apiFetch('/api/health/llm');
-          if (llmRes.ok) llmStatus.value = await llmRes.json();
-        } catch (_) {}
+        startupTasks.push(fetchMetaStatus());
       }
-      await fetchCopyEngineStatus();
-      await fetchPersonaReviewData();
+      await Promise.allSettled(startupTasks);
       await applyHashFromLocation();
+      await ensureTabData(activeTab.value);
       appReady.value = true;
       void sendPresenceHeartbeat();
     };
@@ -5716,6 +5759,8 @@ const app = createApp({
       selectedCandidate.value = null;
       editorialContext.value = null;
       exportedPackages.value = [];
+      initialDataPromises.clear();
+      tabDataLoading.value = false;
       showNewCardModal.value = false;
       showEditCardModal.value = false;
       showHealthModal.value = false;
@@ -5873,6 +5918,9 @@ const app = createApp({
       kanbanColumns,
       boardColumns,
       mobileKanbanStage,
+      shelfImportMobileOpen,
+      personaReviewMobileOpen,
+      briefConsoleMobileOpen,
       // Plan 071: attention bar
       attention,
       attentionExpanded,

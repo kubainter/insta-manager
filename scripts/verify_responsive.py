@@ -5,12 +5,12 @@ SQLite DB and export directory, seeds a sample Kanban card, and verifies five
 viewports plus keyboard tab navigation via Playwright.
 
 Plan 064 extends the mobile viewport (390x844) to every tab: overflow, clipped
-elements, the 11 px font floor and the 44 px touch-target floor, plus the
+elements, the 13 px mobile font floor and the 44 px touch-target floor, plus the
 mobile stage-tab Pipeline and the active-project bar with a card active.
 
 Plan 065 adds content-tab ergonomics at 390x844: Copywriter preview above the
 handoff stack, Studio preview above the control toolbelt with a short mobile
-canvas, the Candidates font floor + due-only checkbox/label sizes, and Shelf
+canvas, the Candidates mobile font floor + due-only checkbox/label sizes, and Shelf
 button hit areas.
 """
 
@@ -91,7 +91,7 @@ def seed_sample_card(base_url: str) -> str:
 
 
 VIEWPORT_EVAL_JS = """
-({ isTouch }) => {
+({ isTouch, fontFloor = 11 }) => {
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -143,7 +143,7 @@ VIEWPORT_EVAL_JS = """
     }
   }
 
-  // 5. Minimum font-size floor (11px) for visible text-bearing elements
+  // 5. Minimum font-size floor for visible text-bearing elements
   const smallFonts = [];
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const checkedEls = new Set();
@@ -155,8 +155,8 @@ VIEWPORT_EVAL_JS = """
     checkedEls.add(el);
     if (el.getAttribute('aria-hidden') === 'true' || el.dataset.decorative === 'true') continue;
     const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
-    if (fs > 0 && fs < 11) {
-      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px`);
+    if (fs > 0 && fs < fontFloor) {
+      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px<${fontFloor}px`);
     }
   }
 
@@ -197,7 +197,7 @@ VIEWPORT_EVAL_JS = """
 
 
 TAB_EVAL_JS = """
-({ isTouch, activeBarOnly }) => {
+({ isTouch, activeBarOnly, fontFloor = 11 }) => {
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -275,7 +275,7 @@ TAB_EVAL_JS = """
     }
   }
 
-  // 11px font floor for visible text-bearing elements
+  // Minimum font-size floor for visible text-bearing elements
   const smallFonts = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const checkedEls = new Set();
@@ -287,8 +287,8 @@ TAB_EVAL_JS = """
     checkedEls.add(el);
     if (el.getAttribute('aria-hidden') === 'true' || el.dataset.decorative === 'true') continue;
     const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
-    if (fs > 0 && fs < 11) {
-      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px`);
+    if (fs > 0 && fs < fontFloor) {
+      smallFonts.push(`${labelFor(el)}:${fs.toFixed(1)}px<${fontFloor}px`);
     }
   }
 
@@ -336,7 +336,7 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
     for tab in MOBILE_TAB_IDS:
         await page.click(f"#tab-{tab}")
         await page.wait_for_timeout(300)
-        res = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": False})
+        res = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": False, "fontFloor": 12.5})
         issues: list[str] = []
         if res["overflow"]:
             issues.append(f"overflow({res['scrollW']}>{res['clientW']})")
@@ -387,7 +387,7 @@ async def check_all_tabs(page, card_id: str) -> list[str]:
     # Active card: the active-project bar must wrap instead of clipping
     await page.click(f"[data-card-id='{card_id}'] [data-testid='card-open-studio']")
     await page.wait_for_timeout(400)
-    bar = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": True})
+    bar = await page.evaluate(TAB_EVAL_JS, {"isTouch": True, "activeBarOnly": True, "fontFloor": 12.5})
     bar_issues: list[str] = []
     if bar.get("missingBar"):
         bar_issues.append("active-project bar not rendered")
@@ -497,7 +497,7 @@ async def check_content_ergonomics(page) -> list[str]:
         )
     report("mobile copy preview", copy_detail, copy_issues, "mobile copy preview")
 
-    # 3. Candidates: 11 px font floor, due-only label >= 44 px, checkbox >= 20x20 px
+    # 3. Candidates: mobile 13 px font floor, due-only label >= 44 px, checkbox >= 20x20 px
     await page.click("#tab-candidates")
     await page.wait_for_timeout(300)
     candidates = await page.evaluate(
@@ -526,7 +526,7 @@ async def check_content_ergonomics(page) -> list[str]:
             const fs = parseFloat(window.getComputedStyle(el).fontSize || '0');
             if (fs <= 0) continue;
             if (minFont === null || fs < minFont) minFont = fs;
-            if (fs < 11) below.push(`${el.tagName.toLowerCase()}(${(el.textContent || '').trim().slice(0, 30)}):${fs.toFixed(1)}px`);
+            if (fs < 12.5) below.push(`${el.tagName.toLowerCase()}(${(el.textContent || '').trim().slice(0, 30)}):${fs.toFixed(1)}px`);
           }
           const label = Array.from(root.querySelectorAll('label')).find(
             (l) => (l.textContent || '').includes('tylko gotowe do decyzji')
@@ -551,7 +551,7 @@ async def check_content_ergonomics(page) -> list[str]:
     else:
         if candidates["belowCount"] > 0:
             cand_issues.append(
-                f"fonts<11px({candidates['belowCount']}): {', '.join(candidates['below'])}"
+                f"fonts<13px({candidates['belowCount']}): {', '.join(candidates['below'])}"
             )
         if candidates["labelHeight"] is None or candidates["checkboxW"] is None:
             cand_issues.append("due_only label/checkbox not found")
@@ -567,7 +567,7 @@ async def check_content_ergonomics(page) -> list[str]:
         cb_w = candidates["checkboxW"] or 0.0
         cb_h = candidates["checkboxH"] or 0.0
         cand_detail = (
-            f"minFont={min_font:.1f}px>=11 | label={label_h:.0f}px>=44 | "
+            f"minFont={min_font:.1f}px>=13 | label={label_h:.0f}px>=44 | "
             f"checkbox={cb_w:.0f}x{cb_h:.0f}px>=20"
         )
     report("mobile candidates", cand_detail, cand_issues, "mobile candidates")
@@ -632,6 +632,103 @@ async def check_content_ergonomics(page) -> list[str]:
             f"exceptions={shelf['exceptions']}"
         )
     report("mobile shelf targets", shelf_detail, shelf_issues, "mobile shelf targets")
+
+    # 5. Mobile progressive disclosure and geometry introduced in the adapt pass:
+    # setup/admin panels collapse below md, while the primary task enters the first viewport.
+    disclosure_issues: list[str] = []
+    shelf_disclosure = await page.evaluate(
+        """() => {
+          const panel = document.getElementById('shelf-import-methods');
+          const toggle = document.querySelector('[data-testid="shelf-import-toggle"]');
+          const visible = (el) => !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+          return { panelHidden: !!panel && !visible(panel), toggleVisible: visible(toggle) };
+        }"""
+    )
+    if not shelf_disclosure["toggleVisible"]:
+        disclosure_issues.append("shelf import toggle not visible on mobile")
+    if not shelf_disclosure["panelHidden"]:
+        disclosure_issues.append("shelf import methods are expanded by default on mobile")
+    await page.click("[data-testid='shelf-import-toggle']")
+    await page.wait_for_timeout(200)
+    if not await page.locator("#shelf-import-methods").is_visible():
+        disclosure_issues.append("shelf import toggle did not expand methods")
+
+    await page.click("#tab-copy")
+    await page.wait_for_timeout(300)
+    await page.evaluate("window.scrollTo(0, 0)")
+    copy_disclosure = await page.evaluate(
+        """() => {
+          const visible = (el) => !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+          const persona = document.getElementById('persona-review-console');
+          const brief = document.getElementById('agent-brief-console');
+          const copyGame = document.getElementById('copy-game');
+          const briefToggle = document.querySelector('[data-testid="brief-console-mobile-toggle"]');
+          const briefRect = briefToggle ? briefToggle.getBoundingClientRect() : null;
+          const gameRect = copyGame ? copyGame.getBoundingClientRect() : null;
+          return {
+            personaHidden: !!persona && !visible(persona),
+            briefHidden: !!brief && !visible(brief),
+            personaToggle: visible(document.querySelector('[data-testid="persona-review-mobile-toggle"]')),
+            briefToggle: visible(briefToggle),
+            copyGameAfterBriefGap: (briefRect && gameRect) ? (gameRect.top + window.scrollY) - (briefRect.bottom + window.scrollY) : null,
+          };
+        }"""
+    )
+    if not copy_disclosure["personaToggle"] or not copy_disclosure["briefToggle"]:
+        disclosure_issues.append("copy admin disclosure toggles not visible on mobile")
+    if not copy_disclosure["personaHidden"] or not copy_disclosure["briefHidden"]:
+        disclosure_issues.append("copy admin consoles are expanded by default on mobile")
+    if copy_disclosure["copyGameAfterBriefGap"] is None:
+        disclosure_issues.append("copy game control or brief toggle not found")
+    elif copy_disclosure["copyGameAfterBriefGap"] > 240:
+        disclosure_issues.append(
+            f"copy workspace is {copy_disclosure['copyGameAfterBriefGap']:.0f}px below brief toggle > 240px"
+        )
+    await page.click("[data-testid='persona-review-mobile-toggle']")
+    await page.wait_for_timeout(200)
+    if not await page.locator("#persona-review-console").is_visible():
+        disclosure_issues.append("persona toggle did not expand review console")
+    await page.click("[data-testid='brief-console-mobile-toggle']")
+    await page.wait_for_timeout(200)
+    if not await page.locator("#agent-brief-console").is_visible():
+        disclosure_issues.append("brief toggle did not expand brief console")
+
+    await page.click("#tab-kanban")
+    await page.wait_for_timeout(300)
+    geometry = await page.evaluate(
+        """() => {
+          const rail = document.querySelector('[aria-label="Etapy Pipeline"]');
+          const header = document.querySelector('header');
+          const nav = header ? header.querySelector('nav[role="tablist"]') : null;
+          const api = header ? header.querySelector('[data-testid="health-modal-open"]') : null;
+          const railRect = rail ? rail.getBoundingClientRect() : null;
+          const navRect = nav ? nav.getBoundingClientRect() : null;
+          const apiRect = api ? api.getBoundingClientRect() : null;
+          return {
+            railHeight: railRect ? railRect.height : null,
+            railScrollable: rail ? rail.scrollWidth > rail.clientWidth + 8 : false,
+            navAfterApiDom: !!(api && nav && (api.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING)),
+            navBelowApiVisual: !!(apiRect && navRect && apiRect.bottom <= navRect.top + 2),
+          };
+        }"""
+    )
+    if geometry["railHeight"] is None:
+        disclosure_issues.append("mobile Pipeline stage rail not found")
+    else:
+        if geometry["railHeight"] > 64:
+            disclosure_issues.append(f"Pipeline stage rail height {geometry['railHeight']:.0f}px > 64px")
+        if not geometry["railScrollable"]:
+            disclosure_issues.append("Pipeline stage rail is not horizontally scrollable")
+    if not geometry["navAfterApiDom"] or not geometry["navBelowApiVisual"]:
+        disclosure_issues.append(
+            f"header order mismatch domAfter={geometry['navAfterApiDom']} visualBelow={geometry['navBelowApiVisual']}"
+        )
+    report(
+        "mobile disclosure",
+        "shelf/persona/brief collapsed; stage rail + header order",
+        disclosure_issues,
+        "mobile disclosure",
+    )
 
     return failures
 
@@ -718,6 +815,68 @@ async def check_keyboard_and_controls(page, card_id: str) -> list[str]:
     return failures
 
 
+async def check_agent_control_names(page) -> list[str]:
+    """Verify that generated Studio controls and Copywriter search inputs expose agent-readable names."""
+    failures: list[str] = []
+    names_js = """
+    (rootSelector) => {
+      const root = document.querySelector(rootSelector) || document.body;
+      const isVisible = (el) => {
+        if (!el || !el.isConnected) return false;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+      const accessibleName = (el) => {
+        const aria = clean(el.getAttribute('aria-label'));
+        if (aria) return aria;
+        const labelledby = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+          .map(id => clean(document.getElementById(id)?.innerText || document.getElementById(id)?.textContent)).filter(Boolean).join(' ');
+        if (labelledby) return labelledby;
+        if (el.labels && el.labels.length) return clean(Array.from(el.labels).map(l => l.innerText || l.textContent).join(' '));
+        const wrappingLabel = el.closest('label');
+        if (wrappingLabel) return clean(wrappingLabel.innerText || wrappingLabel.textContent);
+        return '';
+      };
+      return Array.from(root.querySelectorAll('input, select, textarea'))
+        .filter(el => isVisible(el) && el.type !== 'hidden')
+        .map(el => ({
+          tag: el.tagName.toLowerCase(), type: el.type || '', id: el.id || '',
+          testid: el.dataset.testid || '', name: accessibleName(el)
+        }));
+    }
+    """
+
+    await page.click("#tab-photo")
+    await page.click("[data-testid='ops-mode-advanced']")
+    await page.wait_for_selector("[data-testid='ops-advanced-panel']", timeout=5000)
+    await page.wait_for_timeout(500)
+    advanced = await page.evaluate(names_js, "[data-testid='ops-advanced-panel']")
+    if not advanced:
+        failures.append("advanced ops panel exposes no controls")
+    else:
+        unlabeled = [x for x in advanced if not x["name"]]
+        missing_testid = [x for x in advanced if not x["testid"]]
+        if unlabeled:
+            failures.append(f"advanced ops unlabeled controls: {len(unlabeled)}")
+        if missing_testid:
+            failures.append(f"advanced ops controls missing data-testid: {len(missing_testid)}")
+
+    await page.click("#tab-copy")
+    await page.wait_for_timeout(350)
+    copy_controls = await page.evaluate(names_js, "#tabpanel-copy")
+    copy_unlabeled = [x for x in copy_controls if not x["name"]]
+    if copy_unlabeled:
+        failures.append(f"copy tab unlabeled controls: {len(copy_unlabeled)}")
+    bgg_search = await page.locator("[data-testid='copy-bgg-search-input']").count()
+    if bgg_search != 1:
+        failures.append("copy BGG search input missing stable data-testid")
+
+    return failures
+
+
 async def run_matrix() -> int:
     tmp_db_dir = tempfile.mkdtemp(prefix="insta_resp_db_")
     tmp_export_dir = tempfile.mkdtemp(prefix="insta_resp_exp_")
@@ -770,7 +929,7 @@ async def run_matrix() -> int:
                     await page.goto(f"{base_url}/", wait_until="networkidle")
                     await page.wait_for_selector(f"[data-card-id='{card_id}']", timeout=8000)
 
-                    res = await page.evaluate(VIEWPORT_EVAL_JS, {"isTouch": vp.touch})
+                    res = await page.evaluate(VIEWPORT_EVAL_JS, {"isTouch": vp.touch, "fontFloor": 12.5 if vp.width < 640 else 11})
                     issues: list[str] = []
 
                     if res["overflow"]:
@@ -818,6 +977,12 @@ async def run_matrix() -> int:
                                 f"[PASS] keyboard/controls ({vp.name}): "
                                 "ArrowRight/Home/End + focus-visible + card move <select>"
                             )
+                        agent_name_issues = await check_agent_control_names(page)
+                        if agent_name_issues:
+                            any_failed = True
+                            print(f"[FAIL] agent control names ({vp.name}): {'; '.join(agent_name_issues)}")
+                        else:
+                            print(f"[PASS] agent control names ({vp.name}): advanced ops + Copywriter inputs")
 
                     await context.close()
             finally:
