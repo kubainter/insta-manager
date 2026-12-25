@@ -162,7 +162,7 @@
               placeholder="operator lub agent"
               data-testid="login-username-input"
               v-model="loginUsername"
-              class="w-full px-3 py-2 rounded-lg bg-canvas border border-subtle text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-ig"
+              class="w-full px-3 py-2 rounded-lg bg-canvas border border-subtle text-sm text-white placeholder:text-neutral-400 focus:outline-none focus:border-ig"
             />
           </div>
           <div>
@@ -175,7 +175,7 @@
               required
               data-testid="login-token-input"
               v-model="loginPassword"
-              class="w-full px-3 py-2 rounded-lg bg-canvas border border-subtle text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-ig"
+              class="w-full px-3 py-2 rounded-lg bg-canvas border border-subtle text-sm text-white placeholder:text-neutral-400 focus:outline-none focus:border-ig"
             />
           </div>
           <p
@@ -273,11 +273,12 @@
           <button
             v-if="authState.role !== 'agent'"
             @click="openHealthModal"
+            data-testid="health-modal-open"
             class="px-3 py-1.5 text-xs font-semibold rounded-full border border-subtle bg-surface hover:bg-elevated text-neutral-300 transition flex items-center gap-2"
             title="Status integracji API — Instagram / Facebook / Threads"
           >
             <span class="w-1.5 h-1.5 rounded-full" :class="healthDotClass"></span>
-            API
+            Integracje
           </button>
           <button
             v-if="authState.auth_required && authState.authenticated"
@@ -2150,7 +2151,7 @@
             <span class="text-xs text-neutral-300 truncate" :title="escapeInvisible(persona.style_summary || `${persona.posts_analyzed} postów · śr. ${persona.avg_caption_length} zn.`)">
               {{ escapeInvisible(persona.style_summary || `${persona.posts_analyzed} postów · śr. ${persona.avg_caption_length} zn.`) }}
             </span>
-            <span class="text-xs text-neutral-400 shrink-0">({{ persona.analysis_engine }})</span>
+            <span v-if="persona.analysis_engine" class="text-xs text-neutral-400 shrink-0">({{ persona.analysis_engine }})</span>
           </div>
           <span v-else-if="isAgent" class="text-xs text-neutral-400">Persona: zarządzana przez operatora — stosowana automatycznie server-side</span>
           <span v-else class="text-xs text-neutral-400">Brak persony — kliknij, aby wypracować styl z Twoich postów</span>

@@ -700,7 +700,7 @@ async def check_content_ergonomics(page) -> list[str]:
           const rail = document.querySelector('[aria-label="Etapy Pipeline"]');
           const header = document.querySelector('header');
           const nav = header ? header.querySelector('nav[role="tablist"]') : null;
-          const api = header ? Array.from(header.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === 'API') : null;
+          const api = header ? header.querySelector('[data-testid="health-modal-open"]') : null;
           const railRect = rail ? rail.getBoundingClientRect() : null;
           const navRect = nav ? nav.getBoundingClientRect() : null;
           const apiRect = api ? api.getBoundingClientRect() : null;
