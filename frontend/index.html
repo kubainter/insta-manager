@@ -1432,7 +1432,7 @@
               </div>
               <div v-for="op in photoOpsCatalog" :key="op.id" class="rounded-lg border border-subtle p-2.5 space-y-2" :class="findOpsDraft(op.id)?.enabled ? 'bg-elevated/60' : 'opacity-60'">
                 <div class="flex items-start gap-2">
-                  <input v-if="!isFramingOp(op.id)" type="checkbox" :data-testid="'op-toggle-' + op.id" v-model="findOpsDraft(op.id).enabled" class="mt-1">
+                  <input v-if="!isFramingOp(op.id)" type="checkbox" :data-testid="'op-toggle-' + op.id" :aria-label="'Włącz operację: ' + op.label_pl" v-model="findOpsDraft(op.id).enabled" class="mt-1">
                   <div :class="isFramingOp(op.id) ? 'pl-6' : ''">
                     <div class="text-xs font-semibold text-neutral-200">{{ op.label_pl }}</div>
                     <div class="text-[11px] text-neutral-400 leading-snug">{{ op.description_pl }}</div>
@@ -1445,25 +1445,25 @@
                       <div class="flex items-center justify-between gap-2">
                         <span class="text-[11px] text-neutral-400">{{ pname }}<template v-if="p.description_pl"> — {{ p.description_pl }}</template></span>
                         <div class="flex items-center gap-1.5">
-                          <input type="range" :min="p.min ?? 0" :max="p.max ?? 100" :step="p.step ?? 1" v-model.number="findOpsDraft(op.id).params[pname]" class="w-20 sm:w-24">
-                          <input type="number" :min="p.min" :max="p.max" :step="p.step ?? 1" v-model.number="findOpsDraft(op.id).params[pname]" class="w-16 font-mono text-[11px] font-bold text-ig-bright bg-elevated border border-subtle rounded px-1.5 py-0.5 text-right">
+                          <input type="range" :min="p.min ?? 0" :max="p.max ?? 100" :step="p.step ?? 1" :aria-label="op.label_pl + ' — ' + pname + ' (suwak)'" :data-testid="'op-param-range-' + op.id + '-' + pname" v-model.number="findOpsDraft(op.id).params[pname]" class="w-20 sm:w-24">
+                          <input type="number" :min="p.min" :max="p.max" :step="p.step ?? 1" :aria-label="op.label_pl + ' — ' + pname + ' (wartość)'" :data-testid="'op-param-number-' + op.id + '-' + pname" v-model.number="findOpsDraft(op.id).params[pname]" class="w-16 font-mono text-[11px] font-bold text-ig-bright bg-elevated border border-subtle rounded px-1.5 py-0.5 text-right">
                         </div>
                       </div>
                       <p v-if="opsParamWarn(op.id, pname)" :data-testid="'op-warn-' + op.id + '-' + pname" class="text-[11px] font-semibold text-amber-400">{{ opsParamWarn(op.id, pname) }}</p>
                     </template>
                     <label v-else-if="p.type === 'bool'" class="flex items-center gap-2 text-[11px] text-neutral-400 cursor-pointer">
-                      <input type="checkbox" v-model="findOpsDraft(op.id).params[pname]">
+                      <input type="checkbox" :data-testid="'op-param-bool-' + op.id + '-' + pname" v-model="findOpsDraft(op.id).params[pname]">
                       <span>{{ pname }}<template v-if="p.description_pl"> — {{ p.description_pl }}</template></span>
                     </label>
                     <label v-else-if="p.type === 'select'" class="flex items-center justify-between gap-2 text-[11px] text-neutral-400">
                       <span>{{ pname }}<template v-if="p.description_pl"> — {{ p.description_pl }}</template></span>
-                      <select v-model="findOpsDraft(op.id).params[pname]" class="bg-elevated border border-subtle rounded px-1.5 py-0.5 text-[11px] text-neutral-200">
+                      <select :data-testid="'op-param-select-' + op.id + '-' + pname" v-model="findOpsDraft(op.id).params[pname]" class="bg-elevated border border-subtle rounded px-1.5 py-0.5 text-[11px] text-neutral-200">
                         <option v-for="o in p.options" :key="String(o)" :value="o">{{ o }}</option>
                       </select>
                     </label>
                     <div v-else class="space-y-1">
                       <span class="text-[11px] text-neutral-400">{{ pname }} — parametr złożony (JSON)<template v-if="p.description_pl"> — {{ p.description_pl }}</template></span>
-                      <textarea rows="2" :value="opsParamJsonText(op.id, pname)" @input="onOpsParamJson(op.id, pname, $event)" class="w-full bg-elevated border border-subtle rounded px-2 py-1 font-mono text-[11px] text-neutral-200 custom-scrollbar" :placeholder="p.type === 'points4' ? '[[x,y],[x,y],[x,y],[x,y]] — 0..1, TL→TR→BR→BL' : '[...]'"></textarea>
+                      <textarea rows="2" :value="opsParamJsonText(op.id, pname)" @input="onOpsParamJson(op.id, pname, $event)" :aria-label="op.label_pl + ' — ' + pname + ' (JSON)'" :data-testid="'op-param-json-' + op.id + '-' + pname" class="w-full bg-elevated border border-subtle rounded px-2 py-1 font-mono text-[11px] text-neutral-200 custom-scrollbar" :placeholder="p.type === 'points4' ? '[[x,y],[x,y],[x,y],[x,y]] — 0..1, TL→TR→BR→BL' : '[...]'"></textarea>
                       <p v-if="opsJsonErrors[op.id + '.' + pname]" class="text-[11px] font-semibold text-amber-400">Nieprawidłowy JSON — zostawiono ostatnią poprawną wartość</p>
                     </div>
                   </div>
@@ -2403,11 +2403,14 @@
                   <div v-else-if="suggestionPreview" class="text-xs text-neutral-400">Operacje nie zmieniają treści aktywnej persony.</div>
 
                   <div v-if="['pending', 'conflicted'].includes(selectedSuggestion.status)" class="space-y-2 border-t border-subtle pt-3">
+                    <label for="suggestion-reject-note" class="block text-xs font-semibold text-neutral-300">Notatka do odrzucenia (opcjonalna)</label>
                     <textarea
+                      id="suggestion-reject-note"
+                      data-testid="suggestion-reject-note"
                       v-model="suggestionRejectNote"
                       rows="2"
                       class="w-full bg-elevated text-xs text-neutral-200 border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none"
-                      placeholder="Notatka do odrzucenia (opcjonalna)"
+                      placeholder="Dlaczego ta sugestia nie powinna wejść do persony?"
                     ></textarea>
                     <div class="flex flex-wrap gap-2">
                       <button
@@ -2575,9 +2578,12 @@
             <button type="button" @click="toggleBriefEdit" class="text-xs font-semibold text-ig-bright hover:text-ig-hover">
               {{ briefEditOpen ? 'Ukryj edycję JSON' : 'Edytuj JSON przed zatwierdzeniem (opcjonalnie)' }}
             </button>
+            <label v-if="briefEditOpen" for="brief-draft-json" class="block text-xs font-semibold text-neutral-300">Draft briefu jako JSON</label>
             <textarea
               v-if="briefEditOpen"
+              id="brief-draft-json"
               data-testid="brief-draft-json"
+              aria-label="Draft briefu jako JSON"
               v-model="briefDraftEdits"
               rows="10"
               class="w-full bg-canvas text-xs text-neutral-200 font-mono border border-subtle rounded-lg p-2.5 focus:border-ig-bright focus:outline-none custom-scrollbar"
@@ -2663,13 +2669,15 @@
               <div v-if="copyGameRef" class="mt-2 flex items-center gap-2 bg-ig-faint rounded-lg px-3 py-2">
                 <svg class="w-3.5 h-3.5 text-ig-bright shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 0 20 15.3 15.3 0 0 1 0-20z"/></svg>
                 <span class="text-xs text-ig-bright font-semibold flex-1">{{ copyGameRef.name }}<span v-if="copyGameRef.year_published" class="text-neutral-400 font-normal"> ({{ copyGameRef.year_published }})</span> <span class="text-neutral-400 font-normal">— z BGG, spoza kolekcji</span></span>
-                <button @click="clearGameRef" class="text-neutral-400 hover:text-red-400 text-xs font-bold px-1">✕</button>
+                <button @click="clearGameRef" aria-label="Wyczyść wybraną grę z BGG" class="text-neutral-400 hover:text-red-400 text-xs font-bold px-1">✕</button>
               </div>
               <div v-else class="mt-2 relative">
                 <input
                   v-model="bggSearchQuery"
                   @input="onBggSearchInput"
                   type="text"
+                  aria-label="Szukaj gry spoza kolekcji w BGG"
+                  data-testid="copy-bgg-search-input"
                   placeholder="Gry spoza kolekcji? Szukaj w BGG…"
                   class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none placeholder:text-neutral-400"
                 />
@@ -2700,13 +2708,15 @@
                 <div v-if="versusGame" class="flex items-center gap-2 bg-ig-faint rounded-lg px-3 py-2">
                   <svg class="w-3.5 h-3.5 text-ig-bright shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 21h8M12 17v4M7 4h10v6a5 5 0 0 1-10 0V4z"/><path d="M7 6H4a2 2 0 0 0 0 4h3M17 6h3a2 2 0 0 1 0 4h-3"/></svg>
                   <span class="text-xs text-ig-bright font-semibold flex-1">vs {{ versusGame.name }}<span v-if="versusGame.year_published" class="text-neutral-400 font-normal"> ({{ versusGame.year_published }})</span></span>
-                  <button @click="clearVersusGame" class="text-neutral-400 hover:text-red-400 text-xs font-bold px-1">✕</button>
+                  <button @click="clearVersusGame" aria-label="Wyczyść grę przeciwnika w pojedynku" class="text-neutral-400 hover:text-red-400 text-xs font-bold px-1">✕</button>
                 </div>
                 <div v-else class="relative">
                   <input
                     v-model="versusQuery"
                     @input="onVersusSearchInput"
                     type="text"
+                    aria-label="Szukaj gry przeciwnika pojedynku w BGG"
+                    data-testid="copy-versus-search-input"
                     placeholder="Z kim pojedynek? Szukaj w BGG (dowolna gra)…"
                     class="w-full bg-elevated text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none placeholder:text-neutral-400"
                   />

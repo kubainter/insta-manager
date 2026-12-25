@@ -815,6 +815,68 @@ async def check_keyboard_and_controls(page, card_id: str) -> list[str]:
     return failures
 
 
+async def check_agent_control_names(page) -> list[str]:
+    """Verify that generated Studio controls and Copywriter search inputs expose agent-readable names."""
+    failures: list[str] = []
+    names_js = """
+    (rootSelector) => {
+      const root = document.querySelector(rootSelector) || document.body;
+      const isVisible = (el) => {
+        if (!el || !el.isConnected) return false;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+      const accessibleName = (el) => {
+        const aria = clean(el.getAttribute('aria-label'));
+        if (aria) return aria;
+        const labelledby = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+          .map(id => clean(document.getElementById(id)?.innerText || document.getElementById(id)?.textContent)).filter(Boolean).join(' ');
+        if (labelledby) return labelledby;
+        if (el.labels && el.labels.length) return clean(Array.from(el.labels).map(l => l.innerText || l.textContent).join(' '));
+        const wrappingLabel = el.closest('label');
+        if (wrappingLabel) return clean(wrappingLabel.innerText || wrappingLabel.textContent);
+        return '';
+      };
+      return Array.from(root.querySelectorAll('input, select, textarea'))
+        .filter(el => isVisible(el) && el.type !== 'hidden')
+        .map(el => ({
+          tag: el.tagName.toLowerCase(), type: el.type || '', id: el.id || '',
+          testid: el.dataset.testid || '', name: accessibleName(el)
+        }));
+    }
+    """
+
+    await page.click("#tab-photo")
+    await page.click("[data-testid='ops-mode-advanced']")
+    await page.wait_for_selector("[data-testid='ops-advanced-panel']", timeout=5000)
+    await page.wait_for_timeout(500)
+    advanced = await page.evaluate(names_js, "[data-testid='ops-advanced-panel']")
+    if not advanced:
+        failures.append("advanced ops panel exposes no controls")
+    else:
+        unlabeled = [x for x in advanced if not x["name"]]
+        missing_testid = [x for x in advanced if not x["testid"]]
+        if unlabeled:
+            failures.append(f"advanced ops unlabeled controls: {len(unlabeled)}")
+        if missing_testid:
+            failures.append(f"advanced ops controls missing data-testid: {len(missing_testid)}")
+
+    await page.click("#tab-copy")
+    await page.wait_for_timeout(350)
+    copy_controls = await page.evaluate(names_js, "#tabpanel-copy")
+    copy_unlabeled = [x for x in copy_controls if not x["name"]]
+    if copy_unlabeled:
+        failures.append(f"copy tab unlabeled controls: {len(copy_unlabeled)}")
+    bgg_search = await page.locator("[data-testid='copy-bgg-search-input']").count()
+    if bgg_search != 1:
+        failures.append("copy BGG search input missing stable data-testid")
+
+    return failures
+
+
 async def run_matrix() -> int:
     tmp_db_dir = tempfile.mkdtemp(prefix="insta_resp_db_")
     tmp_export_dir = tempfile.mkdtemp(prefix="insta_resp_exp_")
@@ -915,6 +977,12 @@ async def run_matrix() -> int:
                                 f"[PASS] keyboard/controls ({vp.name}): "
                                 "ArrowRight/Home/End + focus-visible + card move <select>"
                             )
+                        agent_name_issues = await check_agent_control_names(page)
+                        if agent_name_issues:
+                            any_failed = True
+                            print(f"[FAIL] agent control names ({vp.name}): {'; '.join(agent_name_issues)}")
+                        else:
+                            print(f"[PASS] agent control names ({vp.name}): advanced ops + Copywriter inputs")
 
                     await context.close()
             finally:
