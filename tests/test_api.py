@@ -268,12 +268,18 @@ def test_api_kanban_rejects_empty_title(client):
     assert res.status_code == 422
 
 
-def test_api_root_and_importmap(client):
+def test_api_root_and_frontend_bundle(client):
     res = client.get("/")
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
-    assert '<script type="importmap">' in res.text
-    assert "sortablejs" in res.text
+    assert '<script type="module" src="/static/dist/app.bundle.js?v=' in res.text
+
+
+def test_static_frontend_bundle_is_compressed_and_cached(client):
+    res = client.get("/static/dist/app.bundle.js", headers={"Accept-Encoding": "gzip"})
+    assert res.status_code == 200
+    assert res.headers.get("content-encoding") == "gzip"
+    assert "max-age=3600" in (res.headers.get("cache-control") or "")
 
 
 def test_api_upload_csv(client):

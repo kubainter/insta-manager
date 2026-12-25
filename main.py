@@ -23,6 +23,7 @@ import cv2
 from PIL import Image
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -296,6 +297,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # When the app sits behind a tunnel (ngrok), only the one-shot media endpoint
 # may be public — admin UI and mutating endpoints stay localhost-only.
@@ -358,6 +360,15 @@ def _attach_app_security_headers(response) -> None:
             response.headers[key] = value
     if is_public_mode() and "Strict-Transport-Security" not in response.headers:
         response.headers["Strict-Transport-Security"] = "max-age=15552000"
+
+
+def _attach_static_cache_headers(path: str, response) -> None:
+    if not path.startswith("/static/") or "Cache-Control" in response.headers:
+        return
+    if path.startswith("/static/dist/") or path.startswith("/static/vendor/"):
+        response.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400"
+    else:
+        response.headers["Cache-Control"] = "no-cache"
 
 
 def _deny(status_code: int, detail: str, headers: Optional[Dict[str, str]] = None) -> JSONResponse:
@@ -423,6 +434,7 @@ async def local_client_boundary_guard(request: Request, call_next):
 
     response = await call_next(request)
     _attach_media_security_headers(path, response)
+    _attach_static_cache_headers(path, response)
     _attach_app_security_headers(response)
     return response
 
