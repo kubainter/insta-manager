@@ -111,8 +111,10 @@ const app = createApp({
 
     // Notification toast
     const toastMessage = ref('');
+    const toastType = ref('success'); // 'success' | 'error' — drives icon/color
     let toastTimer = null;
-    const showToast = (msg) => {
+    const showToast = (msg, type = 'success') => {
+      toastType.value = type === 'error' ? 'error' : 'success';
       toastMessage.value = msg;
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
@@ -872,14 +874,14 @@ const app = createApp({
               if (pRes.ok) activeKanbanCard.value.post = await pRes.json();
             }
           } catch (_) {}
-          showToast('Multimedia zmieniły się w innej sesji — odświeżono, powtórz operację');
+          showToast('Multimedia zmieniły się w innej sesji — odświeżono, powtórz operację', 'error');
           return null;
         }
-        showToast(typeof detail === 'string' ? detail : (detail?.message || 'Nie udało się zapisać posta'));
+        showToast(typeof detail === 'string' ? detail : (detail?.message || 'Nie udało się zapisać posta'), 'error');
         return null;
       }
       if (!res.ok) {
-        showToast(await readApiErrorDetail(res, 'Nie udało się zapisać posta'));
+        showToast(await readApiErrorDetail(res, 'Nie udało się zapisać posta'), 'error');
         return null;
       }
       return res;
@@ -1904,7 +1906,7 @@ const app = createApp({
         } catch (err) {
           console.error('Downscale error:', err);
           isUploadingMedia.value = false;
-          showToast('Błąd przygotowania pliku graficznego');
+          showToast('Błąd przygotowania pliku graficznego', 'error');
           return;
         }
       }
@@ -1913,7 +1915,7 @@ const app = createApp({
         isUploadingMedia.value = false;
         uploadStatusText.value = '';
         uploadErrorText.value = `Plik jest za duży — limit to ${isVideo ? '250 MB' : '50 MB'}.`;
-        showToast(uploadErrorText.value);
+        showToast(uploadErrorText.value, 'error');
         return;
       }
       const formData = new FormData();
@@ -1930,7 +1932,7 @@ const app = createApp({
           const detail = await readApiErrorDetail(res, 'Błąd uploadu');
           uploadStatusText.value = '';
           uploadErrorText.value = detail;
-          showToast(detail);
+          showToast(detail, 'error');
           return;
         }
         const data = await res.json();
@@ -1995,7 +1997,7 @@ const app = createApp({
         console.error('Upload error:', err);
         uploadStatusText.value = '';
         uploadErrorText.value = 'Błąd podczas wgrywania pliku — sprawdź połączenie.';
-        showToast(uploadErrorText.value);
+        showToast(uploadErrorText.value, 'error');
       } finally {
         isUploadingMedia.value = false;
         await refreshAuthQuotas();
@@ -2585,6 +2587,14 @@ const app = createApp({
     const slideKindLabel = (path) => (isVideoPath(path) ? 'Wideo' : 'Zdjęcie');
     const slideUrl = (p) => (p && /^(\/|https?:\/\/)/i.test(p)) ? p : '/' + p;
     const slidePreviewPath = computed(() => currentSlidePaths.value[slidePreviewIndex.value] || '');
+    // Polish plural for slide counts in modals/toasts: 1 slajd, 2-4 slajdy,
+    // 5+ slajdów (with the 12-14 exception handled via mod100).
+    const pluralSlajdy = (n) => {
+      const m10 = n % 10, m100 = n % 100;
+      if (m10 === 1 && m100 !== 11) return 'slajd';
+      if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'slajdy';
+      return 'slajdów';
+    };
 
     const loadSlideDetails = async (force = false) => {
       const postId = activeKanbanCard.value?.post?.id;
@@ -2638,11 +2648,11 @@ const app = createApp({
               if (pRes.ok) activeKanbanCard.value.post = await pRes.json();
             }
           } catch (_) {}
-          showToast('Slajdy zmieniły się w innej sesji — odświeżono, powtórz operację');
+          showToast('Slajdy zmieniły się w innej sesji — odświeżono, powtórz operację', 'error');
           return null;
         }
         if (!res.ok) {
-          showToast(await readApiErrorDetail(res, 'Błąd zapisu slajdów'));
+          showToast(await readApiErrorDetail(res, 'Błąd zapisu slajdów'), 'error');
           return null;
         }
         const updated = await res.json().catch(() => null);
@@ -2664,14 +2674,12 @@ const app = createApp({
       const newPaths = [...paths];
       [newPaths[index], newPaths[j]] = [newPaths[j], newPaths[index]];
       if (!(await saveSlides(newPaths))) return;
-      loadSlideDetails(true);
     };
     const removeSlide = async (index) => {
       const newPaths = currentSlidePaths.value.filter((_, i) => i !== index);
       if (!(await saveSlides(newPaths))) return;
       const max = Math.max(0, newPaths.length - 1);
       if (slidePreviewIndex.value > max) slidePreviewIndex.value = max;
-      loadSlideDetails(true);
     };
     const setFirstSlide = async (index) => {
       const paths = currentSlidePaths.value;
@@ -2679,7 +2687,6 @@ const app = createApp({
       const newPaths = [paths[index], ...paths.slice(0, index), ...paths.slice(index + 1)];
       if (!(await saveSlides(newPaths))) return;
       slidePreviewIndex.value = 0;
-      loadSlideDetails(true);
     };
     const requestRemoveSlide = (index) => {
       if (slideConfirmDeleteIndex.value === index) {
@@ -2729,6 +2736,16 @@ const app = createApp({
       if (slidePreviewIndex.value >= len) slidePreviewIndex.value = Math.max(0, len - 1);
     });
 
+    // Refresh preflight meta whenever the slide SET changes (add/remove/
+    // replace from ANY writer — slide ops, upload auto-save, useProcessedPhoto,
+    // render auto-saves). Reorder doesn't change the joined key, so it skips
+    // the fetch; slideDetailsPostId guard keeps card-switch loads on the
+    // post.id watch instead of double-fetching.
+    watch(() => currentSlidePaths.value.join('\n'), () => {
+      const postId = activeKanbanCard.value?.post?.id;
+      if (postId && slideDetailsPostId.value === postId) loadSlideDetails(true);
+    });
+
     const useProcessedPhoto = async (appendToCarousel = false) => {
       if (!uploadedImagePath.value) return;
       if (isSavingPhoto.value) return;   // re-entrancy: a fast double-click can
@@ -2745,7 +2762,7 @@ const app = createApp({
       if (!appendToCarousel && carouselMediaCount.value > 1) {
         const choice = await askMediaReplace({
           title: 'Zastąpić karuzelę?',
-          body: `Obecny post ma ${carouselMediaCount.value} slajdów. Zastąpienie usunie je z posta.`,
+          body: `Obecny post ma ${carouselMediaCount.value} ${pluralSlajdy(carouselMediaCount.value)}. Zastąpienie usunie je z posta.`,
           allowAppend: true,
         });
         if (choice === 'cancel') return;
@@ -2793,7 +2810,7 @@ const app = createApp({
         });
         const data = await res.json();
         if (!res.ok) {
-          showToast(`Błąd przetwarzania: ${data.detail || 'nieznany'}`);
+          showToast(`Błąd przetwarzania: ${data.detail || 'nieznany'}`, 'error');
           return;
         }
         const postId = await getActivePostId();
@@ -2832,7 +2849,7 @@ const app = createApp({
         }
       } catch (err) {
         console.error('Process-final error:', err);
-        showToast('Błąd przetwarzania zdjęcia');
+        showToast('Błąd przetwarzania zdjęcia', 'error');
       } finally {
         isSavingPhoto.value = false;
       }
@@ -2873,7 +2890,7 @@ const app = createApp({
           if (slidesSnapshot.length > 1) {
             const choice = await askMediaReplace({
               title: 'Render a karuzela',
-              body: `Render zastąpi karuzelę (${slidesSnapshot.length} slajdów) albo dołączy się jako nowy slajd.`,
+              body: `Render zastąpi karuzelę (${slidesSnapshot.length} ${pluralSlajdy(slidesSnapshot.length)}) albo dołączy się jako nowy slajd.`,
               allowAppend: true,
               appendLabel: 'Dołącz render jako slajd',
             });
@@ -2964,7 +2981,7 @@ const app = createApp({
             if (slidesSnapshot.length > 1) {
               const choice = await askMediaReplace({
                 title: 'Render a karuzela',
-                body: `Render zastąpi karuzelę (${slidesSnapshot.length} slajdów) albo dołączy się jako nowy slajd.`,
+                body: `Render zastąpi karuzelę (${slidesSnapshot.length} ${pluralSlajdy(slidesSnapshot.length)}) albo dołączy się jako nowy slajd.`,
                 allowAppend: true,
                 appendLabel: 'Dołącz render jako slajd',
               });
@@ -6169,6 +6186,7 @@ const app = createApp({
       tabs,
       onTabKeydown,
       toastMessage,
+      toastType,
       showToast,
       dismissToast,
       boardLoading,
