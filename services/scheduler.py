@@ -150,14 +150,14 @@ def build_publish_media(post: Post) -> Tuple[Optional[str], bool, bool]:
     """
     Resolves which media the post publishes as.
     Returns (media_param, is_carousel, is_video):
-      - any video present  -> first video as a Reel (IG can't mix cleanly)
-      - >1 images          -> comma-joined carousel
-      - else               -> single image / thumbnail
+      - >1 slides (images and/or videos) -> comma-joined CAROUSEL (max 10);
+        MetaPublisher.upload_media_container creates VIDEO children for
+        video slides (media_type=VIDEO) since plan 077.
+      - exactly 1 video slide        -> that video as a Reel
+      - exactly 1 image slide        -> that image
+      - no slides                    -> thumbnail_url fallback (same rules)
     """
-    paths = [p for p in (post.media_paths or []) if p]
-    videos = [p for p in paths if MetaPublisher.media_kind(p) == "video"]
-    if videos:
-        return videos[0], False, True
+    paths = list(dict.fromkeys([p for p in (post.media_paths or []) if p]))
     if len(paths) > 1:
         return ",".join(paths[:10]), True, False
     media = paths[0] if paths else post.thumbnail_url
