@@ -98,7 +98,11 @@ def test_frontend_video_bypass_contract():
     video_guard = app_js.index("if (isUploadedVideo.value)", use_start)
     process_final = app_js.index("'/api/photo/process-final'", use_start)
     assert video_guard < process_final
-    assert "const saveRes = await apiFetch(`/api/posts/${postId}`" in app_js[use_start:process_final]
+    assert "const saveRes = await putPostUpdate(postId" in app_js[use_start:process_final]
+    put_start = app_js.index("const putPostUpdate = async")
+    put_body = app_js[put_start:put_start + 1000]
+    assert "apiFetch(`/api/posts/${postId}`" in put_body
+    assert "method: 'PUT'" in put_body
 
     assert 'data-testid="studio-video-preview"' in index_html
     assert '<video' in index_html
