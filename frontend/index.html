@@ -1658,15 +1658,15 @@
               <button
                 v-if="studioMode === 'feed'"
                 @click="useProcessedPhoto(false)"
-                :disabled="!uploadedImagePath || isSavingPhoto"
+                :disabled="!uploadedImagePath || isSavingPhoto || isUploadingMedia"
                 class="w-full py-3 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition disabled:opacity-40 flex items-center justify-center gap-2"
               >
-                {{ isSavingPhoto ? 'Przetwarzanie...' : 'Użyj jako media posta' }}
+                {{ isSavingPhoto ? 'Przetwarzanie...' : (isUploadingMedia ? 'Wgrywanie...' : 'Użyj jako media posta') }}
               </button>
               <button
                 v-if="studioMode === 'feed' && carouselMediaCount > 0"
                 @click="useProcessedPhoto(true)"
-                :disabled="!uploadedImagePath || isSavingPhoto || carouselMediaCount >= 10"
+                :disabled="!uploadedImagePath || isSavingPhoto || isUploadingMedia || carouselMediaCount >= 10"
                 class="w-full py-2.5 bg-elevated hover:bg-subtle text-neutral-200 font-semibold text-xs rounded-lg transition disabled:opacity-40 flex items-center justify-center gap-2"
               >
                 Dodaj slajd do karuzeli ({{ carouselMediaCount }}/10)
@@ -1695,6 +1695,51 @@
               >
                 {{ isRenderingRadar ? 'Renderowanie...' : 'Renderuj grafikę Radar 4:5' }}
               </button>
+            </div>
+
+            <!-- Plan 081: slide manager — ordered carousel slides -->
+            <div v-if="studioMode === 'feed'" class="mt-4" data-testid="studio-slides-panel">
+              <div class="flex items-center justify-between mb-2">
+                <h3 class="text-[13px] font-semibold text-neutral-300">Slajdy karuzeli ({{ carouselMediaCount }}/10)</h3>
+                <span class="text-[11px] text-neutral-400">kolejność = kolejność w poście</span>
+              </div>
+
+              <!-- Preview stage: only when >1 slide -->
+              <div v-if="carouselMediaCount > 1" class="mb-3 rounded-lg border border-subtle bg-black/60 p-2" data-testid="slide-preview">
+                <div class="flex items-center justify-between gap-2">
+                  <button type="button" @click="slidePreviewIndex = (slidePreviewIndex - 1 + carouselMediaCount) % carouselMediaCount" aria-label="Poprzedni slajd" data-testid="slide-prev" class="w-8 h-8 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 text-lg leading-none flex items-center justify-center transition">‹</button>
+                  <div class="text-[11px] text-neutral-300 truncate text-center">Slajd {{ slidePreviewIndex + 1 }}/{{ carouselMediaCount }} — {{ slideFileName(slidePreviewPath) }}</div>
+                  <button type="button" @click="slidePreviewIndex = (slidePreviewIndex + 1) % carouselMediaCount" aria-label="Następny slajd" data-testid="slide-next" class="w-8 h-8 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 text-lg leading-none flex items-center justify-center transition">›</button>
+                </div>
+                <div class="mt-2 flex justify-center">
+                  <video v-if="isVideoPath(slidePreviewPath)" :src="slideUrl(slidePreviewPath)" controls muted playsinline class="max-h-56 rounded" data-testid="slide-preview-video"></video>
+                  <img v-else :src="slideUrl(slidePreviewPath)" class="max-h-56 rounded object-contain" :alt="'Podgląd slajdu ' + (slidePreviewIndex + 1)">
+                </div>
+                <div class="mt-2 flex justify-center gap-1.5">
+                  <button v-for="(p, i) in currentSlidePaths" :key="'dot-'+i" type="button" @click="slidePreviewIndex = i" :aria-label="'Slajd ' + (i+1)" :data-testid="'slide-dot-'+i" :class="['w-2 h-2 rounded-full transition', i === slidePreviewIndex ? 'bg-ig-bright' : 'bg-neutral-600 hover:bg-neutral-500']"></button>
+                </div>
+              </div>
+
+              <!-- Slide rows -->
+              <ol v-if="carouselMediaCount > 0" class="space-y-1.5" data-testid="studio-slides-list">
+                <li v-for="(p, i) in currentSlidePaths" :key="p + '-' + i"
+                    :data-testid="'slide-row-' + i"
+                    :class="['flex items-center gap-2 rounded-lg border px-2 py-1.5', i === slidePreviewIndex ? 'border-ig-bright/50 bg-ig-faint/40' : 'border-subtle bg-elevated/40']">
+                  <video v-if="isVideoPath(p)" :src="slideUrl(p)" muted playsinline preload="metadata" class="w-10 h-10 rounded object-cover bg-black shrink-0"></video>
+                  <img v-else :src="slideUrl(p)" class="w-10 h-10 rounded object-cover bg-black shrink-0" alt="">
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[11px] font-semibold text-neutral-200 truncate">{{ i + 1 }}. {{ slideFileName(p) }} <span class="text-neutral-400 font-normal">{{ slideKindLabel(p) }}</span></div>
+                    <div class="text-[10px] text-neutral-400 truncate">{{ slideMeta(p) }}</div>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0" :class="{'opacity-40 pointer-events-none': activeCardReadOnly || isSavingSlides}">
+                    <button type="button" @click="setFirstSlide(i)" :disabled="i === 0" :aria-label="'Ustaw slajd ' + (i+1) + ' jako pierwszy'" :data-testid="'slide-first-' + i" :title="'Ustaw jako pierwszy (okładka)'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-ig-bright hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center text-sm">★</button>
+                    <button type="button" @click="moveSlide(i, -1)" :disabled="i === 0" :aria-label="'Przesuń slajd ' + (i+1) + ' w górę'" :data-testid="'slide-up-' + i" :title="'Przesuń w górę'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-white hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center text-sm">↑</button>
+                    <button type="button" @click="moveSlide(i, 1)" :disabled="i === carouselMediaCount - 1" :aria-label="'Przesuń slajd ' + (i+1) + ' w dół'" :data-testid="'slide-down-' + i" :title="'Przesuń w dół'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-white hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center text-sm">↓</button>
+                    <button type="button" @click="requestRemoveSlide(i)" :aria-label="slideConfirmDeleteIndex === i ? 'Potwierdź usunięcie slajdu ' + (i+1) : 'Usuń slajd ' + (i+1)" :data-testid="'slide-delete-' + i" :title="slideConfirmDeleteIndex === i ? 'Na pewno usunąć?' : 'Usuń slajd'" :class="['w-8 h-8 rounded-md transition flex items-center justify-center text-sm', slideConfirmDeleteIndex === i ? 'text-red-400 bg-red-500/15 font-bold' : 'text-neutral-300 hover:text-red-400 hover:bg-subtle']"><span>{{ slideConfirmDeleteIndex === i ? 'Na pewno?' : '✕' }}</span></button>
+                  </div>
+                </li>
+              </ol>
+              <p v-else class="text-[11px] text-neutral-400">Brak slajdów — wgraj zdjęcie lub wideo powyżej.</p>
             </div>
           </div>
 
@@ -4516,6 +4561,19 @@
         <div class="flex justify-end gap-2.5 pt-3 border-t border-subtle">
           <button @click="showNewCardModal = false" class="px-4 py-2 bg-subtle hover:bg-neutral-700 text-xs text-neutral-300 font-semibold rounded-lg transition">Anuluj</button>
           <button @click="submitNewCard" class="px-4 py-2 bg-ig hover:bg-ig-hover text-white text-xs font-semibold rounded-lg transition">Dodaj do Pipeline</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Media replace / append / cancel confirm (Plan 081) -->
+    <div v-if="mediaReplacePrompt" class="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4" @click.self="resolveMediaReplace('cancel')" role="dialog" aria-modal="true" aria-labelledby="media-replace-title">
+      <div class="bg-elevated border border-subtle rounded-2xl max-w-md w-full p-6 space-y-4">
+        <h3 id="media-replace-title" class="font-semibold text-white text-base">{{ mediaReplacePrompt.title }}</h3>
+        <p class="text-xs text-neutral-300">{{ mediaReplacePrompt.body }}</p>
+        <div class="flex flex-col gap-2">
+          <button type="button" @click="resolveMediaReplace('replace')" data-testid="media-replace-confirm" class="w-full py-2.5 bg-ig hover:bg-ig-hover text-white font-semibold text-sm rounded-lg transition">{{ mediaReplacePrompt.replaceLabel }}</button>
+          <button v-if="mediaReplacePrompt.allowAppend" type="button" @click="resolveMediaReplace('append')" data-testid="media-append-slide" class="w-full py-2.5 bg-elevated hover:bg-subtle text-neutral-200 font-semibold text-sm rounded-lg transition border border-subtle">{{ mediaReplacePrompt.appendLabel || 'Dołącz jako slajd' }}</button>
+          <button type="button" @click="resolveMediaReplace('cancel')" class="w-full py-2 bg-subtle hover:bg-neutral-700 text-xs text-neutral-300 font-semibold rounded-lg transition">Anuluj</button>
         </div>
       </div>
     </div>
