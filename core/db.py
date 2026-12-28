@@ -792,6 +792,7 @@ def update_post(
 
     update_dict = post_update.model_dump(exclude_unset=True)
     update_dict.pop("base_caption_version", None)
+    update_dict.pop("base_media_paths", None)
     # The version is server-computed optimistic-concurrency state, never a
     # client-writable column.
     update_dict.pop("caption_version", None)

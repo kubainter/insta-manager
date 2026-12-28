@@ -1060,8 +1060,36 @@ def test_build_publish_media_resolution(temp_db):
     post_car = create_post(PostCreate(kanban_card_id=card.id, media_paths=["a.png", "b.png", "c.png"]), db_path=temp_db)
     assert build_publish_media(post_car) == ("a.png,b.png,c.png", True, False)
 
-    post_vid = create_post(PostCreate(kanban_card_id=card.id, media_paths=["a.png", "clip.mp4"]), db_path=temp_db)
+    # Mixed video+image carousels publish as CAROUSEL — order preserved,
+    # video children are handled by upload_media_container (plan 077).
+    post_mixed = create_post(PostCreate(kanban_card_id=card.id, media_paths=["a.png", "clip.mp4"]), db_path=temp_db)
+    assert build_publish_media(post_mixed) == ("a.png,clip.mp4", True, False)
+
+    post_mixed_rev = create_post(PostCreate(kanban_card_id=card.id, media_paths=["clip.mp4", "a.png"]), db_path=temp_db)
+    assert build_publish_media(post_mixed_rev) == ("clip.mp4,a.png", True, False)
+
+    # Exact-duplicate paths collapse before the carousel decision.
+    post_dup = create_post(PostCreate(kanban_card_id=card.id, media_paths=["a.png", "a.png", "b.png"]), db_path=temp_db)
+    assert build_publish_media(post_dup) == ("a.png,b.png", True, False)
+
+    post_dup1 = create_post(PostCreate(kanban_card_id=card.id, media_paths=["a.png", "a.png"]), db_path=temp_db)
+    assert build_publish_media(post_dup1) == ("a.png", False, False)
+
+    # A single video still publishes as a Reel (unchanged).
+    post_vid = create_post(PostCreate(kanban_card_id=card.id, media_paths=["clip.mp4"]), db_path=temp_db)
     assert build_publish_media(post_vid) == ("clip.mp4", False, True)
+
+    # Carousel cap: 11 slides -> first 10 joined. Built via model_copy so the
+    # test exercises build_publish_media's own cap and survives the
+    # max_length=10 that plan 080 adds to PostCreate/PostUpdate.
+    post_many = post_img.model_copy(update={"media_paths": [f"s{i}.png" for i in range(11)]})
+    media, is_carousel, is_video = build_publish_media(post_many)
+    assert is_carousel is True and is_video is False
+    assert media == ",".join(f"s{i}.png" for i in range(10))
+
+    # Empty media_paths falls back to thumbnail_url (unchanged behavior).
+    post_thumb = create_post(PostCreate(kanban_card_id=card.id, media_paths=[], thumbnail_url="thumb.png"), db_path=temp_db)
+    assert build_publish_media(post_thumb) == ("thumb.png", False, False)
 
 
 def _one_hour_ago() -> str:

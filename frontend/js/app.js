@@ -857,6 +857,27 @@ const app = createApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (res.status === 409) {
+        // Body is readable only once — readApiErrorDetail consumes it, so
+        // parse the conflict detail manually here.
+        const raw = await res.text().catch(() => '');
+        let detail = null;
+        try { detail = JSON.parse(raw)?.detail; } catch (_) {}
+        if (detail && typeof detail === 'object' && detail.code === 'media_paths_conflict') {
+          // Forced refetch: getActivePostId() returns the cached post.id
+          // WITHOUT refetching when post exists — call by-card directly.
+          try {
+            if (activeKanbanCard.value?.id) {
+              const pRes = await apiFetch(`/api/posts/by-card/${activeKanbanCard.value.id}`);
+              if (pRes.ok) activeKanbanCard.value.post = await pRes.json();
+            }
+          } catch (_) {}
+          showToast('Multimedia zmieniły się w innej sesji — odświeżono, powtórz operację');
+          return null;
+        }
+        showToast(typeof detail === 'string' ? detail : (detail?.message || 'Nie udało się zapisać posta'));
+        return null;
+      }
       if (!res.ok) {
         showToast(await readApiErrorDetail(res, 'Nie udało się zapisać posta'));
         return null;
@@ -1865,6 +1886,7 @@ const app = createApp({
 
     const processPhotoFile = async (file) => {
       if (!file) return;
+      if (isUploadingMedia.value) return;
       const ext = (file.name.match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
       const isVideo = file.type.startsWith('video/') || ['mp4', 'mov', 'm4v'].includes(ext);
       const isImage = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
@@ -1872,11 +1894,23 @@ const app = createApp({
         showToast('Proszę wybrać plik graficzny (JPG, PNG, WEBP) lub wideo (MP4, MOV)');
         return;
       }
+      // Covers the WHOLE ingest window: downscale + upload + auto-save —
+      // uploadedImagePath still describes the PREVIOUS file until the
+      // upload resolves, so media buttons must stay disabled meanwhile.
+      isUploadingMedia.value = true;
       if (isImage) {
-        file = await downscaleImage(file);
+        try {
+          file = await downscaleImage(file);
+        } catch (err) {
+          console.error('Downscale error:', err);
+          isUploadingMedia.value = false;
+          showToast('Błąd przygotowania pliku graficznego');
+          return;
+        }
       }
       const maxUploadBytes = isVideo ? 250 * 1024 * 1024 : 50 * 1024 * 1024;
       if (file.size > maxUploadBytes) {
+        isUploadingMedia.value = false;
         uploadStatusText.value = '';
         uploadErrorText.value = `Plik jest za duży — limit to ${isVideo ? '250 MB' : '50 MB'}.`;
         showToast(uploadErrorText.value);
@@ -1902,6 +1936,7 @@ const app = createApp({
         const data = await res.json();
         uploadedImagePath.value = data.file_path;
         uploadedImageName.value = data.filename;
+        lastSlideSourcePath.value = '';
         uploadStatusText.value = `Wgrano: ${data.filename}${data.width ? ` (${data.width}×${data.height}px)` : ''}`;
         if (data.media_kind === 'video') {
           uploadedImageUrl.value = '';
@@ -1932,21 +1967,27 @@ const app = createApp({
           await applyAutoPlan();
         }
 
-        // Auto-save uploaded image to active card's post — only as the
-        // default media when the post has none; never clobber a carousel.
+        // Auto-save uploaded image to active card's post — first media only.
+        // When slides already exist the upload stays a Studio candidate;
+        // slides are managed via "Dodaj slajd" / the slide panel, and a
+        // whole-array rewrite here would be a no-op 409 magnet.
         const postId = await getActivePostId();
         if (postId) {
           const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
-          const paths = existing.length ? existing : [data.file_path];
-          const saveRes = await putPostUpdate(postId, { media_paths: paths });
-          if (!saveRes) return;
-          if (activeKanbanCard.value) {
-            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
-            activeKanbanCard.value.post.media_paths = paths;
-            if (activeKanbanCard.value.status === 'ideas') {
-              await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
-            } else {
-              await fetchKanban();
+          if (existing.length === 0) {
+            const saveRes = await putPostUpdate(postId, {
+              media_paths: [data.file_path],
+              base_media_paths: existing,
+            });
+            if (!saveRes) return;
+            if (activeKanbanCard.value) {
+              if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+              activeKanbanCard.value.post.media_paths = [data.file_path];
+              if (activeKanbanCard.value.status === 'ideas') {
+                await moveCardDirect(activeKanbanCard.value.id, 'preparing', 0);
+              } else {
+                await fetchKanban();
+              }
             }
           }
         }
@@ -1956,6 +1997,7 @@ const app = createApp({
         uploadErrorText.value = 'Błąd podczas wgrywania pliku — sprawdź połączenie.';
         showToast(uploadErrorText.value);
       } finally {
+        isUploadingMedia.value = false;
         await refreshAuthQuotas();
       }
     };
@@ -2520,8 +2562,195 @@ const app = createApp({
     );
 
     const isSavingPhoto = ref(false);
+
+    // ----------------------------------------------------
+    // Plan 081: Studio slide manager — state + helpers
+    // ----------------------------------------------------
+    const isUploadingMedia = ref(false);
+    const isSavingSlides = ref(false);
+    const slidePreviewIndex = ref(0);
+    const slideDetails = ref({});
+    const slideDetailsPostId = ref(null);
+    const mediaReplacePrompt = ref(null);
+    const slideConfirmDeleteIndex = ref(-1);
+    const lastSlideSourcePath = ref('');
+    let slideConfirmDeleteTimer = null;
+    let pendingMediaResolve = null;
+
+    const currentSlidePaths = computed(() =>
+      (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean)
+    );
+    const slideKind = (path) => (isVideoPath(path) ? 'video' : 'image');
+    const slideFileName = (path) => String(path || '').split('/').pop() || '';
+    const slideKindLabel = (path) => (isVideoPath(path) ? 'Wideo' : 'Zdjęcie');
+    const slideUrl = (p) => (p && /^(\/|https?:\/\/)/i.test(p)) ? p : '/' + p;
+    const slidePreviewPath = computed(() => currentSlidePaths.value[slidePreviewIndex.value] || '');
+
+    const loadSlideDetails = async (force = false) => {
+      const postId = activeKanbanCard.value?.post?.id;
+      if (!postId) {
+        slideDetails.value = {};
+        slideDetailsPostId.value = null;
+        return;
+      }
+      if (!force && slideDetailsPostId.value === postId) return;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/preflight`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const map = {};
+        for (const item of (data?.media_checks?.items || [])) {
+          const key = String(item?.path || '').replace(/^\/+/, '');
+          if (key) map[key] = item;
+        }
+        slideDetails.value = map;
+        slideDetailsPostId.value = postId;
+      } catch (_) {}
+    };
+
+    const slideMeta = (path) => {
+      const key = String(path || '').replace(/^\/+/, '');
+      const item = slideDetails.value[key] || slideDetails.value[path] || {};
+      const parts = [];
+      if (item.width && item.height) parts.push(`${item.width}×${item.height}`);
+      if (item.duration_s) parts.push(`${item.duration_s}s`);
+      if (item.aspect_ratio) parts.push(String(item.aspect_ratio));
+      return parts.join(' · ');
+    };
+
+    const saveSlides = async (newPaths) => {
+      if (isSavingSlides.value || activeCardReadOnly.value) return null;
+      const postId = await getActivePostId();
+      if (!postId) { showToast('Brak aktywnego posta'); return null; }
+      isSavingSlides.value = true;
+      try {
+        const res = await apiFetch(`/api/posts/${postId}/slides`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slides: newPaths, base_slides: currentSlidePaths.value }),
+        });
+        if (res.status === 409) {
+          // Forced refetch — getActivePostId() returns the CACHED post.id
+          // when post exists; it does NOT refetch. Mirror its by-card branch.
+          try {
+            if (activeKanbanCard.value?.id) {
+              const pRes = await apiFetch(`/api/posts/by-card/${activeKanbanCard.value.id}`);
+              if (pRes.ok) activeKanbanCard.value.post = await pRes.json();
+            }
+          } catch (_) {}
+          showToast('Slajdy zmieniły się w innej sesji — odświeżono, powtórz operację');
+          return null;
+        }
+        if (!res.ok) {
+          showToast(await readApiErrorDetail(res, 'Błąd zapisu slajdów'));
+          return null;
+        }
+        const updated = await res.json().catch(() => null);
+        if (activeKanbanCard.value?.post && updated) {
+          activeKanbanCard.value.post = updated;
+        } else if (activeKanbanCard.value?.post) {
+          activeKanbanCard.value.post.media_paths = newPaths;
+        }
+        return updated || true;
+      } finally {
+        isSavingSlides.value = false;
+      }
+    };
+
+    const moveSlide = async (index, dir) => {
+      const paths = currentSlidePaths.value;
+      const j = index + dir;
+      if (j < 0 || j >= paths.length) return;
+      const newPaths = [...paths];
+      [newPaths[index], newPaths[j]] = [newPaths[j], newPaths[index]];
+      if (!(await saveSlides(newPaths))) return;
+      loadSlideDetails(true);
+    };
+    const removeSlide = async (index) => {
+      const newPaths = currentSlidePaths.value.filter((_, i) => i !== index);
+      if (!(await saveSlides(newPaths))) return;
+      const max = Math.max(0, newPaths.length - 1);
+      if (slidePreviewIndex.value > max) slidePreviewIndex.value = max;
+      loadSlideDetails(true);
+    };
+    const setFirstSlide = async (index) => {
+      const paths = currentSlidePaths.value;
+      if (index <= 0) return;
+      const newPaths = [paths[index], ...paths.slice(0, index), ...paths.slice(index + 1)];
+      if (!(await saveSlides(newPaths))) return;
+      slidePreviewIndex.value = 0;
+      loadSlideDetails(true);
+    };
+    const requestRemoveSlide = (index) => {
+      if (slideConfirmDeleteIndex.value === index) {
+        clearTimeout(slideConfirmDeleteTimer);
+        slideConfirmDeleteIndex.value = -1;
+        removeSlide(index);
+      } else {
+        slideConfirmDeleteIndex.value = index;
+        clearTimeout(slideConfirmDeleteTimer);
+        slideConfirmDeleteTimer = setTimeout(() => { slideConfirmDeleteIndex.value = -1; }, 3000);
+      }
+    };
+
+    const askMediaReplace = ({ title, body, allowAppend = true, replaceLabel = 'Zastąp karuzelę', appendLabel }) => {
+      if (mediaReplacePrompt.value) {
+        // A second trigger while the modal is open must not orphan the
+        // first Promise — treat it as cancel.
+        showToast('Poczekaj na zakończenie bieżącej operacji');
+        return Promise.resolve('cancel');
+      }
+      return new Promise((resolve) => {
+        mediaReplacePrompt.value = { title, body, allowAppend, replaceLabel, appendLabel };
+        pendingMediaResolve = resolve;
+      });
+    };
+    const resolveMediaReplace = (choice) => {
+      mediaReplacePrompt.value = null;
+      const r = pendingMediaResolve; pendingMediaResolve = null;
+      if (r) r(choice);
+    };
+
+    watch(() => activeKanbanCard.value?.post?.id, () => {
+      if (activeKanbanCard.value?.post?.id) loadSlideDetails();
+    }, { immediate: true });
+
+    watch(() => activeKanbanCard.value?.id, () => {
+      slidePreviewIndex.value = 0;
+      slideConfirmDeleteIndex.value = -1;
+      if (slideConfirmDeleteTimer) clearTimeout(slideConfirmDeleteTimer);
+      lastSlideSourcePath.value = '';
+      slideDetails.value = {};
+      slideDetailsPostId.value = null;
+      isUploadingMedia.value = false;
+    });
+
+    watch(() => currentSlidePaths.value.length, (len) => {
+      if (slidePreviewIndex.value >= len) slidePreviewIndex.value = Math.max(0, len - 1);
+    });
+
     const useProcessedPhoto = async (appendToCarousel = false) => {
       if (!uploadedImagePath.value) return;
+      if (isSavingPhoto.value) return;   // re-entrancy: a fast double-click can
+                                         // fire twice before :disabled re-renders
+      if (appendToCarousel && lastSlideSourcePath.value && lastSlideSourcePath.value === uploadedImagePath.value) {
+        showToast('Ten slajd jest już dodany do karuzeli');
+        return;
+      }
+      const existing = currentSlidePaths.value;
+      if (appendToCarousel && existing.length >= 10) {
+        showToast('Osiągnięto limit 10 slajdów');
+        return;
+      }
+      if (!appendToCarousel && carouselMediaCount.value > 1) {
+        const choice = await askMediaReplace({
+          title: 'Zastąpić karuzelę?',
+          body: `Obecny post ma ${carouselMediaCount.value} slajdów. Zastąpienie usunie je z posta.`,
+          allowAppend: true,
+        });
+        if (choice === 'cancel') return;
+        if (choice === 'append') appendToCarousel = true;
+      }
       isSavingPhoto.value = true;
       try {
         if (isUploadedVideo.value) {
@@ -2529,14 +2758,16 @@ const app = createApp({
           if (!postId) return;
           let paths = [uploadedImagePath.value];
           if (appendToCarousel) {
-            const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
             if (existing.includes(uploadedImagePath.value)) {
               showToast('Ten klip wideo jest już dodany do karuzeli');
               return;
             }
             paths = [...existing, uploadedImagePath.value].slice(0, 10);
           }
-          const saveRes = await putPostUpdate(postId, { media_paths: paths });
+          const saveRes = await putPostUpdate(postId, {
+            media_paths: paths,
+            base_media_paths: existing,
+          });
           if (!saveRes) return;
           if (activeKanbanCard.value) {
             if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
@@ -2547,6 +2778,7 @@ const app = createApp({
               await fetchKanban();
             }
           }
+          lastSlideSourcePath.value = uploadedImagePath.value;
           if (appendToCarousel) {
             showToast(`Dodano klip wideo do karuzeli (${paths.length}/10)`);
           } else {
@@ -2568,13 +2800,13 @@ const app = createApp({
         if (postId) {
           let paths = [data.file_path];
           if (appendToCarousel) {
-            const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
             paths = [...existing, data.file_path].slice(0, 10); // IG carousel cap
           }
           const saveRes = await putPostUpdate(postId, {
             // Cover stays the first slide when appending to a carousel
             ...(appendToCarousel ? {} : { thumbnail_url: data.file_url }),
             media_paths: paths,
+            base_media_paths: existing,
           });
           if (!saveRes) return;
           if (activeKanbanCard.value) {
@@ -2589,6 +2821,7 @@ const app = createApp({
               await fetchKanban();
             }
           }
+          lastSlideSourcePath.value = uploadedImagePath.value;
         }
         if (data.width && data.width < 1080) {
           showToast(`⚠️ Zdjęcie ustawione, ale wynik ma tylko ${data.width}×${data.height}px — za mało jak na feed (~1080px)`);
@@ -2634,20 +2867,39 @@ const app = createApp({
         // Auto-save render to active card's post!
         const postId = await getActivePostId();
         if (postId) {
-          const saveRes = await putPostUpdate(postId, {
-            thumbnail_url: data.render_url,
-            media_paths: [data.render_path],
-          });
-          if (!saveRes) return;
-          if (activeKanbanCard.value) {
-            if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
-            activeKanbanCard.value.post.thumbnail_url = data.render_url;
-            activeKanbanCard.value.post.media_paths = [data.render_path];
-            // Promote card to 'studio' if currently in 'ideas' or 'preparing'
-            if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
-              await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
-            } else {
-              await fetchKanban();
+          const slidesSnapshot = currentSlidePaths.value;
+          let mediaPaths = [data.render_path];
+          let skipPostSave = false;
+          if (slidesSnapshot.length > 1) {
+            const choice = await askMediaReplace({
+              title: 'Render a karuzela',
+              body: `Render zastąpi karuzelę (${slidesSnapshot.length} slajdów) albo dołączy się jako nowy slajd.`,
+              allowAppend: true,
+              appendLabel: 'Dołącz render jako slajd',
+            });
+            if (choice === 'cancel') {
+              skipPostSave = true;
+            } else if (choice === 'append') {
+              mediaPaths = [...slidesSnapshot, data.render_path].slice(0, 10);
+            }
+          }
+          if (!skipPostSave) {
+            const saveRes = await putPostUpdate(postId, {
+              thumbnail_url: data.render_url,
+              media_paths: mediaPaths,
+              base_media_paths: slidesSnapshot,
+            });
+            if (!saveRes) return;
+            if (activeKanbanCard.value) {
+              if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+              activeKanbanCard.value.post.thumbnail_url = data.render_url;
+              activeKanbanCard.value.post.media_paths = mediaPaths;
+              // Promote card to 'studio' if currently in 'ideas' or 'preparing'
+              if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+                await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+              } else {
+                await fetchKanban();
+              }
             }
           }
         }
@@ -2706,23 +2958,38 @@ const app = createApp({
 
           const postId = await getActivePostId();
           if (postId) {
-            const postRes = await apiFetch(`/api/posts/${postId}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
+            const slidesSnapshot = currentSlidePaths.value;
+            let mediaPaths = [data.render_path];
+            let skipPostSave = false;
+            if (slidesSnapshot.length > 1) {
+              const choice = await askMediaReplace({
+                title: 'Render a karuzela',
+                body: `Render zastąpi karuzelę (${slidesSnapshot.length} slajdów) albo dołączy się jako nowy slajd.`,
+                allowAppend: true,
+                appendLabel: 'Dołącz render jako slajd',
+              });
+              if (choice === 'cancel') {
+                skipPostSave = true;
+              } else if (choice === 'append') {
+                mediaPaths = [...slidesSnapshot, data.render_path].slice(0, 10);
+              }
+            }
+            if (!skipPostSave) {
+              const saveRes = await putPostUpdate(postId, {
                 thumbnail_url: data.render_url,
-                media_paths: [data.render_path],
-              }),
-            });
-            if (!postRes.ok) throw new Error('post update failed');
-            if (activeKanbanCard.value) {
-              if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
-              activeKanbanCard.value.post.thumbnail_url = data.render_url;
-              activeKanbanCard.value.post.media_paths = [data.render_path];
-              if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
-                await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
-              } else {
-                await fetchKanban();
+                media_paths: mediaPaths,
+                base_media_paths: slidesSnapshot,
+              });
+              if (!saveRes) throw new Error('post update failed');
+              if (activeKanbanCard.value) {
+                if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
+                activeKanbanCard.value.post.thumbnail_url = data.render_url;
+                activeKanbanCard.value.post.media_paths = mediaPaths;
+                if (['ideas', 'preparing'].includes(activeKanbanCard.value.status)) {
+                  await moveCardDirect(activeKanbanCard.value.id, 'studio', 0);
+                } else {
+                  await fetchKanban();
+                }
               }
             }
           }
@@ -6404,6 +6671,30 @@ const app = createApp({
       updateHistogram,
       drawHistogram,
       loadPhotoOpsCatalog,
+
+      // Plan 081: Studio slide manager
+      isVideoPath,
+      isUploadingMedia,
+      isSavingSlides,
+      currentSlidePaths,
+      slidePreviewIndex,
+      slidePreviewPath,
+      slideDetails,
+      slideUrl,
+      slideFileName,
+      slideKind,
+      slideKindLabel,
+      slideMeta,
+      loadSlideDetails,
+      saveSlides,
+      moveSlide,
+      removeSlide,
+      setFirstSlide,
+      requestRemoveSlide,
+      slideConfirmDeleteIndex,
+      mediaReplacePrompt,
+      resolveMediaReplace,
+      lastSlideSourcePath,
     };
   },
 });

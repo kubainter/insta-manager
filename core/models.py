@@ -292,7 +292,7 @@ class PostCreate(BaseModel):
     draft_notes: Optional[str] = None
     generated_caption: Optional[str] = None
     hook_type: Optional[str] = None
-    media_paths: List[str] = Field(default_factory=list)
+    media_paths: List[str] = Field(default_factory=list, max_length=10)
     thumbnail_url: Optional[str] = None
     is_approved: bool = False
     bgg_hotness_rank: Optional[int] = None
@@ -311,7 +311,7 @@ class PostUpdate(BaseModel):
     hook_type: Optional[str] = None
     persona_version: Optional[int] = None
     copy_engine: Optional[str] = None
-    media_paths: Optional[List[str]] = None
+    media_paths: Optional[List[str]] = Field(default=None, max_length=10)
     thumbnail_url: Optional[str] = None
     is_approved: Optional[bool] = None
     published_at: Optional[str] = None
@@ -330,6 +330,7 @@ class PostUpdate(BaseModel):
     operator_note_author: Optional[str] = None
     operator_note_at: Optional[str] = None
     base_caption_version: Optional[int] = None
+    base_media_paths: Optional[List[str]] = None
 
 
 class EvidenceItem(BaseModel):

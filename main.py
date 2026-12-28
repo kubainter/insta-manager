@@ -1425,12 +1425,22 @@ def api_update_post(
     request: Request,
     actor: ActorContext = Depends(resolve_request_actor),
 ):
+    return _update_post_core(post_id, update_in, request, actor)
+
+
+def _update_post_core(
+    post_id: str,
+    update_in: PostUpdate,
+    request: Optional[Request],
+    actor: ActorContext,
+) -> Post:
     existing = get_post(post_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Post not found")
     card = get_card(existing.kanban_card_id)
     update_data = update_in.model_dump(exclude_unset=True)
     base_caption_version = update_data.pop("base_caption_version", None)
+    base_media_paths = update_data.pop("base_media_paths", None)
 
     # The generated-caption snapshot is write-once provenance (first AI output
     # wins); later re-composes/edits update generated_caption but never this.
@@ -1461,6 +1471,20 @@ def api_update_post(
         )
 
     _validate_post_media_payload(update_data)
+
+    if (
+        "media_paths" in update_data
+        and base_media_paths is not None
+        and list(base_media_paths) != list(existing.media_paths or [])
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "media_paths_conflict",
+                "message": "Multimedia posta zmieniły się w innej sesji. Zapis multimediów został wstrzymany; odśwież dane i spróbuj ponownie.",
+                "current_media_paths": list(existing.media_paths or []),
+            },
+        )
 
     # Handoff provenance is server-stamped; client-supplied author/time is never trusted.
     update_data.pop("operator_note_author", None)
@@ -1531,6 +1555,34 @@ def api_update_post(
             request=request,
         )
     return post
+
+
+class SlideUpdatePayload(BaseModel):
+    slides: List[str] = Field(..., max_length=10)
+    base_slides: Optional[List[str]] = None
+
+
+@app.put("/api/posts/{post_id}/slides")
+def api_update_post_slides(
+    post_id: str,
+    payload: SlideUpdatePayload,
+    request: Request,
+    actor: ActorContext = Depends(resolve_request_actor),
+):
+    """Replaces the ordered slide list (media_paths) atomically.
+
+    Dedicated slide-mutation channel: reorder, delete, set-first and clear
+    are all expressed as a full-list write, but always validated server-side
+    and audited as a post_updated event. `base_slides`, when provided, must
+    equal the current media_paths or the request fails 409 — this is the
+    optimistic-concurrency guard that whole-object PUTs cannot offer.
+    """
+    return _update_post_core(
+        post_id,
+        PostUpdate(media_paths=payload.slides, base_media_paths=payload.base_slides),
+        request,
+        actor,
+    )
 
 
 @app.get("/api/posts/{post_id}")
