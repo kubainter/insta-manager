@@ -163,6 +163,22 @@ def test_slides_base_slides_mismatch_409(client, card_cleanup):
     assert _media_paths(client, post_id) == [A, B]
 
 
+def test_slides_without_base_slides_is_last_writer_wins(client, card_cleanup):
+    # base_slides is optional: omitting it keeps the endpoint usable for
+    # non-OCC callers (documented last-writer-wins fallback). The Studio UI
+    # always sends it; the guard only engages when a base is provided.
+    card = _create_card(client, card_cleanup)
+    post_id = _post_id(card)
+    _seed_slides(client, post_id, [A, B])
+
+    res = client.put(
+        f"/api/posts/{post_id}/slides",
+        json={"slides": [B]},
+    )
+    assert res.status_code == 200
+    assert _media_paths(client, post_id) == [B]
+
+
 def test_post_update_base_media_paths_guard(client, card_cleanup):
     card = _create_card(client, card_cleanup)
     post_id = _post_id(card)
