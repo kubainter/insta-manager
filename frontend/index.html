@@ -11,19 +11,67 @@
   <style>
     [v-cloak] { display: none !important; }
 
+    /* Raw-CSS token layer — lustro palety z frontend/tailwind.config.js.
+       Tailwind nie sięga pseudo-elementów ani vendor styles (::selection,
+       ::-webkit-slider-thumb, scrollbary), więc bazowe wartości żyją tutaj
+       jako custom properties. Nowe kolory: token najpierw, literał nigdy
+       w regule. Zobacz DESIGN.md. */
+    :root {
+      --ig-canvas: #000000;
+      --ig-text-primary: #F5F5F5;
+      --ig-elevated: #1E1E1E;
+      --ig-blue: #0095F6;
+      --ig-cta: #0077CC;
+      --ig-blue-a06: rgba(0, 149, 246, 0.06);
+      --ig-blue-a35: rgba(0, 149, 246, 0.35);
+      /* chrome micro-colors — slider track, scrollbar, darkroom canvas */
+      --ig-chrome-track: #3A3A3A;
+      --ig-chrome-thumb: #2E2E2E;
+      --ig-chrome-thumb-hover: #3E3E3E;
+      --ig-darkroom: #0A0A0A;
+      /* IG brand gradient stops — brand mark only, never under text */
+      --ig-grad-purple: #962FBF;
+      --ig-grad-pink: #D62976;
+      --ig-grad-orange: #FA7E1E;
+      --ig-grad-yellow: #FEDA75;
+    }
+
     html { color-scheme: dark; }
 
     body {
-      background-color: #000000;
-      color: #F5F5F5;
+      background-color: var(--ig-canvas);
+      color: var(--ig-text-primary);
       -webkit-font-smoothing: antialiased;
       padding-left: env(safe-area-inset-left);
       padding-right: env(safe-area-inset-right);
       padding-bottom: env(safe-area-inset-bottom);
     }
 
-    ::selection { background: rgba(0, 149, 246, 0.35); color: #fff; }
-    :focus-visible { outline: 2px solid #0095F6; outline-offset: 1px; }
+    ::selection { background: var(--ig-blue-a35); color: white; }
+    :focus-visible { outline: 2px solid var(--ig-blue); outline-offset: 1px; }
+
+    /* Skip link — niewidoczny do focusu (WCAG 2.4.1). clip-path zostawia
+       naturalny box, więc element nie jest małym targetem w stanie ukrytym;
+       tło --ig-cta, bo biały na --ig-blue ma tylko 3.17:1. */
+    .skip-link {
+      position: fixed;
+      top: 0.75rem;
+      left: 0.75rem;
+      z-index: 100;
+      padding: 0.5rem 0.875rem;
+      background: var(--ig-cta);
+      color: white;
+      border-radius: 0.5rem;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      clip-path: inset(50%);
+    }
+    .skip-link:focus-visible {
+      clip-path: none;
+    }
 
     h1, h2, h3 { text-wrap: balance; }
     p, li, dd, blockquote { text-wrap: pretty; }
@@ -35,13 +83,13 @@
 
     /* IG gradient — reserved for brand marks, rings, and glyph chips (no text) */
     .ig-gradient {
-      background-image: linear-gradient(45deg, #962FBF, #D62976 35%, #FA7E1E 70%, #FEDA75);
+      background-image: linear-gradient(45deg, var(--ig-grad-purple), var(--ig-grad-pink) 35%, var(--ig-grad-orange) 70%, var(--ig-grad-yellow));
     }
     .ig-ring {
       border: 1.5px solid transparent !important;
       background:
-        linear-gradient(#1E1E1E, #1E1E1E) padding-box,
-        linear-gradient(45deg, #962FBF, #D62976 35%, #FA7E1E 70%, #FEDA75) border-box !important;
+        linear-gradient(var(--ig-elevated), var(--ig-elevated)) padding-box,
+        linear-gradient(45deg, var(--ig-grad-purple), var(--ig-grad-pink) 35%, var(--ig-grad-orange) 70%, var(--ig-grad-yellow)) border-box !important;
     }
 
     button, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 24px; }
@@ -51,6 +99,7 @@
       button, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 44px; min-width: 44px; }
       input[type=range] { height: 44px; }
       .forum-thread-link { min-height: 44px; }
+      .skip-link { min-height: 44px; }
     }
 
     /* Range sliders — IG-flat */
@@ -63,7 +112,7 @@
     input[type=range]::-webkit-slider-runnable-track {
       width: 100%;
       height: 2px;
-      background: #3A3A3A;
+      background: var(--ig-chrome-track);
       border-radius: 1px;
     }
     input[type=range]::-webkit-slider-thumb {
@@ -72,14 +121,14 @@
       height: 24px;
       width: 24px;
       border-radius: 50%;
-      background: #F5F5F5;
+      background: var(--ig-text-primary);
       cursor: pointer;
       margin-top: -11px;
     }
-    input[type=range]::-moz-range-track { height: 2px; background: #3A3A3A; }
+    input[type=range]::-moz-range-track { height: 2px; background: var(--ig-chrome-track); }
     input[type=range]::-moz-range-thumb {
       height: 24px; width: 24px; border: none;
-      border-radius: 50%; background: #F5F5F5; cursor: pointer;
+      border-radius: 50%; background: var(--ig-text-primary); cursor: pointer;
     }
 
     /* Custom scrollbar — hairline */
@@ -91,17 +140,17 @@
       background: transparent;
     }
     .custom-scrollbar::-webkit-scrollbar-thumb {
-      background: #2E2E2E;
+      background: var(--ig-chrome-thumb);
       border-radius: 3px;
     }
     .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-      background: #3E3E3E;
+      background: var(--ig-chrome-thumb-hover);
     }
 
     /* Tabletop Grid Pattern for Preview Canvas */
     /* impeccable-disable codex-grid-background -- intentional Studio darkroom measurement canvas; see DESIGN.md depth taxonomy */
     .tabletop-grid-bg {
-      background-color: #0A0A0A;
+      background-color: var(--ig-darkroom);
       background-image:
         linear-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px),
         linear-gradient(90deg, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
@@ -111,9 +160,9 @@
     /* Sortable drag states */
     .sortable-ghost {
       opacity: 0.35 !important;
-      outline: 1.5px dashed #0095F6 !important;
+      outline: 1.5px dashed var(--ig-blue) !important;
       border: none !important;
-      background: rgba(0, 149, 246, 0.06) !important;
+      background: var(--ig-blue-a06) !important;
     }
     .sortable-chosen {
       cursor: grabbing !important;
@@ -201,6 +250,7 @@
     <template v-if="authState.checked && authState.authenticated">
     <!-- Unified top wrapper: header + active-project bar stack naturally at any
          viewport width; only sticky from lg up so phones keep their screen -->
+    <a href="#main" class="skip-link">Przejdź do treści</a>
     <div class="z-50 lg:sticky lg:top-0">
     <!-- Top Navigation Header -->
     <header class="border-b border-subtle bg-canvas/95 backdrop-blur-md">
@@ -438,7 +488,7 @@
     </div><!-- /unified sticky top wrapper -->
 
     <!-- Main Content Container -->
-    <main class="flex-1 max-w-[1600px] 2xl:max-w-[2000px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+    <main id="main" tabindex="-1" class="flex-1 max-w-[1600px] 2xl:max-w-[2000px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
 
       <!-- ============================================================ -->
       <!-- TAB 1: TABLICA KANBAN -->
@@ -1698,7 +1748,7 @@
                   <!-- Plan 053: perspective quad picker overlay (TL→TR→BR→BL) -->
                   <template v-if="perspectiveMode && perspectiveQuad">
                     <svg class="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                      <polygon :points="perspSvgPoints" fill="rgba(129,140,248,0.16)" stroke="#818cf8" stroke-width="0.7" vector-effect="non-scaling-stroke" />
+                      <polygon :points="perspSvgPoints" class="fill-indigo-400/[0.16] stroke-indigo-400" stroke-width="0.7" vector-effect="non-scaling-stroke" />
                     </svg>
                     <button
                       v-for="(pt, i) in perspDisplayPoints" :key="i" type="button"
