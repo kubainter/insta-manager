@@ -1707,9 +1707,9 @@
               <!-- Preview stage: only when >1 slide -->
               <div v-if="carouselMediaCount > 1" class="mb-3 rounded-lg border border-subtle bg-black/60 p-2" data-testid="slide-preview">
                 <div class="flex items-center justify-between gap-2">
-                  <button type="button" @click="slidePreviewIndex = (slidePreviewIndex - 1 + carouselMediaCount) % carouselMediaCount" aria-label="Poprzedni slajd" data-testid="slide-prev" class="w-8 h-8 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 text-lg leading-none flex items-center justify-center transition">‹</button>
+                  <button type="button" @click="slidePreviewIndex = (slidePreviewIndex - 1 + carouselMediaCount) % carouselMediaCount" aria-label="Poprzedni slajd" data-testid="slide-prev" class="w-8 h-8 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 flex items-center justify-center transition"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg></button>
                   <div class="text-[11px] text-neutral-300 truncate text-center">Slajd {{ slidePreviewIndex + 1 }}/{{ carouselMediaCount }} — {{ slideFileName(slidePreviewPath) }}</div>
-                  <button type="button" @click="slidePreviewIndex = (slidePreviewIndex + 1) % carouselMediaCount" aria-label="Następny slajd" data-testid="slide-next" class="w-8 h-8 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 text-lg leading-none flex items-center justify-center transition">›</button>
+                  <button type="button" @click="slidePreviewIndex = (slidePreviewIndex + 1) % carouselMediaCount" aria-label="Następny slajd" data-testid="slide-next" class="w-8 h-8 rounded-lg bg-elevated hover:bg-subtle text-neutral-200 flex items-center justify-center transition"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg></button>
                 </div>
                 <div class="mt-2 flex justify-center">
                   <video v-if="isVideoPath(slidePreviewPath)" :src="slideUrl(slidePreviewPath)" controls muted playsinline class="max-h-56 rounded" data-testid="slide-preview-video"></video>
@@ -1732,10 +1732,10 @@
                     <div class="text-[10px] text-neutral-400 truncate">{{ slideMeta(p) }}</div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0" :class="{'opacity-40 pointer-events-none': activeCardReadOnly || isSavingSlides}">
-                    <button type="button" @click="setFirstSlide(i)" :disabled="i === 0" :aria-label="'Ustaw slajd ' + (i+1) + ' jako pierwszy'" :data-testid="'slide-first-' + i" :title="'Ustaw jako pierwszy (okładka)'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-ig-bright hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center text-sm">★</button>
+                    <button type="button" @click="setFirstSlide(i)" :disabled="i === 0" :aria-label="'Ustaw slajd ' + (i+1) + ' jako pierwszy'" :data-testid="'slide-first-' + i" :title="'Ustaw jako pierwszy (okładka)'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-ig-bright hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center"><svg class="w-4 h-4" :class="{'text-ig-bright': i === 0}" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.95 6.36 6.96.78-5.13 4.7 1.36 6.83L12 17.9l-6.14 3.27 1.36-6.83L2.09 9.14l6.96-.78L12 2z"/></svg></button>
                     <button type="button" @click="moveSlide(i, -1)" :disabled="i === 0" :aria-label="'Przesuń slajd ' + (i+1) + ' w górę'" :data-testid="'slide-up-' + i" :title="'Przesuń w górę'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-white hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center text-sm">↑</button>
                     <button type="button" @click="moveSlide(i, 1)" :disabled="i === carouselMediaCount - 1" :aria-label="'Przesuń slajd ' + (i+1) + ' w dół'" :data-testid="'slide-down-' + i" :title="'Przesuń w dół'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-white hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center text-sm">↓</button>
-                    <button type="button" @click="requestRemoveSlide(i)" :aria-label="slideConfirmDeleteIndex === i ? 'Potwierdź usunięcie slajdu ' + (i+1) : 'Usuń slajd ' + (i+1)" :data-testid="'slide-delete-' + i" :title="slideConfirmDeleteIndex === i ? 'Na pewno usunąć?' : 'Usuń slajd'" :class="['w-8 h-8 rounded-md transition flex items-center justify-center text-sm', slideConfirmDeleteIndex === i ? 'text-red-400 bg-red-500/15 font-bold' : 'text-neutral-300 hover:text-red-400 hover:bg-subtle']"><span>{{ slideConfirmDeleteIndex === i ? 'Na pewno?' : '✕' }}</span></button>
+                    <button type="button" @click="requestRemoveSlide(i)" :aria-label="slideConfirmDeleteIndex === i ? 'Potwierdź usunięcie slajdu ' + (i+1) : 'Usuń slajd ' + (i+1)" :data-testid="'slide-delete-' + i" :title="slideConfirmDeleteIndex === i ? 'Na pewno usunąć?' : 'Usuń slajd'" :class="['h-8 rounded-md transition flex items-center justify-center text-sm whitespace-nowrap', slideConfirmDeleteIndex === i ? 'px-2.5 text-red-400 bg-red-500/15 font-bold' : 'w-8 text-neutral-300 hover:text-red-400 hover:bg-subtle']"><span>{{ slideConfirmDeleteIndex === i ? 'Na pewno?' : '✕' }}</span></button>
                   </div>
                 </li>
               </ol>
@@ -4762,7 +4762,7 @@
       aria-live="polite"
       class="fixed bottom-4 right-4 z-50 max-w-sm px-3.5 py-2.5 bg-elevated border border-subtle text-neutral-100 font-medium text-xs rounded-2xl shadow-xl transition-all flex items-center gap-2.5"
     >
-      <span class="w-4 h-4 rounded-full bg-ig text-white flex items-center justify-center text-xs font-bold">✓</span>
+      <span class="w-4 h-4 rounded-full flex items-center justify-center text-xs font-bold" :class="toastType === 'error' ? 'bg-red-500 text-white' : 'bg-ig text-white'">{{ toastType === 'error' ? '✕' : '✓' }}</span>
       <span>{{ toastMessage }}</span>
       <button type="button" @click="dismissToast" aria-label="Zamknij powiadomienie" class="text-neutral-400 hover:text-white ml-1 px-1 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg">✕</button>
     </div>
