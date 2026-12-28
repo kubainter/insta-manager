@@ -45,6 +45,10 @@ const readApiErrorDetail = async (res, fallbackPrefix = 'Błąd żądania') => {
     return `Brak autoryzacji lub dostępu (HTTP ${status}).`;
   }
   if (status === 429) {
+    const retryAfter = Number.parseInt(res?.headers?.get?.('retry-after') || '', 10);
+    if (Number.isFinite(retryAfter) && retryAfter > 0) {
+      return `Przekroczono limit zapytań (HTTP 429) — odczekaj ${retryAfter} s.`;
+    }
     return `Przekroczono limit zapytań (HTTP 429) — odczekaj chwilę.`;
   }
   return status ? `${fallbackPrefix} (HTTP ${status}${res?.statusText ? ' ' + res.statusText : ''}).` : fallbackPrefix;
@@ -221,6 +225,7 @@ const app = createApp({
       }
       return true;
     };
+    const activeCardReadOnly = computed(() => !!activeKanbanCard.value && !canEditCard(activeKanbanCard.value));
     const getPrevStage = (status, card = null) => {
       if (card && !canEditCard(card)) return null;
       if (status === 'published' || status === 'archived') return null;
@@ -846,6 +851,18 @@ const app = createApp({
       return null;
     };
 
+    const putPostUpdate = async (postId, payload) => {
+      const res = await apiFetch(`/api/posts/${postId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        showToast(await readApiErrorDetail(res, 'Nie udało się zapisać posta'));
+        return null;
+      }
+      return res;
+    };
 
     const setActiveCard = async (card, targetTab = 'photo') => {
       postComments.value = [];
@@ -1057,6 +1074,26 @@ const app = createApp({
       target_candidate_id: '',
     });
     const candidateDecisionLoading = ref(false);
+    const candidateDecisionProblem = computed(() => {
+      const d = candidateDecision.value;
+      const c = selectedCandidate.value;
+      if (!selectedCandidateId.value) return 'Wybierz kandydata z kolejki.';
+      if (!c) return '';
+      if (c.status === 'promoted' || c.promoted_card_id) return 'Kandydat został już wybrany do Pipeline.';
+      if (['rejected', 'expired'].includes(c.status) && d.action !== 'merge') {
+        return 'Dla kandydata w stanie końcowym dostępne jest tylko scalenie.';
+      }
+      if (d.action === 'reject' && !d.rejection_reason) return 'Wybierz strukturalny powód odrzucenia.';
+      if (d.action === 'merge' && !d.target_candidate_id) return 'Wybierz kandydata docelowego do scalenia.';
+      if (d.action === 'defer') {
+        if (!d.defer_until) return 'Wskaż datę powrotu kandydata do kolejki.';
+        const until = new Date(d.defer_until);
+        if (Number.isNaN(until.getTime()) || until.getTime() <= Date.now()) return 'Data powrotu musi być w przyszłości.';
+      }
+      if (d.action === 'needs_evidence' && !d.evidence_request.trim()) return 'Opisz, jakich dowodów brakuje.';
+      if (d.action === 'promote' && !d.media_format) return 'Wybierz format mediów karty.';
+      return '';
+    });
     const mergeTargetCandidates = computed(() =>
       candidates.value.filter((candidate) =>
         candidate.id !== selectedCandidateId.value
@@ -1174,6 +1211,11 @@ const app = createApp({
 
     const submitCandidateDecision = async () => {
       if (!selectedCandidateId.value) return;
+      const problem = candidateDecisionProblem.value;
+      if (problem) {
+        showToast(problem);
+        return;
+      }
       candidateDecisionLoading.value = true;
       try {
         const d = candidateDecision.value;
@@ -1823,14 +1865,22 @@ const app = createApp({
 
     const processPhotoFile = async (file) => {
       if (!file) return;
-      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|m4v)$/i.test(file.name);
-      const isImage = file.type.startsWith('image/');
+      const ext = (file.name.match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+      const isVideo = file.type.startsWith('video/') || ['mp4', 'mov', 'm4v'].includes(ext);
+      const isImage = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
       if (!isImage && !isVideo) {
         showToast('Proszę wybrać plik graficzny (JPG, PNG, WEBP) lub wideo (MP4, MOV)');
         return;
       }
       if (isImage) {
         file = await downscaleImage(file);
+      }
+      const maxUploadBytes = isVideo ? 250 * 1024 * 1024 : 50 * 1024 * 1024;
+      if (file.size > maxUploadBytes) {
+        uploadStatusText.value = '';
+        uploadErrorText.value = `Plik jest za duży — limit to ${isVideo ? '250 MB' : '50 MB'}.`;
+        showToast(uploadErrorText.value);
+        return;
       }
       const formData = new FormData();
       formData.append('file', file);
@@ -1842,13 +1892,14 @@ const app = createApp({
           method: 'POST',
           body: formData,
         });
-        const data = await res.json();
         if (!res.ok) {
+          const detail = await readApiErrorDetail(res, 'Błąd uploadu');
           uploadStatusText.value = '';
-          uploadErrorText.value = `Błąd uploadu: ${data.detail || 'nieznany'}`;
-          showToast(uploadErrorText.value);
+          uploadErrorText.value = detail;
+          showToast(detail);
           return;
         }
+        const data = await res.json();
         uploadedImagePath.value = data.file_path;
         uploadedImageName.value = data.filename;
         uploadStatusText.value = `Wgrano: ${data.filename}${data.width ? ` (${data.width}×${data.height}px)` : ''}`;
@@ -1887,13 +1938,8 @@ const app = createApp({
         if (postId) {
           const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
           const paths = existing.length ? existing : [data.file_path];
-          await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              media_paths: paths,
-            }),
-          });
+          const saveRes = await putPostUpdate(postId, { media_paths: paths });
+          if (!saveRes) return;
           if (activeKanbanCard.value) {
             if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
             activeKanbanCard.value.post.media_paths = paths;
@@ -1906,7 +1952,9 @@ const app = createApp({
         }
       } catch (err) {
         console.error('Upload error:', err);
-        showToast('Błąd podczas wgrywania zdjęcia');
+        uploadStatusText.value = '';
+        uploadErrorText.value = 'Błąd podczas wgrywania pliku — sprawdź połączenie.';
+        showToast(uploadErrorText.value);
       } finally {
         await refreshAuthQuotas();
       }
@@ -2488,17 +2536,8 @@ const app = createApp({
             }
             paths = [...existing, uploadedImagePath.value].slice(0, 10);
           }
-          const saveRes = await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              media_paths: paths,
-            }),
-          });
-          if (!saveRes.ok) {
-            showToast('Błąd zapisywania klipu wideo w mediach posta');
-            return;
-          }
+          const saveRes = await putPostUpdate(postId, { media_paths: paths });
+          if (!saveRes) return;
           if (activeKanbanCard.value) {
             if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
             activeKanbanCard.value.post.media_paths = paths;
@@ -2532,15 +2571,12 @@ const app = createApp({
             const existing = (activeKanbanCard.value?.post?.media_paths || []).filter(Boolean);
             paths = [...existing, data.file_path].slice(0, 10); // IG carousel cap
           }
-          await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              // Cover stays the first slide when appending to a carousel
-              ...(appendToCarousel ? {} : { thumbnail_url: data.file_url }),
-              media_paths: paths,
-            }),
+          const saveRes = await putPostUpdate(postId, {
+            // Cover stays the first slide when appending to a carousel
+            ...(appendToCarousel ? {} : { thumbnail_url: data.file_url }),
+            media_paths: paths,
           });
+          if (!saveRes) return;
           if (activeKanbanCard.value) {
             if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
             if (!appendToCarousel) {
@@ -2598,14 +2634,11 @@ const app = createApp({
         // Auto-save render to active card's post!
         const postId = await getActivePostId();
         if (postId) {
-          await apiFetch(`/api/posts/${postId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              thumbnail_url: data.render_url,
-              media_paths: [data.render_path],
-            }),
+          const saveRes = await putPostUpdate(postId, {
+            thumbnail_url: data.render_url,
+            media_paths: [data.render_path],
           });
+          if (!saveRes) return;
           if (activeKanbanCard.value) {
             if (!activeKanbanCard.value.post) activeKanbanCard.value.post = {};
             activeKanbanCard.value.post.thumbnail_url = data.render_url;
@@ -3120,18 +3153,23 @@ const app = createApp({
       const postId = await getActivePostId();
       if (postId) {
         try {
-          await apiFetch(`/api/posts/${postId}`, {
+          const res = await apiFetch(`/api/posts/${postId}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               draft_notes: creatorNotes.value,
             }),
           });
+          if (!res.ok) {
+            validationMessage.value = await readApiErrorDetail(res, 'Nie udało się zapisać notatek');
+            return;
+          }
           if (activeKanbanCard.value && activeKanbanCard.value.post) {
             activeKanbanCard.value.post.draft_notes = creatorNotes.value;
           }
         } catch (err) {
           console.error('Error auto-saving notes:', err);
+          validationMessage.value = 'Nie udało się zapisać notatek — sprawdź połączenie.';
         }
       }
     };
@@ -5886,6 +5924,7 @@ const app = createApp({
       candidateFilters,
       candidateDecision,
       candidateDecisionLoading,
+      candidateDecisionProblem,
       mergeTargetCandidates,
       candidateStatusLabels,
       candidateRelationLabels,
@@ -6245,6 +6284,7 @@ const app = createApp({
       stepCardStage,
       isAgent,
       canEditCard,
+      activeCardReadOnly,
       visibleMoveColumns,
       moveColumnsForCard,
       refreshAuthQuotas,
