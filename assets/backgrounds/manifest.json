@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "default_theme_id": "amber_navy",
+  "themes": [
+    {
+      "id": "amber_navy",
+      "label": "Bursztyn / Granat",
+      "description": "Ciepły bursztyn i ciemny granat (styl Scoundrels).",
+      "file": "hex_dark_gold_1080x1350.png",
+      "svg_file": "hex_dark_gold_1080x1350.svg",
+      "accent_rgb": [255, 176, 66],
+      "footer_rgb": [205, 213, 225],
+      "target_rgb": [185, 130, 55],
+      "swatch_colors": ["#0F111D", "#2E2311", "#231A13", "#1A1C28"],
+      "default_layout": "radar_v3"
+    },
+    {
+      "id": "teal_olive",
+      "label": "Turkus / Oliwka",
+      "description": "Głęboki turkus-petrol i przygaszona oliwka (styl Rayman).",
+      "file": "hex_teal_olive_1080x1350.png",
+      "svg_file": "hex_teal_olive_1080x1350.svg",
+      "accent_rgb": [255, 184, 68],
+      "footer_rgb": [220, 226, 232],
+      "target_rgb": [35, 135, 155],
+      "swatch_colors": ["#021F31", "#072436", "#1E2825", "#2A2D23"],
+      "default_layout": "radar_v3"
+    }
+  ]
+}

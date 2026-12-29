@@ -222,6 +222,14 @@ async def execute_publish_pipeline(
             post.id, result.external_id, result.permalink, result.published_at,
             db_path=db_path,
         )
+        # Transition the Kanban card to 'published' immediately after Meta
+        # confirms publication so a later first-comment / cross-post / insights
+        # error can never leave a live post stuck in 'scheduled'.
+        card = get_card(post.kanban_card_id, db_path=db_path)
+        if card and card.status != "published":
+            move_card(card.id, "published", 0, db_path=db_path)
+            if card.board_game_id:
+                update_game_last_posted(card.board_game_id, db_path=db_path)
 
     # Optional first comment — posted only after the IG publish confirmed.
     # Failure is non-fatal by design: it never rolls back or fails the post.
@@ -327,7 +335,7 @@ async def execute_publish_pipeline(
         update_post_insights(post.id, merged2, db_path=db_path)
 
     card = get_card(post.kanban_card_id, db_path=db_path)
-    if card:
+    if card and card.status != "published":
         move_card(card.id, "published", 0, db_path=db_path)
         if card.board_game_id:
             update_game_last_posted(card.board_game_id, db_path=db_path)

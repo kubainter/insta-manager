@@ -1553,7 +1553,43 @@
                   <option value="community_activity">Społeczność</option>
                 </select>
               </div>
-              <p class="text-[11px] leading-relaxed text-neutral-400">Deterministyczny szablon 4:5: stała rama, kategoria, hook i miniatura BGG, jeśli gra jest powiązana.</p>
+              <div>
+                <span id="radar-theme-label" class="block text-[13px] font-semibold text-neutral-300 mb-1.5">4. Motyw tła (heksy)</span>
+                <div role="group" aria-labelledby="radar-theme-label" class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-testid="radar-theme-auto"
+                    :aria-pressed="radarThemeId === 'auto'"
+                    @click="radarThemeId = 'auto'"
+                    :class="['min-h-[44px] sm:min-h-[36px] px-3 py-2 text-xs font-medium rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ig-bright', radarThemeId === 'auto' ? 'border-ig-bright bg-ig-faint text-white' : 'border-subtle bg-canvas text-neutral-300 hover:text-white']"
+                  >
+                    Auto (z okładki)
+                  </button>
+                  <button
+                    v-for="t in radarThemes"
+                    :key="'swatch-' + t.id"
+                    type="button"
+                    :data-testid="'radar-theme-' + t.id"
+                    :aria-pressed="radarThemeId === t.id"
+                    @click="radarThemeId = t.id"
+                    :title="t.description || t.label"
+                    :class="['min-h-[44px] sm:min-h-[36px] flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ig-bright', radarThemeId === t.id ? 'border-ig-bright bg-ig-faint text-white' : 'border-subtle bg-canvas text-neutral-300 hover:text-white']"
+                  >
+                    <span class="inline-flex overflow-hidden rounded-sm border border-subtle shrink-0" aria-hidden="true">
+                      <span v-for="(c, ci) in (t.swatch_colors || []).slice(0, 3)" :key="ci" class="w-3 h-3 block" :style="{ backgroundColor: c }"></span>
+                    </span>
+                    <span>{{ t.label }}</span>
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label for="radar-layout" class="block text-[13px] font-semibold text-neutral-300 mb-1.5">5. Układ</label>
+                <select id="radar-layout" v-model="radarLayout" class="w-full bg-canvas text-xs text-neutral-200 rounded-lg border border-subtle p-2.5 focus:border-ig-bright focus:outline-none">
+                  <option value="radar_v3">Radar v3 (Rayman — 700×700 + schodki)</option>
+                  <option value="centered">Wyśrodkowany (Scoundrels)</option>
+                </select>
+              </div>
+              <p class="text-[11px] leading-relaxed text-neutral-400">Minimalny szablon 4:5 (1080×1350) na czystych heksach: okładka w bursztynowej ramce, kategoria, hook i nazwa gry na dole.</p>
             </div>
 
             <!-- CLAHE Slider -->
@@ -1844,7 +1880,7 @@
                     </label>
                     <label class="text-[11px] text-neutral-400 flex flex-col gap-0.5">
                       Zoom
-                      <input type="number" min="1" max="4" step="0.05" v-model.number="cropZoom" @change="onNumericCropInput" class="bg-elevated border border-subtle rounded px-2 py-1 text-xs text-neutral-200">
+                      <input type="number" min="0.5" max="4" step="0.05" v-model.number="cropZoom" @change="onNumericCropInput" class="bg-elevated border border-subtle rounded px-2 py-1 text-xs text-neutral-200">
                     </label>
                   </div>
                 </div>
@@ -1856,7 +1892,7 @@
                   Podgląd CLAHE + kadru {{ isProcessingPhoto ? '· przetwarzanie…' : '' }} — kliknij, aby wybrać wycinek 100%
                 </div>
                 <div class="relative w-full max-w-[360px]">
-                  <img :src="photoPreviewUrl" :style="{ aspectRatio: cropAspectCss }" @click="pickDetailPosition" class="w-full object-cover rounded-lg border border-subtle bg-black/60 cursor-crosshair" alt="Podgląd po obróbce">
+                  <img :src="photoPreviewUrl" :style="{ aspectRatio: cropAspectCss }" @click="pickDetailPosition" :class="['w-full rounded-lg border border-subtle bg-black/60 cursor-crosshair', studioMode === 'radar' ? 'object-contain' : 'object-cover']" alt="Podgląd po obróbce">
                   <div
                     v-if="detailOpen"
                     class="absolute w-4 h-4 -ml-2 -mt-2 rounded-full border-2 border-ig-bright bg-white/25 pointer-events-none"

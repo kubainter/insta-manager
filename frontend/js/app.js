@@ -1315,6 +1315,22 @@ const app = createApp({
     const renderedSpotlightUrl = ref('');
     const graphicHook = ref('');
     const radarCategory = ref('community_activity');
+    const radarThemes = ref([]);
+    const radarThemeId = ref('auto');
+    const radarLayout = ref('radar_v3');
+
+    const loadRadarThemes = async () => {
+      try {
+        const res = await apiFetch('/api/render/radar/themes');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data.themes)) {
+          radarThemes.value = data.themes;
+        }
+      } catch (_e) {
+        // Non-fatal: server defaults to auto theme selection from manifest.
+      }
+    };
 
     const photoSettings = ref({
       claheClip: 1.5,
@@ -1371,11 +1387,12 @@ const app = createApp({
     // Hero-box aspect inside each canvas size (from Composer4K geometry:
     // hero_w = 0.84w, hero_h = 0.52h for 4:5 and 0.48h otherwise)
     const HERO_ASPECTS = { '4:5': 1.2923, '1:1': 1.75, '1.91:1': 1.91, '9:16': 0.9844 };
-    const cropAspectStr = computed(() =>
-      studioMode.value === 'feed'
+    const cropAspectStr = computed(() => {
+      if (studioMode.value === 'radar') return '4:5';
+      return studioMode.value === 'feed'
         ? photoSettings.value.aspectRatio
-        : `${HERO_ASPECTS[photoSettings.value.aspectRatio]}:1`
-    );
+        : `${HERO_ASPECTS[photoSettings.value.aspectRatio]}:1`;
+    });
     const cropAspectCss = computed(() => cropAspectStr.value.replace(':', ' / '));
 
     // Interactive cropper state — normalized crop center (0..1) on the source
@@ -1434,7 +1451,7 @@ const app = createApp({
     };
 
     const stepCropZoom = (delta) => {
-      cropZoom.value = Math.min(4, Math.max(1, +(cropZoom.value + delta).toFixed(2)));
+      cropZoom.value = Math.min(4, Math.max(0.5, +(cropZoom.value + delta).toFixed(2)));
       cropTouched.value = true;
       schedulePreview();
     };
@@ -1442,7 +1459,7 @@ const app = createApp({
     const onNumericCropInput = () => {
       cropCx.value = Math.min(1, Math.max(0, Number(cropCx.value) || 0.5));
       cropCy.value = Math.min(1, Math.max(0, Number(cropCy.value) || 0.5));
-      cropZoom.value = Math.min(4, Math.max(1, Number(cropZoom.value) || 1));
+      cropZoom.value = Math.min(4, Math.max(0.5, Number(cropZoom.value) || 1));
       cropTouched.value = true;
       schedulePreview();
     };
@@ -1775,7 +1792,7 @@ const app = createApp({
         const pts = [...cropPointers.values()];
         const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         if (pinchStartDist > 0) {
-          cropZoom.value = Math.min(5, Math.max(1, pinchStartZoom * (dist / pinchStartDist)));
+          cropZoom.value = Math.min(5, Math.max(0.5, pinchStartZoom * (dist / pinchStartDist)));
           clampCrop();
           cropTouched.value = true;
         }
@@ -1810,7 +1827,7 @@ const app = createApp({
     const onCropWheel = (e) => {
       if (!uploadedImageUrl.value) return;
       measureCropFrame();
-      cropZoom.value = Math.min(5, Math.max(1, cropZoom.value * Math.exp(-e.deltaY * 0.0012)));
+      cropZoom.value = Math.min(5, Math.max(0.5, cropZoom.value * Math.exp(-e.deltaY * 0.0012)));
       clampCrop();
       cropTouched.value = true;
       schedulePreview();
@@ -2939,6 +2956,17 @@ const app = createApp({
       }
       isRenderingRadar.value = true;
       try {
+        const rawUpload = (uploadedImageUrl.value || '').split('?')[0].replace(/^\/+/, '');
+        const candidateCover =
+          rawUpload.startsWith('assets/uploads/') && !rawUpload.includes('/radar_')
+            ? rawUpload
+            : (currentSlidePaths.value || []).find(
+                (p) => typeof p === 'string' && p.startsWith('assets/uploads/') && !p.includes('/radar_')
+              ) || null;
+        const publisherName =
+          activeKanbanCard.value?.game?.publisher ||
+          activeKanbanCard.value?.source_candidate?.publisher ||
+          null;
         const res = await apiFetch('/api/render/radar', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2948,6 +2976,10 @@ const app = createApp({
             custom_title: customGameTitle.value.trim() || null,
             graphic_hook: hook,
             category: radarCategory.value || 'community_activity',
+            theme_id: radarThemeId.value || 'auto',
+            layout: radarLayout.value || 'radar_v3',
+            cover_image_path: candidateCover,
+            publisher_name: publisherName,
           }),
         });
         const data = await res.json();
@@ -6168,6 +6200,7 @@ const app = createApp({
         if (showEditCardModal.value) { showEditCardModal.value = false; return; }
         if (showNewCardModal.value) { showNewCardModal.value = false; }
       });
+      loadRadarThemes();
     });
 
     onBeforeUnmount(() => {
@@ -6283,6 +6316,9 @@ const app = createApp({
       renderedSpotlightUrl,
       graphicHook,
       radarCategory,
+      radarThemes,
+      radarThemeId,
+      radarLayout,
       photoSettings,
       isDraggingPhoto,
       uploadPhoto,
