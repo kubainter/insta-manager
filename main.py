@@ -4848,6 +4848,10 @@ class RenderRadarPayload(BaseModel):
     graphic_hook: Optional[str] = None
     category: Optional[str] = None
     high_res: bool = False
+    theme_id: Optional[str] = None
+    layout: Optional[str] = None
+    cover_image_path: Optional[str] = None
+    publisher_name: Optional[str] = None
 
 
 RADAR_CATEGORY_LABELS = {
@@ -4863,7 +4867,41 @@ RADAR_CATEGORY_LABELS = {
 }
 
 
+@app.get("/api/render/radar/themes")
+def api_list_radar_themes():
+    """Returns all registered hexagonal background themes from assets/backgrounds/manifest.json."""
+    from core.radar_themes import load_radar_themes
+
+    themes = load_radar_themes()
+    return {
+        "default_theme_id": themes[0].id if themes else "amber_navy",
+        "themes": [t.to_public_dict() for t in themes],
+    }
+
+
+def _resolve_radar_cover_path(raw_path: Optional[str]) -> Optional[Path]:
+    """Resolves a caller-supplied cover path strictly inside assets/uploads."""
+    if not raw_path:
+        return None
+    cleaned = raw_path.split("?", 1)[0].strip().lstrip("/")
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    try:
+        resolved = p.resolve()
+        uploads_root = Path("assets/uploads").resolve()
+        resolved.relative_to(uploads_root)
+        if resolved.exists() and resolved.is_file():
+            return resolved
+    except Exception:
+        return None
+    return None
+
+
 def _run_render_radar(payload: RenderRadarPayload) -> Dict[str, Any]:
+    from core.radar_themes import get_radar_theme, pick_theme_for_image
+    from core.photo_engine import load_pil_rgb_bounded
+
     card = get_card(payload.card_id) if payload.card_id else None
     candidate = get_candidate_by_promoted_card_id(card.id) if card else None
     game_id = payload.game_id or (card.board_game_id if card else None) or (candidate.game_id if candidate else None)
@@ -4881,12 +4919,37 @@ def _run_render_radar(payload: RenderRadarPayload) -> Dict[str, Any]:
     category_key = (payload.category or "").strip() or (candidate.source_type if candidate else "") or "community_activity"
     category = RADAR_CATEGORY_LABELS.get(category_key, category_key.upper())
 
+    cover_path = _resolve_radar_cover_path(payload.cover_image_path)
+    cover_preview_img = None
+    for cp in ([cover_path] if cover_path else []) + ([Path(game.image_local_path)] if (game and game.image_local_path) else []):
+        if cp and cp.exists():
+            try:
+                cover_preview_img = load_pil_rgb_bounded(str(cp))
+                break
+            except Exception:
+                cover_preview_img = None
+
+    requested_theme = (payload.theme_id or "").strip()
+    if requested_theme and requested_theme.lower() != "auto":
+        resolved_theme = get_radar_theme(requested_theme)
+    else:
+        resolved_theme = pick_theme_for_image(cover_preview_img)
+
+    resolved_layout = (payload.layout or "").strip().lower() or resolved_theme.default_layout
+    if resolved_layout not in ("radar_v3", "centered"):
+        resolved_layout = "radar_v3"
+
     rendered_pil = composer.render_radar(
         hook_text=hook,
         category_label=category,
         game=game,
         game_title=title,
         high_res=payload.high_res,
+        theme_id=resolved_theme.id,
+        layout=resolved_layout,
+        cover_image_path=cover_path,
+        cover_image=cover_preview_img,
+        publisher_name=payload.publisher_name,
     )
     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", (card.id if card else game.id if game else "custom"))[:40].strip("-") or "custom"
     out_name = f"radar_{safe_id}_{int(datetime.now(timezone.utc).timestamp())}.png"
@@ -4897,6 +4960,9 @@ def _run_render_radar(payload: RenderRadarPayload) -> Dict[str, Any]:
         "render_path": str(out_path).replace("\\", "/"),
         "category": category,
         "graphic_hook": hook,
+        "theme_id": resolved_theme.id,
+        "theme_label": resolved_theme.label,
+        "layout": resolved_layout,
     }
 
 
