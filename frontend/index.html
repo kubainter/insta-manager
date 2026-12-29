@@ -1716,7 +1716,9 @@
                   <img v-else :src="slideUrl(slidePreviewPath)" class="max-h-56 rounded object-contain" :alt="'Podgląd slajdu ' + (slidePreviewIndex + 1)">
                 </div>
                 <div class="mt-2 flex justify-center gap-1.5">
-                  <button v-for="(p, i) in currentSlidePaths" :key="'dot-'+i" type="button" @click="slidePreviewIndex = i" :aria-label="'Slajd ' + (i+1)" :data-testid="'slide-dot-'+i" :class="['w-2 h-2 rounded-full transition', i === slidePreviewIndex ? 'bg-ig-bright' : 'bg-neutral-600 hover:bg-neutral-500']"></button>
+                  <button v-for="(p, i) in currentSlidePaths" :key="'dot-'+i" type="button" @click="slidePreviewIndex = i" :aria-label="'Slajd ' + (i+1)" :aria-current="i === slidePreviewIndex ? 'true' : undefined" :data-testid="'slide-dot-'+i" class="w-6 h-6 rounded-full flex items-center justify-center transition group">
+                    <span :class="['w-2 h-2 rounded-full transition', i === slidePreviewIndex ? 'bg-ig-bright' : 'bg-neutral-600 group-hover:bg-neutral-500']"></span>
+                  </button>
                 </div>
               </div>
 
@@ -1728,8 +1730,8 @@
                   <video v-if="isVideoPath(p)" :src="slideUrl(p)" muted playsinline preload="metadata" class="w-10 h-10 rounded object-cover bg-black shrink-0"></video>
                   <img v-else :src="slideUrl(p)" class="w-10 h-10 rounded object-cover bg-black shrink-0" alt="">
                   <div class="min-w-0 flex-1">
-                    <div class="text-[11px] font-semibold text-neutral-200 truncate">{{ i + 1 }}. {{ slideFileName(p) }} <span class="text-neutral-400 font-normal">{{ slideKindLabel(p) }}</span></div>
-                    <div class="text-[10px] text-neutral-400 truncate">{{ slideMeta(p) }}</div>
+                    <div class="text-[11px] font-semibold text-neutral-200 truncate">{{ i + 1 }}. {{ slideFileName(p) }} <span :class="[i === slidePreviewIndex ? 'text-neutral-300' : 'text-neutral-400', 'font-normal']">{{ slideKindLabel(p) }}</span></div>
+                    <div :class="['text-[11px] truncate', i === slidePreviewIndex ? 'text-neutral-300' : 'text-neutral-400']">{{ slideMeta(p) }}</div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0" :class="{'opacity-40 pointer-events-none': activeCardReadOnly || isSavingSlides}">
                     <button type="button" @click="setFirstSlide(i)" :disabled="i === 0" :aria-label="'Ustaw slajd ' + (i+1) + ' jako pierwszy'" :data-testid="'slide-first-' + i" :title="'Ustaw jako pierwszy (okładka)'" class="w-8 h-8 rounded-md text-neutral-300 hover:text-ig-bright hover:bg-subtle transition disabled:opacity-30 flex items-center justify-center"><svg class="w-4 h-4" :class="{'text-ig-bright': i === 0}" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.95 6.36 6.96.78-5.13 4.7 1.36 6.83L12 17.9l-6.14 3.27 1.36-6.83L2.09 9.14l6.96-.78L12 2z"/></svg></button>
@@ -4566,8 +4568,8 @@
     </div>
 
     <!-- Media replace / append / cancel confirm (Plan 081) -->
-    <div v-if="mediaReplacePrompt" class="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4" @click.self="resolveMediaReplace('cancel')" role="dialog" aria-modal="true" aria-labelledby="media-replace-title">
-      <div class="bg-elevated border border-subtle rounded-2xl max-w-md w-full p-6 space-y-4">
+    <div v-if="mediaReplacePrompt" class="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4" @click.self="resolveMediaReplace('cancel')">
+      <div class="bg-elevated border border-subtle rounded-2xl max-w-md w-full p-6 space-y-4" role="dialog" aria-modal="true" aria-labelledby="media-replace-title">
         <h3 id="media-replace-title" class="font-semibold text-white text-base">{{ mediaReplacePrompt.title }}</h3>
         <p class="text-xs text-neutral-300">{{ mediaReplacePrompt.body }}</p>
         <div class="flex flex-col gap-2">

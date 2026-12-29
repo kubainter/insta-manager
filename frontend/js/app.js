@@ -6147,6 +6147,7 @@ const app = createApp({
       watch(showEditCardModal, onModalToggle);
       watch(showHealthModal, onModalToggle);
       watch(publishError, onModalToggle);
+      watch(mediaReplacePrompt, onModalToggle);
 
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Tab') {
@@ -6161,6 +6162,7 @@ const app = createApp({
           return;
         }
         if (e.key !== 'Escape') return;
+        if (mediaReplacePrompt.value) { resolveMediaReplace('cancel'); return; }
         if (publishError.value) { publishError.value = null; return; }
         if (showHealthModal.value) { showHealthModal.value = false; return; }
         if (showEditCardModal.value) { showEditCardModal.value = false; return; }
